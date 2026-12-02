@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -173,6 +175,11 @@ func (f *FileSystemIndex) Close() {
 
 // 1 启动入口：根据 storageExists 判断加载模式
 func (f *FileSystemIndex) Start(roots []string, storagePath string) {
+	// 监听掩码按配置组装：IN_ATTRIB 会产生大量"改了元数据但没改内容"的事件，
+	// 默认不监听，只有 watchAttrib: true 时才加上
+	watchMask = buildWatchMask(selfConfig.WatchAttrib)
+	logger.Infow("inotify 监听掩码", "watchAttrib", selfConfig.WatchAttrib, "mask", watchMask)
+
 	fd, _ := unix.InotifyInit()
 
 	f.fd = fd
@@ -180,8 +187,17 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	err := LoadSnapshot(storagePath)
 	if err != nil {
 		logger.Errorw("加载失败", zap.Error(err))
+		// 快照不可用（格式升级后 magic 不匹配 / 文件损坏）：旧 WAL 里的记录同样不可信，
+		// 直接丢弃并走冷启动全量重扫，避免重放半截日志后与磁盘长期不一致
+		if rmErr := os.Remove(selfConfig.WalPath); rmErr == nil {
+			logger.Warnw("已丢弃与快照不匹配的 WAL 文件，将全量重扫", "路径", selfConfig.WalPath)
+		}
 	}
 	ReplayWAL()
+
+	// 快照加载 / WAL 重放之后统一重算目录 Size：
+	// 重放路径对"父目录累计大小"的维护与在线增量不同步，不重算会让目录 Size 在崩溃重启后漂移
+	onReplayDone()
 
 	//加载到数据
 	if err == nil && len(Nodes) > 0 {
@@ -376,7 +392,57 @@ func (f *FileSystemIndex) setupWatches(fd int, scanChan <-chan *ScanResult) {
 	}
 
 	watchWg.Wait()
+
+	// 扫描阶段 4 个 worker 并发消费结果，子项可能先于父目录入库。
+	// 那种情况下 Upsert 里查不到 parentID，子节点会被挂到 0 号父级上，永远不出现在
+	// 列表/指纹里（索引看着有，查询看不到）。扫描收尾统一按路径重建一次父子关系。
+	if fixed := repairParentLinks(); fixed > 0 {
+		logger.Warnw("扫描收尾修复了父子关系", "修正节点数", fixed)
+	}
 	logger.Info("所有索引及监听建立完成")
+}
+
+// repairParentLinks 按路径重建 TreeMap / ChildTreeMap / FileNode.ParentID。
+// 这是幂等的：父子关系本来就对时，它只是重算一遍。
+// 调用方必须不持有 mu（函数内部会加写锁）。
+func repairParentLinks() int {
+	mu.Lock()
+	defer mu.Unlock()
+	return repairParentLinksLocked()
+}
+
+// repairParentLinksLocked 是 repairParentLinks 的持锁版本
+func repairParentLinksLocked() int {
+	newTree := make(map[uint64]map[uint64]struct{}, len(TreeMap))
+	newChild := make(map[uint64]uint64, len(ChildTreeMap))
+	fixed := 0
+
+	for id, node := range Nodes {
+		if node.Invalid || node.PathLen == 0 {
+			continue
+		}
+		path := Store.Get(node.PathOff, node.PathLen)
+		pKey, _ := GetPathOff(filepath.Dir(path))
+		parentID := PathMap[pKey]
+		if parentID == id {
+			// 防御：自己不能是自己的父级
+			parentID = 0
+		}
+		if node.ParentID != parentID {
+			node.ParentID = parentID
+			SetNode(&node)
+			fixed++
+		}
+		if newTree[parentID] == nil {
+			newTree[parentID] = make(map[uint64]struct{}, 8)
+		}
+		newTree[parentID][id] = struct{}{}
+		newChild[id] = parentID
+	}
+
+	TreeMap = newTree
+	ChildTreeMap = newChild
+	return fixed
 }
 
 type ScanResult struct {
@@ -407,7 +473,11 @@ type ScanResult struct {
 func (f *FileSystemIndex) Upsert(path string) {
 	info, err := os.Stat(path)
 	if err != nil {
-		logger.Errorw("索引文件失败", zap.Error(err), "路径", path)
+		// 事件与 stat 之间存在竞态：IN_ATTRIB/CREATE 抵达时文件可能已被删除，
+		// 这种情况交给随后的 IN_DELETE 处理，不必当错误报。
+		if !os.IsNotExist(err) {
+			logger.Errorw("索引文件失败", zap.Error(err), "路径", path)
+		}
 		return
 	}
 
@@ -420,14 +490,18 @@ func (f *FileSystemIndex) Upsert(path string) {
 		if id, exists := PathMap[offset]; exists {
 			node := Nodes[id]
 			// 【核心优化 1】：比对元数据
-			// 如果大小和修改时间都没变，说明是无效触发（如 Win10 仅打开查看）
-			if node.Size == info.Size() && node.ModTime == info.ModTime().Unix() {
+			// 大小和 mtime 都没变才是无效触发（如仅打开查看、chmod）
+			// 必须比到纳秒：同一个文件在同一秒内被改写两次且大小不变时，
+			// 秒级 mtime 完全一样，只比秒会把第二次改写当成无效触发丢掉
+			mt := info.ModTime()
+			if node.Size == info.Size() && node.ModTime == mt.Unix() && node.ModTimeNs == mt.UnixNano() {
 				return
 			}
 			oldSize := node.Size
 			node.Size = info.Size()
 
-			node.ModTime = info.ModTime().Unix()
+			node.ModTime = mt.Unix()
+			node.ModTimeNs = mt.UnixNano()
 
 			f.UpsertParentSize(id, node.Size-oldSize)
 			SetNode(&node)
@@ -460,7 +534,7 @@ func (f *FileSystemIndex) Upsert(path string) {
 	}
 	node := &FileNode{
 		ID: id, ParentID: parentID,
-		Size: info.Size(), ModTime: info.ModTime().Unix(),
+		Size: info.Size(), ModTime: info.ModTime().Unix(), ModTimeNs: info.ModTime().UnixNano(),
 		NameOff: nOff,
 		NameLen: uint16(nLen),
 		PathOff: pOff,
@@ -508,7 +582,14 @@ func (f *FileSystemIndex) UpsertParentSize(childId uint64, size int64) {
 	}
 }
 
-func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string, time time.Time) {
+func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string, mt time.Time) {
+	// 目录 mtime 一律以磁盘为准：事件路径传进来的是 time.Now()（"发现时刻"），
+	// 扫描路径传的是真实 mtime，两者混用会让同一个目录在不同启动轮次拿到不同时间，
+	// 目录指纹因此每轮都变。stat 一次换确定性，成本只是一次系统调用。
+	if info, err := os.Stat(path); err == nil {
+		mt = info.ModTime()
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -517,7 +598,13 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 	if offset != 0 {
 		if id, exists := PathMap[offset]; exists {
 			node := Nodes[id]
-			node.ModTime = time.Unix()
+			if node.ModTime == mt.Unix() && node.ModTimeNs == mt.UnixNano() {
+				// 元数据没变，只需确保监听在位
+				f.addWatch(f.fd, path, offset)
+				return
+			}
+			node.ModTime = mt.Unix()
+			node.ModTimeNs = mt.UnixNano()
 			SetNode(&node)
 			WriteWAL(OpUpdate, &node, path)
 			searchCache.InvalidateByID(id)
@@ -547,7 +634,7 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 		return
 	}
 	node := &FileNode{
-		ID: id, ParentID: parentID, Size: 0, ModTime: time.Unix(),
+		ID: id, ParentID: parentID, Size: 0, ModTime: mt.Unix(), ModTimeNs: mt.UnixNano(),
 		NameOff: nOff,
 		NameLen: uint16(nLen),
 		PathOff: pOff,
@@ -689,6 +776,100 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 		}
 	}
 }
+
+// recovering 保证同一时刻只有一次全量对账在跑，避免溢出风暴时重复重扫
+var recovering atomic.Bool
+
+// recoverIndexAfterOverflow 在事件队列溢出后做一次全量对账：
+//  1. 重扫所有根目录，补上丢失的新增/修改事件；
+//  2. 清理索引里磁盘上已不存在的节点，补上丢失的删除事件。
+//
+// 这是慢路径（O(全部条目)，含一次全量 stat），只在溢出时触发，异步执行，
+// 期间事件循环照常工作。
+func (f *FileSystemIndex) recoverIndexAfterOverflow(reason string) {
+	if !recovering.CompareAndSwap(false, true) {
+		logger.Warnw("已有对账任务在执行，跳过本次", "原因", reason)
+		return
+	}
+	go func() {
+		defer recovering.Store(false)
+		defer safeRecover("recoverIndexAfterOverflow")
+		start := time.Now()
+		roots := selfConfig.Roots
+		logger.Errorw("索引可能与磁盘漂移，开始全量对账", "原因", reason, "根目录", roots)
+
+		scanned := 0
+		for _, root := range roots {
+			scanned += f.rescanRootForRecover(root)
+		}
+		pruned := f.pruneMissingNodes(roots)
+		logger.Infow("全量对账完成", "重扫条目", scanned, "清理幽灵", pruned, "耗时", time.Since(start))
+	}()
+}
+
+// rescanRootForRecover 遍历单个根目录，把磁盘现状写回索引（是否真的变更由 Upsert 内部比对决定）
+func (f *FileSystemIndex) rescanRootForRecover(root string) int {
+	count := 0
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // 权限不足、瞬时消失等：跳过该项，不中断整体对账
+		}
+		if Cancel.Load() {
+			return fs.SkipAll
+		}
+		name := d.Name()
+		if d.IsDir() {
+			info, ierr := d.Info()
+			if ierr != nil {
+				return nil
+			}
+			f.UpsertDir(path, name, filepath.Dir(path), info.ModTime())
+		} else {
+			if f.ignoreSuffix(name) {
+				return nil
+			}
+			f.Upsert(path)
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		logger.Errorw("对账重扫失败", zap.Error(err), "路径", root)
+	}
+	return count
+}
+
+// pruneMissingNodes 清理索引里磁盘上已不存在的节点（溢出时丢掉的删除事件）
+func (f *FileSystemIndex) pruneMissingNodes(roots []string) int {
+	type pathPair struct {
+		path  string
+		isDir bool
+	}
+	var list []pathPair
+	mu.RLock()
+	for pathOff, id := range PathMap {
+		path := GetPathUint64(pathOff)
+		if path == "" || !underPendingRoot(path, roots) {
+			continue
+		}
+		node := Nodes[id]
+		list = append(list, pathPair{path: path, isDir: node.IsDir()})
+	}
+	mu.RUnlock()
+
+	pruned := 0
+	for _, p := range list {
+		if Cancel.Load() {
+			break
+		}
+		if _, err := os.Stat(p.path); err != nil && os.IsNotExist(err) {
+			f.Remove(p.path, p.isDir)
+			pruned++
+		}
+	}
+	return pruned
+}
+
 func (f *FileSystemIndex) ignoreSuffix(name string) bool {
 	//判断字符串结尾是否以 .swp结尾
 	for _, suffix := range selfConfig.ExcludeSuffix {
@@ -754,7 +935,31 @@ func (f *FileSystemIndex) runEventLoop(fd int) {
 		if Cancel.Load() {
 			break
 		}
-		n, _ := unix.Read(fd, buf)
+		n, err := unix.Read(fd, buf)
+		if err != nil {
+			// 信号中断：正常重试
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			// 非阻塞模式下暂无事件
+			if errors.Is(err, unix.EAGAIN) {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			// 其余错误（EBADF/EINVAL 等）原代码直接把 n 当长度用，
+			// n == -1 会变成 uint32 的 42 亿次空转刷日志，这里必须退出/退避
+			logger.Errorw("读取 inotify 事件失败", zap.Error(err), "fd", fd)
+			if errors.Is(err, unix.EBADF) {
+				logger.Error("inotify 句柄已失效，事件循环退出（索引将不再跟随磁盘变化，需重启）")
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if n <= 0 {
+			time.Sleep(time.Millisecond)
+			continue
+		}
 		var offset uint32
 		for offset < uint32(n) {
 			// 单个事件处理包 recover，防止任一事件 panic 导致整个服务退出
@@ -769,6 +974,14 @@ func (f *FileSystemIndex) runEventLoop(fd int) {
 
 				if mask == 0 {
 					logger.Warn("警告：接收到无效的 inotify 事件")
+					return
+				}
+
+				// 队列溢出：内核丢弃了事件，此后的索引必然与磁盘漂移。
+				// 溢出事件的 wd 是 -1、没有文件名，必须在解析路径前拦下。
+				if mask&unix.IN_Q_OVERFLOW != 0 {
+					logger.Errorw("inotify 事件队列溢出，部分事件已丢失，开始全量对账")
+					f.recoverIndexAfterOverflow("IN_Q_OVERFLOW")
 					return
 				}
 				name := unix.ByteSliceToString(buf[offset+unix.SizeofInotifyEvent : offset+unix.SizeofInotifyEvent+event.Len])
@@ -1000,6 +1213,8 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 	ChildTreeMap[id] = newParentID
 
 	node.ModTime = time
+	// 重命名不改内容；纳秒字段按秒回推，避免与 ModTime 不同步导致指纹抖动
+	node.ModTimeNs = time * 1000000000
 	SetNode(&node)
 	PathMap[ppOff] = id
 	PathHashIdMap[ppHash] = ppOff

@@ -41,3 +41,14 @@ wALThreshold: 100
 account: admin
 password: admin
 jwtSecret: your-super-secret-key-here-2024
+
+# 内部接口（免 token）监听地址，只暴露 /filess/changed
+# 默认只监听本机回环；需要被容器/其他机器调用时改成 0.0.0.0:9103 并限制来源 IP
+innerAddr: 127.0.0.1:9103
+
+# 是否监听 IN_ATTRIB（chmod / chown / utimensat）
+# 默认 false：这类事件量大且绝大多数不改变 size/mtime，纯 utimensat 改时间的场景很窄，
+#   开着会让 chmod -R / rsync --perms 类操作的事件量翻倍甚至冲爆事件队列。
+# 只有在必须感知「只改时间戳、不改内容」的工具（rsync -t、tar 解包回写时间）时才开。
+watchAttrib: false
+

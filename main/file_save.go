@@ -99,6 +99,18 @@ func WriteWALInvalid(node *FileNode, path string) error {
 	return nil
 }
 
+// Func_ReplayWAL_End 标记：重放循环结束后重建父子关系并重算目录大小
+func onReplayDone() {
+	// 快照/WAL 里只存 ParentID，一旦旧索引里的 ParentID 是坏的（历史并发扫描遗留的孤儿），
+	// 目录大小会算错、列表也会漏。按路径重建一次父子关系是最稳的兜底。
+	if fixed := repairParentLinks(); fixed > 0 {
+		logger.Warnw("重放后修复了父子关系", "修正节点数", fixed)
+	}
+	if dirs, bytes := rebuildDirSizes(); dirs > 0 {
+		logger.Infow("已重算目录大小", "目录数", dirs, "文件字节数", bytes)
+	}
+}
+
 // ReplayWAL 从头读取日志文件并恢复内存状态
 func ReplayWAL() {
 	file, err := os.Open(selfConfig.WalPath)
@@ -127,8 +139,8 @@ func ReplayWAL() {
 
 		switch op {
 		case OpUpsert, OpUpdate, OpDelete:
-			// 基础结构：ID(8) + ParentID(8) + Size(8) + ModTime(8) + pLen(2) = 34 字节
-			if _, err := io.ReadFull(br, tmp[:34]); err != nil {
+			// 基础结构：ID(8) + ParentID(8) + Size(8) + ModTime(8) + ModTimeNs(8) + pLen(2) = 42 字节
+			if _, err := io.ReadFull(br, tmp[:42]); err != nil {
 				goto OffsetError
 			}
 			var n FileNode
@@ -136,7 +148,8 @@ func ReplayWAL() {
 			n.ParentID = binary.LittleEndian.Uint64(tmp[8:16])
 			n.Size = int64(binary.LittleEndian.Uint64(tmp[16:24]))
 			n.ModTime = int64(binary.LittleEndian.Uint64(tmp[24:32]))
-			pLen := binary.LittleEndian.Uint16(tmp[32:34])
+			n.ModTimeNs = int64(binary.LittleEndian.Uint64(tmp[32:40]))
+			pLen := binary.LittleEndian.Uint16(tmp[40:42])
 
 			pBuf := make([]byte, pLen)
 			if _, err := io.ReadFull(br, pBuf); err != nil {
@@ -238,15 +251,16 @@ func MarkNodeInvalid(n FileNode, name string) {
 	nOff, nLen := Store.PutName(name)
 
 	node := &FileNode{
-		ID:       n.ID,
-		ParentID: 0,
-		Size:     0,
-		ModTime:  n.ModTime,
-		NameOff:  nOff,
-		NameLen:  nLen,
-		PathOff:  0,
-		PathLen:  0,
-		Invalid:  true,
+		ID:        n.ID,
+		ParentID:  0,
+		Size:      0,
+		ModTime:   n.ModTime,
+		ModTimeNs: n.ModTimeNs,
+		NameOff:   nOff,
+		NameLen:   nLen,
+		PathOff:   0,
+		PathLen:   0,
+		Invalid:   true,
 	}
 
 	SetNode(node)
@@ -273,6 +287,7 @@ func UpdateNodeMetadata(n *FileNode, path string) {
 	// 只更新元数据
 	node.Size = n.Size
 	node.ModTime = n.ModTime
+	node.ModTimeNs = n.ModTimeNs
 
 	// 更新父节点的 Size
 	if oldSize != n.Size {
@@ -284,9 +299,68 @@ func UpdateNodeMetadata(n *FileNode, path string) {
 
 }
 
+// rebuildDirSizes 自底向上重算所有目录的 Size（累计子树字节数）。
+//
+// 为什么要重算：在线路径里目录大小由 UpsertParentSize 增量维护，而 WAL 重放
+// （OpUpsert / OpDelete / OpInvalid 分支）对父节点累计大小的加减与在线路径并不对称，
+// 崩溃重启后目录 Size 会漂移（实测 dirB 120 → 11），既污染 /list 展示，
+// 也会让包含目录 Size 的指纹在重启前后变化。
+// 重放后统一重算一遍，把目录 Size 恢复成"等于子树之和"的唯一确定值。
+func rebuildDirSizes() (int, int64) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	ids := make([]uint64, 0, len(Nodes))
+	for id := range Nodes {
+		ids = append(ids, id)
+	}
+
+	// 1. 目录清零
+	dirs := 0
+	for _, id := range ids {
+		node := Nodes[id]
+		if !node.IsDir() {
+			continue
+		}
+		if node.Size != 0 {
+			node.Size = 0
+			SetNode(&node)
+		}
+		dirs++
+	}
+
+	// 2. 每个文件的字节数沿祖先链累加（深度上限防御，避免脏父子关系成环时死循环）
+	var bytes int64
+	for _, id := range ids {
+		node := Nodes[id]
+		if node.IsDir() || node.Size == 0 {
+			continue
+		}
+		bytes += node.Size
+		parent := ChildTreeMap[id]
+		for depth := 0; depth < 512 && parent != 0; depth++ {
+			p, ok := Nodes[parent]
+			if !ok {
+				break
+			}
+			p.Size += node.Size
+			SetNode(&p)
+			parent = ChildTreeMap[parent]
+		}
+	}
+	return dirs, bytes
+}
+
 // SaveSnapshot 将当前内存中的所有数据全量备份到磁盘
 
 func SaveSnapshot(filePath string) error {
+	// 【必须加读锁】Nodes 同时被 inotify 事件循环、扫描协程写入。
+	// 无锁遍历 map 与写入并发会触发 Go 的 runtime fatal
+	// （concurrent map iteration and map write），recover 拦不住，进程直接退出。
+	// 调用方（CheckAndCheckpoint / 退出前保存 / 定时任务）都不持锁，此处加锁不会自锁。
+	mu.RLock()
+	defer mu.RUnlock()
+
 	// 1. 先统计有效节点数量，确保与加载时的 count 严格一致
 	var validNodes []*FileNode
 	for _, node := range Nodes {
@@ -323,6 +397,7 @@ func SaveSnapshot(filePath string) error {
 		binary.Write(bw, binary.LittleEndian, node.ParentID)
 		binary.Write(bw, binary.LittleEndian, node.Size)
 		binary.Write(bw, binary.LittleEndian, node.ModTime)
+		binary.Write(bw, binary.LittleEndian, node.ModTimeNs)
 
 		var flags byte
 		if node.Invalid {
@@ -377,7 +452,7 @@ func LoadSnapshot(filePath string) error {
 	br := bufio.NewReaderSize(f, 256*1024)
 
 	// 2. 预分配一个通用复用缓存 (足以容纳 Magic, Count 和节点基础头部)
-	// 节点基础头部：ID(8)+PID(8)+Size(8)+Time(8)+Flag(1)+Padding(7)+Len(2) = 42 字节
+	// 节点基础头部：ID(8)+PID(8)+Size(8)+Time(8)+TimeNs(8)+Flag(1)+Padding(7)+Len(2) = 50 字节
 	tmpBuf := make([]byte, 64)
 
 	// 读取并校验魔数 (8字节)
@@ -397,9 +472,9 @@ func LoadSnapshot(filePath string) error {
 	for i := uint32(0); i < count; i++ {
 		var n FileNode
 
-		// 3. 一次性读取节点所有固定长度字段 (42 字节)
+		// 3. 一次性读取节点所有固定长度字段 (50 字节)
 		// 这样可以彻底规避缓冲区边界错位问题
-		if _, err := io.ReadFull(br, tmpBuf[:42]); err != nil {
+		if _, err := io.ReadFull(br, tmpBuf[:50]); err != nil {
 			return fmt.Errorf("node %d: read header failed: %v", i, err)
 		}
 
@@ -408,14 +483,15 @@ func LoadSnapshot(filePath string) error {
 		n.ParentID = binary.LittleEndian.Uint64(tmpBuf[8:16])
 		n.Size = int64(binary.LittleEndian.Uint64(tmpBuf[16:24]))
 		n.ModTime = int64(binary.LittleEndian.Uint64(tmpBuf[24:32]))
+		n.ModTimeNs = int64(binary.LittleEndian.Uint64(tmpBuf[32:40]))
 
-		// Flag 位在第 32 字节
-		n.Invalid = (tmpBuf[32] & 0x01) != 0
+		// Flag 位在第 40 字节
+		n.Invalid = (tmpBuf[40] & 0x01) != 0
 
-		// 33-39 字节是 Padding (Discard 7)，直接无视
+		// 41-47 字节是 Padding (Discard 7)，直接无视
 
-		// 40-41 字节是 NameLen (uint16)
-		strLen := binary.LittleEndian.Uint16(tmpBuf[40:42])
+		// 48-49 字节是 NameLen (uint16)
+		strLen := binary.LittleEndian.Uint16(tmpBuf[48:50])
 
 		// 4. 处理字符串 (长路径核心)
 		strBuf := make([]byte, strLen)
@@ -512,6 +588,8 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 	ChildTreeMap[id] = newParentID
 
 	node.ModTime = time
+	// 重命名不改内容；纳秒字段按秒回推，避免与 ModTime 不同步导致指纹抖动
+	node.ModTimeNs = time * 1000000000
 	SetNode(&node)
 	PathMap[ppOff] = id
 	PathHashIdMap[ppHash] = ppOff
@@ -691,16 +769,17 @@ func (w *WALAsyncWriter) writeEntry(entry *WALEntry) {
 		binary.LittleEndian.PutUint16(buf[17:19], uint16(len(nameBuf)))
 		copy(buf[19:], nameBuf)
 	default:
-		// 其他操作：1字节操作码 + 32字节Node数据 + 2字节路径长度 + N字节路径内容
+		// 其他操作：1字节操作码 + 40字节Node数据 + 2字节路径长度 + N字节路径内容
 		pBuf := []byte(entry.Path)
-		buf = make([]byte, 1+32+2+len(pBuf))
+		buf = make([]byte, 1+40+2+len(pBuf))
 		buf[0] = entry.Op
 		binary.LittleEndian.PutUint64(buf[1:9], entry.Node.ID)
 		binary.LittleEndian.PutUint64(buf[9:17], entry.Node.ParentID)
 		binary.LittleEndian.PutUint64(buf[17:25], uint64(entry.Node.Size))
 		binary.LittleEndian.PutUint64(buf[25:33], uint64(entry.Node.ModTime))
-		binary.LittleEndian.PutUint16(buf[33:35], uint16(len(pBuf)))
-		copy(buf[35:], pBuf)
+		binary.LittleEndian.PutUint64(buf[33:41], uint64(entry.Node.ModTimeNs))
+		binary.LittleEndian.PutUint16(buf[41:43], uint16(len(pBuf)))
+		copy(buf[43:], pBuf)
 	}
 
 	w.writer.Write(buf)

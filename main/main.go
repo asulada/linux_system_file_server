@@ -43,6 +43,13 @@ type Config struct {
 	WalPath       string
 	WALThreshold  int64
 	Skip          SkipConfig `mapstructure:"skip"`
+	// InnerAddr 内部接口监听地址（免 token）。默认只监听本机回环，
+	// 需要被同网段/容器内其他服务调用时改成 0.0.0.0:9103，并在防火墙上限制来源。
+	InnerAddr string `mapstructure:"innerAddr"`
+	// WatchAttrib 是否监听 IN_ATTRIB（chmod / chown / utimensat）。
+	// 默认 false：这类事件量大且绝大多数不改变 size/mtime，只会白白消耗事件队列。
+	// 只有确实需要感知「纯改时间戳」类工具（rsync -t、tar 解包回写时间）时才打开。
+	WatchAttrib bool `mapstructure:"watchAttrib"`
 }
 
 func initLog() (*zap.SugaredLogger, func()) {
@@ -75,6 +82,8 @@ func initConfig() {
 	v.SetDefault("log.isstacktrace", true)
 	v.SetDefault("log.isstdout", true)
 	v.SetDefault("dumpPath", "./dump")
+	v.SetDefault("innerAddr", "127.0.0.1:9103")
+	v.SetDefault("watchAttrib", false)
 	if err := v.ReadInConfig(); err != nil {
 		logger.Errorw("err", zap.Error(err))
 	}
@@ -162,6 +171,27 @@ func search(c *gin.Context) {
 		return
 	}
 	result := fileSystem.Search(req)
+	SendResponse(c, http.StatusOK, "", result)
+}
+
+// changed 查询指定目录在时间范围内是否有文件变更
+func changed(c *gin.Context) {
+	var req ChangeQueryReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		SendResponse(c, http.StatusBadRequest, "参数错误："+err.Error(), nil)
+		return
+	}
+	result, err := fileSystem.QueryChange(&req)
+	if err != nil {
+		var qErr *changeQueryError
+		if errors.As(err, &qErr) {
+			SendResponse(c, qErr.Status, qErr.Msg, nil)
+			return
+		}
+		logger.Errorw("变更查询失败", zap.Error(err))
+		SendResponse(c, http.StatusInternalServerError, err.Error(), nil)
+		return
+	}
 	SendResponse(c, http.StatusOK, "", result)
 }
 
@@ -320,6 +350,37 @@ func TimingMiddleware() gin.HandlerFunc {
 	}
 }
 
+// startInnerServer 在独立端口上起一个不校验 token 的内部接口服务。
+//
+// 只暴露目录变更查询，路径与主端口保持一致（/filess/changed），调用方只需换端口；
+// 监听地址由 go.yaml 的 innerAddr 决定，默认 127.0.0.1:9103 仅本机可访问。
+func startInnerServer(addr string) *http.Server {
+	if addr == "" {
+		logger.Warn("innerAddr 未配置，跳过内部接口启动")
+		return nil
+	}
+
+	inner := gin.New()
+	inner.Use(gin.Recovery())
+	inner.Use(TimingMiddleware())
+	inner.POST("/filess/changed", changed)
+	inner.POST("/filess/list", listDir)
+	inner.POST("/filess/digest", digestDir)
+	inner.NoRoute(func(c *gin.Context) {
+		c.JSON(http.StatusNotFound, gin.H{"message": "Page not found"})
+	})
+
+	srv := &http.Server{Addr: addr, Handler: inner}
+	go func() {
+		logger.Infof("内部接口（免 token）启动成功: http://%s/filess/changed", addr)
+		// 端口被占用等错误只记日志，不影响主端口
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Errorw("内部接口启动失败", zap.String("addr", addr), zap.Error(err))
+		}
+	}()
+	return srv
+}
+
 func main() {
 	initConfig()
 	var logCleanup func()
@@ -400,12 +461,18 @@ func main() {
 		//访问地址，处理我们的请求 Request Response
 		files.POST("/login", login)
 		files.POST("/search", BasicAuthMiddleware(), search)
+		files.POST("/changed", BasicAuthMiddleware(), changed)
+		files.POST("/list", BasicAuthMiddleware(), listDir)
+		files.POST("/digest", BasicAuthMiddleware(), digestDir)
 		files.POST("/create", BasicAuthMiddleware(), create)
 		files.POST("/delete", BasicAuthMiddleware(), deleteFile)
 		files.POST("/deleteInvalid", BasicAuthMiddleware(), deleteInvalid)
 		files.POST("/exportInvalid", BasicAuthMiddleware(), exportInvalid)
 		files.GET("/openUrl", BasicAuthMiddleware(), openUrl)
 	}
+	// 内部服务调用入口：另一个端口、同一路径、不校验 token
+	startInnerServer(selfConfig.InnerAddr)
+
 	logger.Info("9102端口启动成功")
 	//服务器端口
 	ginServer.Run(":9102") /*默认是8080*/

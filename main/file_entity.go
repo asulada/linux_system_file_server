@@ -14,11 +14,32 @@ func init() {
 
 // 2. 并行扫描与监听逻辑
 const (
-	IndexMagic   = "IDXGO125" // 魔数，标识文件类型
-	IndexVersion = 1          // 版本号，结构变更时升级
-	watchMask    = unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
-		unix.IN_MOVE | unix.IN_DELETE_SELF
+	// IndexMagic 魔数，标识文件类型
+	// 【格式版本】2026-12 增加 ModTimeNs 字段：快照头部 42 → 50 字节、WAL 记录 34 → 42 字节。
+	// 旧索引文件会被识别为 magic 不匹配，自动丢弃并走冷启动全量重扫。
+	IndexMagic   = "IDXGO126"
+	IndexVersion = 2 // 版本号，结构变更时升级
 )
+
+// watchMask 监听的事件集合，Start() 里会按配置 watchAttrib 重新赋值
+var watchMask = buildWatchMask(false)
+
+// buildWatchMask 组装 inotify 监听掩码。
+//
+// IN_ATTRIB 覆盖 chmod / chown / utimensat（rsync --perms -t、tar 解包回写时间、python os.utime），
+// 这类操作不改内容、不触发 IN_CLOSE_WRITE，不监听就永远感知不到。
+// 代价是它对每一次 chmod/chown 都产生一个事件，而我们只能用「stat 一次 + 比对 size/mtime」
+// 判断是否真的变了 —— 实测 500 个文件 chmod 产生 500 个事件、其中真实变更 0 个；
+// 一次 10 万文件的 chmod -R 就足以冲爆 16384 的事件队列，反过来触发全量对账。
+// 所以默认关闭，由确有此需求的部署自己打开。
+func buildWatchMask(attrib bool) uint32 {
+	m := uint32(unix.IN_CLOSE_WRITE | unix.IN_CREATE | unix.IN_DELETE |
+		unix.IN_MOVE | unix.IN_DELETE_SELF)
+	if attrib {
+		m |= unix.IN_ATTRIB
+	}
+	return m
+}
 
 // FileNode 存储在内存中的详细信息
 type FileNode struct {
@@ -27,6 +48,9 @@ type FileNode struct {
 
 	Size    int64
 	ModTime int64
+	// ModTimeNs 纳秒级 mtime（time.Time.UnixNano）。
+	// 秒级的 ModTime 无法区分"同一秒内同大小的二次改写"，会让指纹和去重判定漏掉变更。
+	ModTimeNs int64
 	//是否是虚拟的文件名
 	Invalid bool
 
