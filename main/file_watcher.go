@@ -1090,7 +1090,7 @@ func (f *FileSystemIndex) handleMoveEvent(event *unix.InotifyEvent, fullPath str
 				zap.L().Error("文件不存在", zap.Error(err), zap.String("路径", fullPath))
 				return
 			}
-			f.RenameNode(move.OldPath, move.OldName, fullPath, fileName, fd, move.OldPPath, pPath, info.ModTime().Unix())
+			f.RenameNode(move.OldPath, move.OldName, fullPath, fileName, fd, move.OldPPath, pPath, info.ModTime().Unix(), info.ModTime().UnixNano())
 		} else {
 			if isDir {
 				zap.L().Info("目录移入", zap.String("路径", fullPath))
@@ -1119,7 +1119,7 @@ func (f *FileSystemIndex) addWatchLocked(fd int, fullPath string, pathOff uint64
 
 // O(1) 路径重命名 (RenameNode)
 // 由于我们存储了全路径，重命名时只需修改对应的 Node。如果是目录，则需要级联修改其下所有子项的路径前缀。
-func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath string, newName string, fd int, oldPPath string, newPPath string, time int64) {
+func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath string, newName string, fd int, oldPPath string, newPPath string, mtSec int64, mtimeNs int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	oldPathOff, olfHash := GetPathOff(oldPath)
@@ -1164,7 +1164,7 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 			}
 		}
 	}
-	WriteWALRename(id, time, oldPath, newPath)
+	WriteWALRename(id, mtSec, oldPath, newPath)
 
 	// 从完整路径中计算文件名的偏移量，避免重复存储
 	dirLen := len(newPath) - len(newName)
@@ -1212,9 +1212,13 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 	TreeMap[newParentID][id] = struct{}{}
 	ChildTreeMap[id] = newParentID
 
-	node.ModTime = time
-	// 重命名不改内容；纳秒字段按秒回推，避免与 ModTime 不同步导致指纹抖动
-	node.ModTimeNs = time * 1000000000
+	node.ModTime = mtSec
+	// 重命名不改内容，mtime 原样保留（含纳秒）。此前这里按秒回推纳秒，
+	// 会把纳秒抹成 0，导致 mv 过的文件退回秒级精度，digest 指纹在 mv 前后不一致。
+	if mtimeNs == 0 {
+		mtimeNs = mtSec * 1000000000
+	}
+	node.ModTimeNs = mtimeNs
 	SetNode(&node)
 	PathMap[ppOff] = id
 	PathHashIdMap[ppHash] = ppOff

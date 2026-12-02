@@ -588,8 +588,14 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 	ChildTreeMap[id] = newParentID
 
 	node.ModTime = time
-	// 重命名不改内容；纳秒字段按秒回推，避免与 ModTime 不同步导致指纹抖动
-	node.ModTimeNs = time * 1000000000
+	// 重命名不改内容，mtime 原样保留。WAL 里只记了秒，重放时补一次 stat 拿回纳秒
+	// （磁盘状态此时已是最终态；若之后还有 OpUpdate，会按顺序覆盖成更新的值）。
+	// 拿不到就退回秒级，保持 ModTime 与 ModTimeNs 自洽。
+	if info, err := os.Stat(newPath); err == nil {
+		node.ModTimeNs = info.ModTime().UnixNano()
+	} else {
+		node.ModTimeNs = time * 1000000000
+	}
 	SetNode(&node)
 	PathMap[ppOff] = id
 	PathHashIdMap[ppHash] = ppOff
