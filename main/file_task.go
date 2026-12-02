@@ -39,48 +39,54 @@ func (f *FileSystemIndex) StartPersistenceTask(ctx context.Context, storagePath 
 	logger.Info("持久化守护协程已启动，下次执行时间: ", nextRun.Format("2006-01-02 15:04:05"))
 
 	for {
-		select {
-		case <-saveTimer.C:
-			// 清理无用字节块
-			logger.Infof("执行定时清理无用字节块...")
-			Store.Compact()
+		func() {
+			defer safeRecover("StartPersistenceTask")
+			select {
+			case <-saveTimer.C:
+				// 清理无用字节块
+				logger.Infof("执行定时清理无用字节块...")
+				Store.Compact()
 
-			// 定时保存
-			logger.Infof("执行定时自动保存...")
-			CheckAndCheckpoint()
+				// 定时保存
+				logger.Infof("执行定时自动保存...")
+				CheckAndCheckpoint()
 
-			// 重置定时器到下一个凌晨3点
-			nextRun = getNextRunTime(3, 0, 0)
-			saveTimer.Reset(time.Until(nextRun))
-			logger.Info("下次执行时间: ", nextRun.Format("2006-01-02 15:04:05"))
+				// 重置定时器到下一个凌晨3点
+				nextRun = getNextRunTime(3, 0, 0)
+				saveTimer.Reset(time.Until(nextRun))
+				logger.Info("下次执行时间: ", nextRun.Format("2006-01-02 15:04:05"))
 
-		case sig := <-sigChan:
-			Cancel.Store(true)
-			// 捕获到退出信号
-			logger.Infof("收到信号 [%v]，正在执行安全退出前的数据保存...", sig)
-			start := time.Now()
+			case sig := <-sigChan:
+				Cancel.Store(true)
+				// 捕获到退出信号
+				logger.Infof("收到信号 [%v]，正在执行安全退出前的数据保存...", sig)
+				start := time.Now()
 
-			if err := SaveSnapshot(storagePath); err != nil {
-				logger.Errorw("退出前保存失败: ", zap.Error(err))
-			} else {
-				// 快照保存成功后，清理 WAL 文件
-				walMu.Lock()
-				if err := os.Remove(selfConfig.WalPath); err == nil {
-					logger.Info("WAL 文件已清理")
+				if err := SaveSnapshot(storagePath); err != nil {
+					logger.Errorw("退出前保存失败: ", zap.Error(err))
+				} else {
+					// 快照保存成功后，清理 WAL 文件
+					walMu.Lock()
+					if err := os.Remove(selfConfig.WalPath); err == nil {
+						logger.Info("WAL 文件已清理")
+					}
+					walMu.Unlock()
 				}
-				walMu.Unlock()
-			}
 
-			logger.Infof("数据已安全持久化，耗时: %v", time.Since(start))
-			os.Exit(0)
+				logger.Infof("数据已安全持久化，耗时: %v", time.Since(start))
+				os.Exit(0)
 
-		case <-ctx.Done():
-			// 如果父 context 被取消（用于程序内部逻辑退出）
-			if err := SaveSnapshot(storagePath); err == nil {
-				walMu.Lock()
-				os.Remove(selfConfig.WalPath)
-				walMu.Unlock()
+			case <-ctx.Done():
+				// 如果父 context 被取消（用于程序内部逻辑退出）
+				if err := SaveSnapshot(storagePath); err == nil {
+					walMu.Lock()
+					os.Remove(selfConfig.WalPath)
+					walMu.Unlock()
+				}
+				return
 			}
+		}()
+		if ctx.Err() != nil {
 			return
 		}
 	}

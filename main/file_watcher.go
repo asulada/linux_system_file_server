@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,150 @@ import (
 type OffsetStringChan struct {
 	offset uint64
 	path   string
+}
+
+// safeRecover 捕获 panic 并记录堆栈，防止单点 panic 导致整个服务退出
+func safeRecover(where string) {
+	if r := recover(); r != nil {
+		logger.Errorw("捕获 panic",
+			zap.String("位置", where),
+			zap.Any("panic", r),
+			zap.ByteString("stack", debug.Stack()))
+	}
+}
+
+// isMountReady 检查路径对应的文件系统是否已挂载。
+// 通过 /proc/mounts 判断：从 path 向上查找祖先链，命中已挂载点即认为就绪。
+// 适用于 systemd automount 按需挂载场景（未挂载时目录存在但内容不可见）。
+func isMountReady(path string) bool {
+	mounted := getMountedPoints()
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if _, ok := mounted[p]; ok {
+			if p == "/" {
+				// 如果一路退到了根目录才匹配上，说明你要的目标盘【根本没挂载】
+				return false
+			}
+			return true // 在 / 之前就匹配上了（比如匹配到 /mnt/nfts5），说明盘好了！
+		}
+		if p == "/" || p == "." || p == "" {
+			break
+		}
+	}
+	return false
+}
+
+// getMountedPoints 读取 /proc/mounts 返回所有已挂载点集合
+func getMountedPoints() map[string]struct{} {
+	res := make(map[string]struct{}, 64)
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		logger.Warnw("读取 /proc/mounts 失败", zap.Error(err))
+		return res
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		// 解码挂载点中的转义字符（如空格 \040）
+		mp := strings.ReplaceAll(fields[1], "\\040", " ")
+		res[filepath.Clean(mp)] = struct{}{}
+	}
+	return res
+}
+
+// underPendingRoot 判断 path 是否位于 pendingRoots 中的某个根目录之下
+func underPendingRoot(path string, pendingRoots []string) bool {
+	for _, root := range pendingRoots {
+		root = filepath.Clean(root) // 规范化，防止配置带尾斜杠（如 /mnt/nfts5/）导致失配
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	scanningRootsMu sync.Mutex
+	scanningRoots   = make(map[string]bool)
+)
+
+// scanAndWatchRoot 对单个根目录执行扫描+监听。
+// 幂等：重复调用时通过 scanningRoots 互斥避免并发重复扫描。
+// 已知限制：重扫只做 Upsert（新增/更新），不会 diff 删除磁盘上已移除的旧索引条目；
+//
+//	磁盘卸载期间被删除的文件会残留为幽灵条目（下次重启快照重建时清除）。
+func (f *FileSystemIndex) scanAndWatchRoot(root string) {
+	scanningRootsMu.Lock()
+	if scanningRoots[root] {
+		scanningRootsMu.Unlock()
+		return
+	}
+	scanningRoots[root] = true
+	scanningRootsMu.Unlock()
+	defer func() {
+		scanningRootsMu.Lock()
+		delete(scanningRoots, root)
+		scanningRootsMu.Unlock()
+	}()
+
+	logger.Infow("扫描根目录", "路径", root)
+	scanChan := make(chan *ScanResult, 10000)
+	go func() {
+		defer safeRecover("scanAndWatchRoot 扫描协程")
+		defer close(scanChan) // defer 保证 panic 恢复后也关闭，避免 setupWatches 永久阻塞
+		f.scanRoot(root, scanChan)
+	}()
+	f.setupWatches(f.fd, scanChan)
+}
+
+// waitForMountAndScan 等待挂载点就绪后执行扫描（冷启动时未挂载的 root 使用）
+func (f *FileSystemIndex) waitForMountAndScan(root string) {
+	defer safeRecover("waitForMountAndScan")
+	logger.Warnw("根目录未挂载，后台等待挂载...", "路径", root)
+	for {
+		if Cancel.Load() {
+			return
+		}
+		if isMountReady(root) {
+			logger.Infow("检测到挂载点就绪，开始扫描", "路径", root)
+			f.scanAndWatchRoot(root)
+			return
+		}
+		time.Sleep(10 * time.Second)
+	}
+}
+
+// watchMounts 定期检查所有根目录的挂载状态。
+// 挂载点从"未挂载"变为"已挂载"时触发该目录的扫描+监听。
+func (f *FileSystemIndex) watchMounts(roots []string) {
+	defer safeRecover("watchMounts")
+	prev := make(map[string]bool, len(roots))
+	for _, root := range roots {
+		prev[root] = isMountReady(root)
+	}
+
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		if Cancel.Load() {
+			return
+		}
+		select {
+		case <-ticker.C:
+			for _, root := range roots {
+				ok := isMountReady(root)
+				if ok && !prev[root] {
+					logger.Infow("检测到挂载点恢复，重新扫描", "路径", root)
+					go f.scanAndWatchRoot(root)
+				} else if !ok && prev[root] {
+					logger.Warnw("检测到挂载点消失", "路径", root)
+				}
+				prev[root] = ok
+			}
+		}
+	}
 }
 
 func (f *FileSystemIndex) Close() {
@@ -41,14 +186,29 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	//加载到数据
 	if err == nil && len(Nodes) > 0 {
 		logger.Info("热启动：正在从内存恢复监听...")
+		// 收集未挂载的 root：跳过其监听恢复，等待挂载成功后重新扫描
+		pendingRoots := make([]string, 0, len(roots))
+		for _, root := range roots {
+			if !isMountReady(root) {
+				logger.Warnw("根目录未挂载，后台等待挂载", "路径", root)
+				pendingRoots = append(pendingRoots, root)
+				go f.waitForMountAndScan(root)
+			}
+		}
 		pathChan := make(chan *OffsetStringChan, 10000)
 		go func() {
+			defer safeRecover("热启动恢复监听")
 			for pathOffset, id := range PathMap {
 				node := Nodes[id]
 				if node.IsDir() {
+					path := GetPathUint64(pathOffset)
+					// 跳过未挂载 root 下的目录，挂载恢复后再由 waitForMountAndScan 扫描监听
+					if underPendingRoot(path, pendingRoots) {
+						continue
+					}
 					pathChan <- &OffsetStringChan{
 						offset: pathOffset,
-						path:   GetPathUint64(pathOffset),
+						path:   path,
 					}
 				}
 			}
@@ -64,22 +224,33 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 		}()
 	} else {
 		logger.Info("冷启动：正在遍历磁盘初始化...")
+		// 只扫描已挂载的根目录，未挂载的启动后台等待（挂载成功后自动扫描监听）
+		readyRoots := make([]string, 0, len(roots))
+		for _, root := range roots {
+			if isMountReady(root) {
+				readyRoots = append(readyRoots, root)
+			} else {
+				logger.Warnw("根目录未挂载，后台等待挂载", "路径", root)
+				go f.waitForMountAndScan(root)
+			}
+		}
 		scanChan := make(chan *ScanResult, 10000)
 
-		go f.ParallelBFSScan(roots, scanChan)
+		go f.ParallelBFSScan(readyRoots, scanChan)
 		f.setupWatches(fd, scanChan)
 	}
+
+	// 后台监控所有根目录的挂载状态，挂载恢复时自动重新扫描监听
+	go f.watchMounts(roots)
 
 	go f.runEventLoop(fd)
 	go f.StartPersistenceTask(context.Background(), storagePath)
 }
 
-// ParallelBFSScan 执行广度优先扫描
-func (f *FileSystemIndex) ParallelBFSScan(roots []string, scanChan chan<- *ScanResult) {
-	logger.Info("广度优先扫描开始...", roots)
-
+// scanRoot 扫描单个根目录，将结果发送到 scanChan。
+// 注意：不关闭 scanChan，由调用方决定关闭时机。
+func (f *FileSystemIndex) scanRoot(root string, scanChan chan<- *ScanResult) {
 	// 1. 内部任务队列：存放待扫描的目录路径
-	// 缓冲区设为 50000 左右，兼顾内存与并发吞吐
 	taskQueue := make(chan string, 100000)
 	var wg sync.WaitGroup
 
@@ -87,39 +258,50 @@ func (f *FileSystemIndex) ParallelBFSScan(roots []string, scanChan chan<- *ScanR
 	const numWorkers = 4 // 根据磁盘性能调整，SSD 建议 8-16
 	for i := 0; i < numWorkers; i++ {
 		go func() {
+			defer safeRecover("scanRoot worker")
 			for path := range taskQueue {
-				f.doProcess(path, taskQueue, scanChan, &wg)
-				wg.Done()
+				func() {
+					defer wg.Done() // defer 保证 doProcess panic 恢复后计数仍减少，避免 wg.Wait 永久阻塞
+					f.doProcess(path, taskQueue, scanChan, &wg)
+				}()
 			}
 		}()
 	}
-
-	// 3. 注入初始根目录
-	for _, root := range roots {
-		info, err := os.Stat(root)
-		if err != nil {
-			logger.Errorw("根目录不可达", zap.Error(err), "路径", root)
-			continue
-		}
-
-		// 根目录直接作为结果发送
-		scanChan <- &ScanResult{
-			Path:       root,
-			Name:       info.Name(),
-			ParentPath: filepath.Dir(root),
-			IsDir:      true,
-			ModTime:    info.ModTime(),
-		}
-
-		// 增加计数并存入待处理队列
-		wg.Add(1)
-		taskQueue <- root
+	// 3. 注入根目录
+	info, err := os.Stat(root)
+	if err != nil {
+		logger.Errorw("根目录不可达", zap.Error(err), "路径", root)
+		wg.Wait()
+		close(taskQueue)
+		return
 	}
+
+	// 根目录直接作为结果发送
+	scanChan <- &ScanResult{
+		Path:       root,
+		Name:       info.Name(),
+		ParentPath: filepath.Dir(root),
+		IsDir:      true,
+		ModTime:    info.ModTime(),
+	}
+
+	// 增加计数并存入待处理队列
+	wg.Add(1)
+	taskQueue <- root
 
 	// 4. 阻塞直到所有任务（包含后续发现的子目录）完成
 	wg.Wait()
 	close(taskQueue)
-	close(scanChan) // 扫描彻底结束，关闭结果通道通知 setupWatches 退出
+}
+
+// ParallelBFSScan 执行广度优先扫描
+func (f *FileSystemIndex) ParallelBFSScan(roots []string, scanChan chan<- *ScanResult) {
+	logger.Info("广度优先扫描开始...", roots)
+
+	for _, root := range roots {
+		f.scanRoot(root, scanChan)
+	}
+	close(scanChan)
 	logger.Info("所有目录扫描及任务分发完成")
 }
 
@@ -179,6 +361,7 @@ func (f *FileSystemIndex) setupWatches(fd int, scanChan <-chan *ScanResult) {
 		watchWg.Add(1)
 		go func() {
 			defer watchWg.Done()
+			defer safeRecover("setupWatches worker")
 			for result := range scanChan {
 				if result.IsDir {
 					// 1. 更新数据库/内存索引
@@ -574,51 +757,60 @@ func (f *FileSystemIndex) runEventLoop(fd int) {
 		n, _ := unix.Read(fd, buf)
 		var offset uint32
 		for offset < uint32(n) {
-			event := (*unix.InotifyEvent)(unsafe.Pointer(&buf[offset]))
-			// 逻辑分支处理
-			mask := event.Mask
+			// 单个事件处理包 recover，防止任一事件 panic 导致整个服务退出
+			var eventLen uint32
+			func() {
+				defer safeRecover("runEventLoop 事件处理")
+				event := (*unix.InotifyEvent)(unsafe.Pointer(&buf[offset]))
+				// 先计算事件长度并交给外层递增，panic/return 时也不会死循环
+				eventLen = uint32(unix.SizeofInotifyEvent) + event.Len
+				// 逻辑分支处理
+				mask := event.Mask
 
-			if mask == 0 {
-				logger.Warn("警告：接收到无效的 inotify 事件")
-				continue
-			}
-			name := unix.ByteSliceToString(buf[offset+unix.SizeofInotifyEvent : offset+unix.SizeofInotifyEvent+event.Len])
-
-			offset += unix.SizeofInotifyEvent + event.Len
-
-			if name == "" || name == "." || name == ".." {
-				continue
-			}
-			isDir := (mask & unix.IN_ISDIR) != 0
-
-			if !isDir && f.ignoreSuffix(name) {
-				continue
-			}
-			// 解析事件名称
-			eventDesc := getEventNames(mask)
-
-			parentOffset := GetWdPath(int(event.Wd))
-			dirPath := GetPathUint64(parentOffset)
-			fullPath := filepath.Join(dirPath, name)
-
-			if mask&(unix.IN_MOVED_FROM|unix.IN_MOVED_TO) != 0 {
-				zap.L().Info("处理移动事件", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
-				f.handleMoveEvent(event, fullPath, fd, name, isDir, dirPath)
-			} else if mask&(unix.IN_DELETE_SELF) != 0 {
-				zap.L().Info("处理删除事件 1", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
-				f.Remove(dirPath, isDir)
-			} else if mask&unix.IN_DELETE != 0 {
-				zap.L().Info("处理删除事件 2", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
-				f.Remove(fullPath, isDir)
-			} else {
-				if isDir {
-					zap.L().Info("创建或更新目录", zap.String("事件", eventDesc), zap.String("路径", fullPath))
-					f.UpsertDir(fullPath, name, dirPath, time.Now())
-				} else {
-					zap.L().Info("创建或更新文件", zap.String("事件", eventDesc), zap.String("路径", fullPath))
-					f.Upsert(fullPath)
+				if mask == 0 {
+					logger.Warn("警告：接收到无效的 inotify 事件")
+					return
 				}
+				name := unix.ByteSliceToString(buf[offset+unix.SizeofInotifyEvent : offset+unix.SizeofInotifyEvent+event.Len])
+
+				if name == "" || name == "." || name == ".." {
+					return
+				}
+				isDir := (mask & unix.IN_ISDIR) != 0
+
+				if !isDir && f.ignoreSuffix(name) {
+					return
+				}
+				// 解析事件名称
+				eventDesc := getEventNames(mask)
+
+				parentOffset := GetWdPath(int(event.Wd))
+				dirPath := GetPathUint64(parentOffset)
+				fullPath := filepath.Join(dirPath, name)
+
+				if mask&(unix.IN_MOVED_FROM|unix.IN_MOVED_TO) != 0 {
+					zap.L().Info("处理移动事件", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
+					f.handleMoveEvent(event, fullPath, fd, name, isDir, dirPath)
+				} else if mask&(unix.IN_DELETE_SELF) != 0 {
+					zap.L().Info("处理删除事件 1", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
+					f.Remove(dirPath, isDir)
+				} else if mask&unix.IN_DELETE != 0 {
+					zap.L().Info("处理删除事件 2", zap.Uint32("mask", event.Mask), zap.String("事件", eventDesc), zap.String("路径", fullPath))
+					f.Remove(fullPath, isDir)
+				} else {
+					if isDir {
+						zap.L().Info("创建或更新目录", zap.String("事件", eventDesc), zap.String("路径", fullPath))
+						f.UpsertDir(fullPath, name, dirPath, time.Now())
+					} else {
+						zap.L().Info("创建或更新文件", zap.String("事件", eventDesc), zap.String("路径", fullPath))
+						f.Upsert(fullPath)
+					}
+				}
+			}()
+			if eventLen == 0 {
+				break // 防御：事件长度异常时跳出，避免死循环
 			}
+			offset += eventLen
 		}
 	}
 }
@@ -724,7 +916,6 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 	}
 
 	indexManager.RemoveFromIndex(oldName, id)
-	WriteWALRename(id, time, oldPath, newPath)
 
 	node := Nodes[id]
 	// 获取父节点信息
@@ -734,6 +925,34 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 
 	// 1. 将字符串存入字节块
 	pOff, pLen, ppOff, ppHash := Store.PutPath(newPath)
+
+	// 【修复】目标路径已存在节点时（覆盖重命名），先彻底清理旧节点，防止孤立节点累积导致重复记录
+	if existingOff, existingHash := GetPathOff(newPath); existingOff != 0 {
+		if existingID, exists := PathMap[existingOff]; exists && existingID != id {
+			if existingNode, nodeExists := Nodes[existingID]; nodeExists {
+				// 从旧父节点的子节点集合中移除
+				if children, ok := TreeMap[existingNode.ParentID]; ok {
+					delete(children, existingID)
+				}
+				// 更新父节点大小
+				f.UpsertParentSize(existingID, -existingNode.Size)
+				// 清理搜索索引 (N-gram)
+				indexManager.RemoveFromIndex(Store.Get(existingNode.NameOff, existingNode.NameLen), existingID)
+				WriteWAL(OpDelete, &existingNode, newPath)
+				// 清理路径索引
+				delete(PathMap, existingOff)
+				delete(PathHashIdMap, existingHash)
+				DeleteWd(existingOff)
+				// 清理节点
+				delete(Nodes, existingID)
+				delete(ChildTreeMap, existingID)
+				delete(TreeMap, existingID)
+				searchCache.InvalidateByID(existingID)
+			}
+		}
+	}
+	WriteWALRename(id, time, oldPath, newPath)
+
 	// 从完整路径中计算文件名的偏移量，避免重复存储
 	dirLen := len(newPath) - len(newName)
 	nOff := pOff + uint64(dirLen)

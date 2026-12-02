@@ -9,7 +9,8 @@
     <script src="https://cdn-swg.swagger.vip/js/element-ui-2.15.10.js"></script>
     <script src="https://cdn-swg.swagger.vip/js/axios.min.js"></script>
     <style>
-        body, html {
+        body,
+        html {
             position: absolute;
             top: 0;
             bottom: 0;
@@ -29,6 +30,40 @@
             font-weight: bold;
             border-radius: 2px;
         }
+
+        /* ========== 新增：行高亮样式 ========== */
+        /* 行高亮基础样式 */
+        .highdelete-row {
+            background-color: #ffe6e6 !important; /* 几乎白色带一丝粉 */
+            border-left: 3px solid #ffa0a0 !important;
+        }
+
+        .highdelete-row td {
+            background-color: #ffe6e6 !important;
+        }
+
+        .el-table .highdelete-row:hover > td {
+            background-color: #ffcccc !important; /* 悬停时淡粉 */
+        }
+
+        .highlight-row {
+            background-color: #ecf5ff !important;
+            /* 浅蓝色背景 */
+            border-left: 3px solid #409eff !important;
+            /* 左侧蓝色边框 */
+            transition: background-color 0.15s ease;
+        }
+
+        .highlight-row td {
+            background-color: #ecf5ff !important;
+        }
+
+        /* 鼠标悬停时保持高亮优先 */
+        .el-table .highlight-row:hover > td {
+            background-color: #d9ecff !important;
+        }
+
+        /* ========== 高亮样式结束 ========== */
 
         /* 移动端适配样式 */
         @media screen and (max-width: 768px) {
@@ -57,7 +92,6 @@
                 overflow-x: hidden;
             }
 
-            /* 表单响应式 */
             .demo-form-inline .el-form-item {
                 margin-bottom: 12px;
             }
@@ -73,7 +107,6 @@
                 line-height: 36px;
             }
 
-            /* 按钮适配 */
             .el-button--small {
                 padding: 8px 12px;
                 font-size: 13px;
@@ -90,7 +123,6 @@
                 font-size: 12px;
             }
 
-            /* 表格移动端优化 */
             .el-table {
                 font-size: 12px;
                 width: 100% !important;
@@ -109,18 +141,15 @@
                 padding: 6px 4px;
             }
 
-            /* 隐藏不必要的列 */
             .mobile-hide {
                 display: none !important;
             }
 
-            /* 操作按钮优化 */
             .el-table .el-button--small {
                 padding: 4px 8px;
                 font-size: 11px;
             }
 
-            /* 分页适配 */
             .pagination-container {
                 text-align: center !important;
                 padding: 10px 0;
@@ -145,7 +174,6 @@
                 display: none;
             }
 
-            /* 对话框适配 */
             .el-dialog {
                 width: 90% !important;
                 margin: 10vh auto !important;
@@ -159,7 +187,6 @@
                 font-size: 13px;
             }
 
-            /* 折叠面板适配 */
             .el-collapse-item__header {
                 font-size: 13px;
                 padding: 10px 15px;
@@ -169,7 +196,6 @@
                 padding: 10px 15px;
             }
 
-            /* 关键词显示框 */
             .keyword-display-mobile {
                 padding: 6px 10px;
                 background: #f0f9ff;
@@ -179,7 +205,6 @@
                 margin-top: 8px;
             }
 
-            /* 触摸优化 */
             .el-button {
                 min-height: 40px;
                 min-width: 40px;
@@ -192,9 +217,18 @@
             .el-table__row {
                 min-height: 44px;
             }
+
+            /* 移动端高亮行适配 */
+            .highlight-row {
+                border-left-width: 2px !important;
+            }
+
+            /* 移动端高亮行适配 */
+            .highdelete-row {
+                border-left-width: 2px !important;
+            }
         }
 
-        /* 超小屏幕适配 */
         @media screen and (max-width: 480px) {
             #app {
                 margin-top: 5px !important;
@@ -217,13 +251,11 @@
                 width: 95% !important;
             }
 
-            /* 进一步简化分页 */
             .el-pagination__total {
                 display: none;
             }
         }
 
-        /* 横向滚动提示 */
         .mobile-scroll-hint {
             display: none;
             text-align: center;
@@ -241,13 +273,11 @@
             }
         }
 
-        /* 移动端表格容器 */
         .mobile-table-wrapper {
             overflow-x: auto;
             -webkit-overflow-scrolling: touch;
         }
 
-        /* 触摸反馈 */
         @media (hover: none) and (pointer: coarse) {
             .el-button:active {
                 opacity: 0.8;
@@ -259,7 +289,6 @@
             }
         }
 
-        /* 防止文本选择干扰触摸 */
         .el-table__expand-ico {
             user-select: none;
             -webkit-user-select: none;
@@ -270,14 +299,12 @@
             -webkit-user-select: none;
         }
 
-        /* 允许表格内容可选择和复制 */
         .el-table td,
         .el-table th {
             user-select: text !important;
             -webkit-user-select: text !important;
         }
 
-        /* 表格样式优化 */
         .el-table {
             font-size: 14px;
         }
@@ -300,19 +327,16 @@
             height: 44px;
         }
 
-        /* 隐藏不必要的列 */
         .mobile-hide {
             display: none !important;
         }
 
-        /* 移动端表格横向滚动优化 */
         .mobile-table-wrapper {
             overflow-x: auto;
             -webkit-overflow-scrolling: touch;
             padding-bottom: 10px;
         }
 
-        /* 确保固定列在移动端也正常工作 */
         .el-table__fixed {
             box-shadow: 2px 0 8px rgba(0, 0, 0, 0.15);
         }
@@ -327,7 +351,6 @@
             line-height: 32px;
         }
 
-        /* 按钮适配 */
         .el-button--small {
             padding: 8px 12px;
             font-size: 13px;
@@ -340,7 +363,6 @@
             -webkit-user-select: none;
         }
 
-        /* 去除Element UI默认按钮间距 */
         .el-button + .el-button {
             margin-left: 0 !important;
         }
@@ -426,8 +448,8 @@
                                             <el-col :xs="24" :sm="8" :md="8" :lg="8">
                                                 <el-form-item label="排序方式"
                                                               :label-width="isMobile ? '70px' : '80px'">
-                                                    <el-select v-model="listQuery.sortBy"
-                                                               :size="isMobile ? 'mini' : 'small'"                                                               style="width: 100%;">
+                                                    <el-select v-model="listQuery.sortBy" @change="sortChange"
+                                                               :size="isMobile ? 'mini' : 'small'" style="width: 100%;">
                                                         <el-option label="时间" :value="0"></el-option>
                                                         <el-option label="名称" :value="1"></el-option>
                                                         <el-option label="大小" :value="2"></el-option>
@@ -437,7 +459,7 @@
                                             <el-col :xs="24" :sm="8" :md="8" :lg="8">
                                                 <el-form-item label="排序顺序"
                                                               :label-width="isMobile ? '70px' : '80px'">
-                                                    <el-radio-group v-model="listQuery.sortOrder"
+                                                    <el-radio-group v-model="listQuery.sortOrder" @change="sortOrderChange"
                                                                     :size="isMobile ? 'mini' : 'small'">
                                                         <el-radio-button :label="0">降序</el-radio-button>
                                                         <el-radio-button :label="1">升序</el-radio-button>
@@ -488,13 +510,17 @@
                         <i class="el-icon-info"></i> 左右滑动查看完整表格
                     </div>
                     <div class="mobile-table-wrapper">
+                        <!-- ========== 修改：添加 row-class-name 属性 ========== -->
                         <el-table
                                 ref="multipleTable"
                                 tooltip-effect="dark"
                                 :data="tableData"
+                                row-key="id"
                                 @selection-change="handleSelectionChange"
                                 style="width: 100%"
-                                :class="{'mobile-table': isMobile}">
+                                :class="{'mobile-table': isMobile}"
+                                row-class-name="table-row"
+                                :row-class-name="setRowClassName">   <!-- 新增 -->>
                             <el-table-column
                                     type="selection"
                                     :width="isMobile ? 45 : 50">
@@ -505,6 +531,7 @@
                                     :width="isMobile ? 120 : 200"
                                     show-overflow-tooltip>
                                 <template slot-scope="scope">
+                                    <!-- 点击链接时触发 skip，同时行高亮 -->
                                     <el-link :underline="false" @click="skip(scope.row)"><span
                                             v-html="scope.row.name"></span></el-link>
                                 </template>
@@ -602,9 +629,9 @@
                     </el-form-item>
                 </el-form>
                 <span slot="footer" class="dialog-footer">
-                    <el-button @click="handleClose">取 消</el-button>
-                    <el-button type="primary" @click="login">确 定</el-button>
-                </span>
+    <el-button @click="handleClose">取 消</el-button>
+    <el-button type="primary" @click="login">确 定</el-button>
+</span>
             </el-dialog>
 
             <el-dialog
@@ -650,9 +677,9 @@
                     </el-form-item>
                 </el-form>
                 <span slot="footer" class="dialog-footer">
-                    <el-button @click="handleCloseAdd">取 消</el-button>
-                    <el-button type="primary" @click="addWatch" :loading="addLoading">确 定</el-button>
-                </span>
+    <el-button @click="handleCloseAdd">取 消</el-button>
+    <el-button type="primary" @click="addWatch" :loading="addLoading">确 定</el-button>
+</span>
             </el-dialog>
         </div>
     </template>
@@ -667,8 +694,8 @@
         key: null,
         searchText: null,
         fileType: 0,
-        sortBy: 0,
-        sortOrder: 0
+        sortBy: Number(localStorage.getItem("fileSwageerSortBy")) || 0,
+        sortOrder: Number(localStorage.getItem("fileSwageerSortOrder")) || 0
     };
     const defualtLogin = {
         name: "",
@@ -696,7 +723,7 @@
                 hostNameData: [],
                 userData: [],
                 total: null,
-                keyNum: localStorage.getItem("fileSwageerKeyNum") || 2,
+                keyNum: Number(localStorage.getItem("fileSwageerKeyNum")) || 2,
                 config_url: "",
                 // config_url: "",
                 skipReplace: "",
@@ -708,8 +735,10 @@
                 token: null,
                 multipleSelection: [],
                 compareResult: {},
-                activeCollapseNames: localStorage.getItem("fileSwageerAdvancedOpen") === "true" ? ["advanced"] : []
-
+                activeCollapseNames: localStorage.getItem("fileSwageerAdvancedOpen") === "true" ? ["advanced"] : [],
+                // ========== 新增：记录当前高亮行的路径 ==========
+                highlightedPaths: [],
+                highDeletePaths: [],
             }
         },
         created() {
@@ -737,6 +766,12 @@
             window.removeEventListener('resize', this.checkMobile);
         },
         methods: {
+            sortOrderChange(val){
+                localStorage.setItem("fileSwageerSortOrder", val)
+            },
+            sortChange(val){
+                localStorage.setItem("fileSwageerSortBy", val)
+            },
             getUrlOptions() {
                 axios.get(this.config_url + "/filess/openUrl").then(res => {
                     if (res.data.status === 200) {
@@ -910,6 +945,7 @@
                 }
                 axios.post(url, data).then(res => {
                     if (res.data.status === 200) {
+                        this.highDeletePaths.push(row.id)
                         this.$message.success(res.data.message);
                         this.dialogVisibleAdd = false
                     } else {
@@ -936,9 +972,20 @@
                 }
                 localStorage.setItem("fileSwageerRadio", val)
             },
+            // ========== 修改：skip 方法添加高亮逻辑 ==========
             skip(row) {
-                let path = row.path.replace(this.skipReplace, this.skipUrl)
-                window.open(path);
+                // 未高亮：添加路径
+                this.highlightedPaths.push(row.id);
+                // 打开路径
+                const raw = row.path.replace(this.skipReplace, this.skipUrl);
+                const path = this.encodeUrl(raw);
+                window.open(path, '_blank');
+            },
+            /**
+             * 编码整段 URL：保留 : / ? & =，把中文、空格、# 等全部转义
+             */
+            encodeUrl(url) {
+                return encodeURI(url).replace(/#/g, '%23');
             },
             isDir(row) {
                 if (!row.size || (row.dir && row.dir === 1)) {
@@ -949,6 +996,9 @@
             handleSearch() {
                 this.listQuery.pageNum = 1;
                 this.listQuery.offset = 0
+                // ========== 新增：搜索时重置高亮 ==========
+                this.highlightedPaths = [];
+                this.highDeletePaths = [];
                 this.getList();
             },
             async getClipboardContent() {
@@ -963,6 +1013,9 @@
             },
             handleCurrentChange(val) {
                 window.scrollTo(0, 0);
+                // ========== 新增：切换页码时重置高亮 ==========
+                this.highlightedPaths = [];
+                this.highDeletePaths = [];
                 this.getList();
             },
             clearAllCookies() {
@@ -987,6 +1040,9 @@
                 this.listQuery.pageNum = 1;
                 this.listQuery.offset = 0
                 this.listQuery.pageSize = val;
+                // ========== 新增：切换每页条数时重置高亮 ==========
+                this.highlightedPaths = [];
+                this.highDeletePaths = [];
                 this.getList();
             },
             formatFileSize(sizeInBytes) {
@@ -1043,12 +1099,16 @@
                 const sortedStrings = stringList.sort((a, b) => b.length - a.length);
                 return sortedStrings.slice(0, this.keyNum);
             },
+            // ========== 修改：getList 中重置高亮 ==========
             async getList() {
                 if (!this.listQuery.key) {
                     return
                 }
                 let arr = []
                 this.toggleLoading()
+                // 每次刷新数据时重置高亮（因为数据变了，之前高亮的行可能已不存在）
+                this.highlightedPaths = [];
+                this.highDeletePaths = [];
                 if (this.splitFlag) {
                     arr = this.getLongestTwoStrings(this.splitBySymbols(this.listQuery.key));
                 } else {
@@ -1121,6 +1181,15 @@
 
             escapeRegExp(string) {
                 return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            },
+            setRowClassName({row}) {
+                // 如果当前行的路径在 highlightedPaths 中，返回高亮类名
+                if (this.highDeletePaths.includes(row.id)) {
+                    return 'highdelete-row'
+                } else if (this.highlightedPaths.includes(row.id)) {
+                    return 'highlight-row'
+                }
+                return '';
             },
             addWatch() {
                 this.toggleAddLoading()
