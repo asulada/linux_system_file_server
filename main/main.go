@@ -170,6 +170,12 @@ func search(c *gin.Context) {
 		})
 		return
 	}
+	// 启动后 N-gram 索引在后台重建，建好之前搜索会返回空结果，
+	// 明确告知调用方"稍后重试"比给个假空集更安全
+	if !searchReady.Load() {
+		SendResponse(c, http.StatusServiceUnavailable, "搜索索引正在构建中，请稍后重试", nil)
+		return
+	}
 	result := fileSystem.Search(req)
 	SendResponse(c, http.StatusOK, "", result)
 }
@@ -326,7 +332,7 @@ func deleteInvalid(context *gin.Context) {
 
 	indexManager.RemoveFromIndex(name, nodeID)
 
-	delete(Nodes, nodeID)
+	DeleteNodeFromMap(nodeID)
 
 	searchCache.InvalidateByID(nodeID)
 	WriteWALInvalidDelete(&node, name)

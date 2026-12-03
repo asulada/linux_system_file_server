@@ -6,8 +6,6 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
-
-	"go.uber.org/zap"
 )
 
 // getNextRunTime 计算下一个执行时间（每天指定时刻）
@@ -62,27 +60,16 @@ func (f *FileSystemIndex) StartPersistenceTask(ctx context.Context, storagePath 
 				logger.Infof("收到信号 [%v]，正在执行安全退出前的数据保存...", sig)
 				start := time.Now()
 
-				if err := SaveSnapshot(storagePath); err != nil {
-					logger.Errorw("退出前保存失败: ", zap.Error(err))
-				} else {
-					// 快照保存成功后，清理 WAL 文件
-					walMu.Lock()
-					if err := os.Remove(selfConfig.WalPath); err == nil {
-						logger.Info("WAL 文件已清理")
-					}
-					walMu.Unlock()
-				}
+				// 优先写增量：退出时不必重写整个索引。
+				// 固化失败时 WAL 会保留，下次启动重放即可。
+				CheckpointNow("收到退出信号")
 
 				logger.Infof("数据已安全持久化，耗时: %v", time.Since(start))
 				os.Exit(0)
 
 			case <-ctx.Done():
 				// 如果父 context 被取消（用于程序内部逻辑退出）
-				if err := SaveSnapshot(storagePath); err == nil {
-					walMu.Lock()
-					os.Remove(selfConfig.WalPath)
-					walMu.Unlock()
-				}
+				CheckpointNow("context 取消")
 				return
 			}
 		}()

@@ -81,6 +81,16 @@ func SetRealID(id uint64, isDir bool) uint64 {
 }
 func SetNode(node *FileNode) {
 	Nodes[node.ID] = *node
+	// 记进脏集合，供下一次增量快照落盘。
+	// 批量加载期间 dirtyEnabled 为 false，不会把"读盘"误记成"变更"。
+	markNodeDirty(node.ID)
+}
+
+// DeleteNodeFromMap 是 delete(Nodes, id) 的唯一入口。
+// 集中在这里是为了同时维护增量快照的删除集合。
+func DeleteNodeFromMap(id uint64) {
+	delete(Nodes, id)
+	markNodeDeleted(id)
 }
 
 type MoveEvent struct {

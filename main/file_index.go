@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"hash/fnv"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/roaring64"
@@ -87,6 +89,14 @@ func (mgr *IndexManager) RemoveFromIndex(name string, id uint64) {
 		}
 		shard.mu.Unlock()
 	}
+
+	// 后台正在全量重建索引时，构建线程可能还没处理到 id，此时 Remove 是空操作。
+	// 记下来，等构建结束后补一次，避免残留幽灵条目。
+	if ngramBuilding.Load() {
+		pendingRemovalsMu.Lock()
+		pendingRemovals = append(pendingRemovals, pendingRemoval{name: name, id: id})
+		pendingRemovalsMu.Unlock()
+	}
 }
 
 func (mgr *IndexManager) generateNgrams(path string) []string {
@@ -110,7 +120,93 @@ var (
 	// N-gram 索引更新队列（保证顺序执行）
 	ngramUpdateChan = make(chan func(), 10000)
 	ngramOnce       sync.Once
+
+	// searchReady 表示 N-gram 索引已构建完成；false 时 /search 返回 503。
+	// 启动时先加载 Nodes/PathMap/TreeMap（快），索引交给后台构建，
+	// 这样 /changed、/list、/digest 不必等索引建完就能用。
+	searchReady atomic.Bool
+
+	// ngramBuilding 表示后台正在全量构建 N-gram 索引。
+	ngramBuilding atomic.Bool
+
+	// pendingRemovals 记录构建期间发生的删除，构建结束后补一次 Remove。
+	pendingRemovalsMu sync.Mutex
+	pendingRemovals   []pendingRemoval
 )
+
+type pendingRemoval struct {
+	name string
+	id   uint64
+}
+
+// buildNgramIndexAsync 在后台为所有已加载节点重建 N-gram 索引。
+//
+// 分批持读锁取"ID + 文件名"，锁外做索引写入（AddToIndex 自带分片锁），
+// 避免长时间持有全局读锁把 inotify 事件循环卡住。
+func buildNgramIndexAsync() {
+	go func() {
+		defer safeRecover("后台构建 N-gram 索引")
+
+		ngramBuilding.Store(true)
+		start := time.Now()
+
+		mu.RLock()
+		ids := make([]uint64, 0, len(Nodes))
+		for id := range Nodes {
+			ids = append(ids, id)
+		}
+		mu.RUnlock()
+
+		const batchSize = 4096
+		indexed := 0
+		type nameID struct {
+			id   uint64
+			name string
+		}
+		batch := make([]nameID, 0, batchSize)
+
+		for i := 0; i < len(ids); i += batchSize {
+			end := i + batchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+
+			batch = batch[:0]
+			mu.RLock()
+			for _, id := range ids[i:end] {
+				if node, ok := Nodes[id]; ok {
+					batch = append(batch, nameID{
+						id:   id,
+						name: Store.Get(node.NameOff, node.NameLen),
+					})
+				}
+			}
+			mu.RUnlock()
+
+			for _, item := range batch {
+				indexManager.AddToIndex(item.name, item.id)
+				indexed++
+			}
+			runtime.Gosched()
+		}
+
+		// 补上构建期间发生的删除
+		ngramBuilding.Store(false)
+		pendingRemovalsMu.Lock()
+		pend := pendingRemovals
+		pendingRemovals = nil
+		pendingRemovalsMu.Unlock()
+		for _, p := range pend {
+			indexManager.RemoveFromIndex(p.name, p.id)
+		}
+
+		searchReady.Store(true)
+		logger.Infow("搜索索引构建完成",
+			"节点数", indexed,
+			"补删", len(pend),
+			"耗时", time.Since(start).String())
+	}()
+}
 
 // startNgramWorker 启动 N-gram 索引更新工作协程（只启动一次）
 func startNgramWorker() {
@@ -357,8 +453,6 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 		}
 	}
 	mu.RUnlock()
-
-	// 4. 💾 异步/同步写入缓存 (Set 内部直接存储这两份新创建的独立切片)
 	searchCache.Set(cacheKey, dirIDs, fileIDs)
 
 	// 5. 📊 未命中缓存时，同样采用你的高性能按需截取算法进行分页返回

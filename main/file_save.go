@@ -35,27 +35,79 @@ func CheckAndCheckpoint() {
 	}
 
 	logger.Info("WAL 文件过大，开始执行 Checkpoint...")
+	CheckpointNow("WAL 超过阈值")
+}
 
-	// 3. 执行全量快照 (SaveSnapshot 会生成 index.db)
-	// 注意：SaveSnapshot 内部会加 RLock，保证数据一致性
-	err = SaveSnapshot(selfConfig.DumpPath)
-	if err != nil {
-		logger.Errorw("快照保存失败，推迟清理 WAL", zap.Error(err))
-		return
+// CheckpointNow 把当前内存状态固化到磁盘并清空 WAL。
+//
+// 优先写增量（只写脏节点）；增量链太长、或脏节点占比过高时改写全量基线。
+// 固化失败时保留 WAL 不动，下次重放还能把数据捞回来。
+func CheckpointNow(reason string) {
+	FlushWAL()
+
+	// 先取脏集合快照：写盘成功后按这份快照清，写盘期间新增的脏不会被误清
+	upserts, deletes := takeDirty()
+
+	if shouldMergeDeltas(selfConfig.DumpPath) {
+		logger.Infow("增量链已达到合并条件，写全量基线", "触发", reason)
+		if err := mergeDeltas(selfConfig.DumpPath); err != nil {
+			logger.Errorw("合并增量失败，推迟清理 WAL", zap.Error(err))
+			return
+		}
+		clearDirtyIDs(upserts, deletes)
+	} else {
+		written, needFull, err := SaveDelta(selfConfig.DumpPath)
+		if err != nil {
+			logger.Errorw("增量快照保存失败，推迟清理 WAL", zap.Error(err))
+			return
+		}
+		if needFull {
+			logger.Infow("脏节点占比过高，改写成全量基线", "脏节点", written, "触发", reason)
+			if err := mergeDeltas(selfConfig.DumpPath); err != nil {
+				logger.Errorw("全量快照保存失败，推迟清理 WAL", zap.Error(err))
+				return
+			}
+			clearDirtyIDs(upserts, deletes)
+		} else {
+			logger.Infow("增量快照已保存", "节点数", written, "触发", reason)
+		}
 	}
 
-	// 4. 快照保存成功后，安全清空 WAL
-	// 使用原子操作：先重命名旧日志（备份），再创建新的
 	walMu.Lock()
 	defer walMu.Unlock()
-
-	err = os.Remove(selfConfig.WalPath)
-	if err != nil {
+	if err := os.Remove(selfConfig.WalPath); err != nil && !os.IsNotExist(err) {
 		logger.Errorw("清空 WAL 失败", zap.Error(err))
 		return
 	}
+	logger.Infow("Checkpoint 完成，WAL 已重置", "触发", reason)
+}
 
-	logger.Info("Checkpoint 完成，WAL 已重置，系统已达到最简状态")
+// walSize 返回当前 WAL 文件大小，不存在时返回 0。
+func walSize() int64 {
+	info, err := os.Stat(selfConfig.WalPath)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// coldStartPersist 在冷启动扫描结束后把结果写成基线，并清掉扫描期间写的 WAL。
+// 冷启动时 dirtyEnabled 是关的（扫描不算"变更"），所以必须全量落盘。
+func coldStartPersist(storagePath string) {
+	FlushWAL()
+	if err := SaveSnapshot(storagePath); err != nil {
+		logger.Errorw("冷启动快照保存失败", zap.Error(err))
+		return
+	}
+	removeAllDeltas(storagePath)
+
+	walMu.Lock()
+	if err := os.Remove(selfConfig.WalPath); err != nil && !os.IsNotExist(err) {
+		logger.Errorw("冷启动清理 WAL 失败", zap.Error(err))
+	}
+	walMu.Unlock()
+
+	logger.Infow("冷启动快照已保存，WAL 已清理", "节点数", len(Nodes))
 }
 
 const (
@@ -115,10 +167,10 @@ func onReplayDone() {
 func ReplayWAL() {
 	file, err := os.Open(selfConfig.WalPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			logger.Warn("WAL 文件不存在，跳过重放") // ← 添加这行
+		// checkpoint 之后 WAL 会被删除，不存在是正常状态，不必报错
+		if !os.IsNotExist(err) {
+			logger.Errorw("打开 WAL 文件失败", zap.Error(err))
 		}
-		logger.Errorw("打开 WAL 文件失败", zap.Error(err))
 		return
 	}
 	defer file.Close()
@@ -240,6 +292,7 @@ func DeleteInvalidNode(id uint64, name string) {
 	defer mu.Unlock()
 
 	delete(Nodes, id)
+	markNodeDeleted(id)
 
 	indexManager.RemoveFromIndex(name, id)
 
@@ -264,7 +317,10 @@ func MarkNodeInvalid(n FileNode, name string) {
 	}
 
 	SetNode(node)
-	indexManager.AddToIndex(name, node.ID)
+	// 批量加载阶段跳过，交给后台统一重建
+	if searchReady.Load() {
+		indexManager.AddToIndex(name, node.ID)
+	}
 }
 
 // UpdateNodeMetadata 仅更新节点的元数据（用于 WAL 重放时的更新操作）
@@ -506,7 +562,10 @@ func LoadSnapshot(filePath string) error {
 			n.NameOff = nOff
 			n.NameLen = nLen
 			SetNode(&n)
-			indexManager.AddToIndex(str, n.ID)
+			// 同样跳过 N-gram：批量加载时交给后台统一重建
+			if searchReady.Load() {
+				indexManager.AddToIndex(str, n.ID)
+			}
 
 			// 线程安全地更新最大 ID
 			newID := n.GetRealID()
@@ -635,7 +694,10 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 	}
 	fileSystem.UpsertParentSize(id, node.Size) // 加到新父节点上
 	//NameSort = true
-	indexManager.AddToIndex(newName, id)
+	// 批量加载阶段跳过，交给后台统一重建
+	if searchReady.Load() {
+		indexManager.AddToIndex(newName, id)
+	}
 }
 
 // WAL 异步写入器

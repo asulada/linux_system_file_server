@@ -183,6 +183,11 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	fd, _ := unix.InotifyInit()
 
 	f.fd = fd
+
+	// 批量加载阶段：关闭脏追踪，也跳过逐条建 N-gram。
+	// 这一段是"读盘"，不是"变更"；N-gram 交给末尾的 buildNgramIndexAsync 统一重建。
+	dirtyEnabled.Store(false)
+
 	// 1. 尝试从二进制文件加载
 	err := LoadSnapshot(storagePath)
 	if err != nil {
@@ -192,12 +197,34 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 		if rmErr := os.Remove(selfConfig.WalPath); rmErr == nil {
 			logger.Warnw("已丢弃与快照不匹配的 WAL 文件，将全量重扫", "路径", selfConfig.WalPath)
 		}
+		// 基线不可用时，残留的增量文件同样不可信
+		removeAllDeltas(storagePath)
 	}
+
+	// 2. 应用增量快照（基线之后累积的变更）
+	if applied := applyAllDeltas(storagePath); applied > 0 {
+		logger.Infow("已应用增量快照", "份数", applied)
+	}
+
+	// 3. 重放 WAL。
+	// dirtyEnabled 在这里打开：重放产生的变更必须落盘，否则下次 checkpoint
+	// 清掉 WAL 时会一起丢掉（快照和 delta 都不含它们）。
+	// replaying 关掉 WAL 写入，避免 Remove 等路径把重放本身又写回日志。
+	dirtyEnabled.Store(true)
+	replaying.Store(true)
 	ReplayWAL()
+	replaying.Store(false)
 
 	// 快照加载 / WAL 重放之后统一重算目录 Size：
 	// 重放路径对"父目录累计大小"的维护与在线增量不同步，不重算会让目录 Size 在崩溃重启后漂移
 	onReplayDone()
+
+	// 重放完立刻固化并清空 WAL：
+	// 1) 重放的变更进入 delta，不会随 WAL 一起丢；
+	// 2) 下次重启不必再重放同一批累积记录。
+	if walSize() > 0 {
+		CheckpointNow("启动重放完成")
+	}
 
 	//加载到数据
 	if err == nil && len(Nodes) > 0 {
@@ -240,6 +267,9 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 		}()
 	} else {
 		logger.Info("冷启动：正在遍历磁盘初始化...")
+		// 冷启动扫描是"读盘"不是"变更"：关掉脏追踪（否则百万节点全标脏），
+		// 扫描结束后直接写一份全量基线
+		dirtyEnabled.Store(false)
 		// 只扫描已挂载的根目录，未挂载的启动后台等待（挂载成功后自动扫描监听）
 		readyRoots := make([]string, 0, len(roots))
 		for _, root := range roots {
@@ -254,6 +284,8 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 
 		go f.ParallelBFSScan(readyRoots, scanChan)
 		f.setupWatches(fd, scanChan)
+		dirtyEnabled.Store(true)
+		go coldStartPersist(storagePath)
 	}
 
 	// 后台监控所有根目录的挂载状态，挂载恢复时自动重新扫描监听
@@ -261,6 +293,14 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 
 	go f.runEventLoop(fd)
 	go f.StartPersistenceTask(context.Background(), storagePath)
+
+	// 到这里 Nodes 已是完整状态（热启动加载完 / 冷启动扫描完），
+	// 打开脏追踪：之后的变更才会进增量快照。
+	dirtyEnabled.Store(true)
+
+	// 后台重建 N-gram 搜索索引；建好之前 /search 返回 503，
+	// /changed、/list、/digest 不受影响。
+	buildNgramIndexAsync()
 }
 
 // scanRoot 扫描单个根目录，将结果发送到 scanChan。
@@ -558,7 +598,10 @@ func (f *FileSystemIndex) Upsert(path string) {
 	f.UpsertParentSize(id, info.Size())
 	//SizeSort = true
 	//NameSort = true
-	indexManager.AddToIndex(info.Name(), id)
+	// 批量加载阶段（冷启动扫描）跳过逐条建索引，末尾统一后台重建
+	if dirtyEnabled.Load() {
+		indexManager.AddToIndex(info.Name(), id)
+	}
 	WriteWAL(OpUpsert, node, path)
 	invalidated := searchCache.InvalidateByNewFile(info.Name())
 	if invalidated {
@@ -658,7 +701,9 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 	f.addWatch(f.fd, path, offset)
 	// 如果是新目录，启动异步扫描，补充已有内容
 	go f.scanDirectory(path)
-	indexManager.AddToIndex(name, id)
+	if dirtyEnabled.Load() {
+		indexManager.AddToIndex(name, id)
+	}
 	WriteWAL(OpUpsert, node, path)
 	invalidated := searchCache.InvalidateByNewFile(name)
 	if invalidated {
@@ -719,7 +764,9 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 
 		// 3. 清理搜索索引 (N-gram)
 		indexManager.RemoveFromIndex(Store.Get(node.NameOff, node.NameLen), currID)
-		WriteWAL(OpDelete, &node, curPath)
+		if !replaying.Load() {
+			WriteWAL(OpDelete, &node, curPath)
+		}
 
 		delete(PathMap, pathOff)
 		delete(PathHashIdMap, hash)
@@ -735,7 +782,7 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 		delete(TreeMap, currID)
 
 		// 6. 最后删除节点本身
-		delete(Nodes, currID)
+		DeleteNodeFromMap(currID)
 		searchCache.InvalidateByID(currID)
 	}
 
@@ -759,13 +806,15 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 
 			// 清理搜索索引
 			indexManager.RemoveFromIndex(Store.Get(node.NameOff, node.NameLen), id)
-			WriteWAL(OpDelete, &node, path)
+			if !replaying.Load() {
+				WriteWAL(OpDelete, &node, path)
+			}
 
 			// 清理 PathMap 和 Nodes
 			delete(PathMap, pathOffset)
 			delete(PathHashIdMap, hash)
 
-			delete(Nodes, id)
+			DeleteNodeFromMap(id)
 
 			// 清理反向索引
 			delete(ChildTreeMap, id)
@@ -1157,7 +1206,7 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 				delete(PathHashIdMap, existingHash)
 				DeleteWd(existingOff)
 				// 清理节点
-				delete(Nodes, existingID)
+				DeleteNodeFromMap(existingID)
 				delete(ChildTreeMap, existingID)
 				delete(TreeMap, existingID)
 				searchCache.InvalidateByID(existingID)
@@ -1311,7 +1360,10 @@ func ApplyToMemory(n *FileNode, path string) {
 	ChildTreeMap[n.ID] = n.ParentID
 
 	// 7. 恢复搜索索引 (N-gram)
-	indexManager.AddToIndex(name, n.ID)
+	// 批量加载阶段跳过，交给 buildNgramIndexAsync 后台统一重建
+	if searchReady.Load() {
+		indexManager.AddToIndex(name, n.ID)
+	}
 
 	// 8. 维护全局最大 ID，确保新产生的 ID 不冲突
 	realID := n.GetRealID()
@@ -1357,7 +1409,10 @@ func ApplyToMemoryUnLock(n *FileNode, path string) {
 	ChildTreeMap[n.ID] = n.ParentID
 
 	// 7. 恢复搜索索引 (N-gram)
-	indexManager.AddToIndex(name, n.ID)
+	// 批量加载阶段跳过，交给 buildNgramIndexAsync 后台统一重建
+	if searchReady.Load() {
+		indexManager.AddToIndex(name, n.ID)
+	}
 
 	// 8. 维护全局最大 ID，确保新产生的 ID 不冲突
 	realID := n.GetRealID()
