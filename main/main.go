@@ -50,6 +50,11 @@ type Config struct {
 	// 默认 false：这类事件量大且绝大多数不改变 size/mtime，只会白白消耗事件队列。
 	// 只有确实需要感知「纯改时间戳」类工具（rsync -t、tar 解包回写时间）时才打开。
 	WatchAttrib bool `mapstructure:"watchAttrib"`
+	// MaxDeltaFiles 允许累积的增量快照文件数，超过就合并成新基线。
+	// 合并一次要重写全量索引，节点越多越贵；调小则基线更新更勤、单次重写更小。
+	MaxDeltaFiles int `mapstructure:"maxDeltaFiles"`
+	// DeltaMergeRatio 增量文件总量超过基线的 1/N 就合并，默认 4（即 1/4）。
+	DeltaMergeRatio int `mapstructure:"deltaMergeRatio"`
 }
 
 func initLog() (*zap.SugaredLogger, func()) {
@@ -84,6 +89,8 @@ func initConfig() {
 	v.SetDefault("dumpPath", "./dump")
 	v.SetDefault("innerAddr", "127.0.0.1:9103")
 	v.SetDefault("watchAttrib", false)
+	v.SetDefault("maxDeltaFiles", 8)
+	v.SetDefault("deltaMergeRatio", 4)
 	if err := v.ReadInConfig(); err != nil {
 		logger.Errorw("err", zap.Error(err))
 	}

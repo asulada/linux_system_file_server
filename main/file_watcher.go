@@ -179,6 +179,7 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	// 默认不监听，只有 watchAttrib: true 时才加上
 	watchMask = buildWatchMask(selfConfig.WatchAttrib)
 	logger.Infow("inotify 监听掩码", "watchAttrib", selfConfig.WatchAttrib, "mask", watchMask)
+	logger.Infow("增量快照合并阈值", "maxDeltaFiles", maxDeltaFilesLimit(), "deltaMergeRatio", deltaMergeRatioLimit())
 
 	fd, _ := unix.InotifyInit()
 
@@ -187,6 +188,16 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	// 批量加载阶段：关闭脏追踪，也跳过逐条建 N-gram。
 	// 这一段是"读盘"，不是"变更"；N-gram 交给末尾的 buildNgramIndexAsync 统一重建。
 	dirtyEnabled.Store(false)
+
+	// 0. 基线不存在时，残留的增量文件无从应用（delta 记的是"相对基线的差异"）。
+	// 不丢弃的话，会在空索引上应用一批孤立节点，随后被判定为"热启动"而跳过全量扫描，
+	// 结果是索引残缺但服务不报错——手工删 index.db 想强制重扫时最容易踩到这个坑。
+	if _, statErr := os.Stat(storagePath); os.IsNotExist(statErr) {
+		if n := len(listDeltaFiles(storagePath)); n > 0 {
+			logger.Warnw("基线不存在但存在残留增量文件，已丢弃并全量重扫", "份数", n)
+		}
+		removeAllDeltas(storagePath)
+	}
 
 	// 1. 尝试从二进制文件加载
 	err := LoadSnapshot(storagePath)

@@ -40,11 +40,30 @@ const DeltaMagic = "DLTGO001"
 const DeltaVersion uint32 = 1
 
 const (
-	// maxDeltaFiles 是允许累积的增量文件数，超过就合并成新基线
-	maxDeltaFiles = 8
-	// deltaMergeRatio 表示 delta 总大小达到基线的 1/4 就合并
-	deltaMergeRatio = 4
+	// defaultMaxDeltaFiles 是允许累积的增量文件数，超过就合并成新基线
+	defaultMaxDeltaFiles = 8
+	// defaultDeltaMergeRatio 表示 delta 总大小达到基线的 1/4 就合并
+	defaultDeltaMergeRatio = 4
 )
+
+// maxDeltaFilesLimit 返回允许累积的增量文件数上限（go.yaml: maxDeltaFiles）。
+// 合并一次要重写全量基线，节点越多越贵；机器慢或目录树很大时可以调小，
+// 让基线保持更新、单次重写更小。
+func maxDeltaFilesLimit() int {
+	if n := selfConfig.MaxDeltaFiles; n > 0 {
+		return n
+	}
+	return defaultMaxDeltaFiles
+}
+
+// deltaMergeRatioLimit 返回 delta 总量相对基线的合并比例（go.yaml: deltaMergeRatio）。
+// 值 N 表示 delta 总量超过基线的 1/N 就合并；调大则容忍更长的增量链。
+func deltaMergeRatioLimit() int {
+	if n := selfConfig.DeltaMergeRatio; n > 0 {
+		return n
+	}
+	return defaultDeltaMergeRatio
+}
 
 var (
 	dirtyMu     sync.Mutex
@@ -380,7 +399,9 @@ func shouldMergeDeltas(basePath string) bool {
 	if len(seqs) == 0 {
 		return false
 	}
-	if len(seqs) > maxDeltaFiles {
+	// 用 >= 而不是 >：maxDeltaFiles 的语义是"磁盘上最多同时存在几个 delta"，
+	// 攒够上限的那一次 checkpoint 就先合并再写，而不是先写到上限+1 再合并
+	if len(seqs) >= maxDeltaFilesLimit() {
 		return true
 	}
 	var total int64
@@ -393,7 +414,7 @@ func shouldMergeDeltas(basePath string) bool {
 	if err != nil || baseInfo.Size() == 0 {
 		return false
 	}
-	return total*deltaMergeRatio > baseInfo.Size()
+	return total*int64(deltaMergeRatioLimit()) > baseInfo.Size()
 }
 
 // mergeDeltas 写一份新的全量基线并删除所有增量文件。
