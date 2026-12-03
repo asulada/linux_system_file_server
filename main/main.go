@@ -55,6 +55,9 @@ type Config struct {
 	MaxDeltaFiles int `mapstructure:"maxDeltaFiles"`
 	// DeltaMergeRatio 增量文件总量超过基线的 1/N 就合并，默认 4（即 1/4）。
 	DeltaMergeRatio int `mapstructure:"deltaMergeRatio"`
+	// HistoryEnabled 是否记录删除历史，默认 false。
+	// 关闭时完全不打开 SQLite 库、不产生任何写入，/filess/history 返回 503。
+	HistoryEnabled bool `mapstructure:"historyEnabled"`
 	// HistoryPath 删除历史的 SQLite 库路径，默认 ./deleted.db；置空则关闭该功能。
 	// 单独一个库文件：index.db 是定长快照，加表就得升版本、触发全量重扫。
 	HistoryPath string `mapstructure:"historyPath"`
@@ -96,6 +99,7 @@ func initConfig() {
 	v.SetDefault("watchAttrib", false)
 	v.SetDefault("maxDeltaFiles", 8)
 	v.SetDefault("deltaMergeRatio", 4)
+	v.SetDefault("historyEnabled", false)
 	v.SetDefault("historyPath", "./deleted.db")
 	v.SetDefault("historyRetentionDays", 30)
 	if err := v.ReadInConfig(); err != nil {
@@ -412,8 +416,10 @@ func main() {
 	fileSystem = NewFileSystemIndex()
 	fileSystem.Start(selfConfig.Roots, selfConfig.DumpPath)
 
-	// 删除历史库：初始化失败只影响 /history，不影响索引与监听主链路
-	if err := initHistoryDB(selfConfig.HistoryPath); err != nil {
+	// 删除历史库：默认关闭，historyEnabled=true 才建库并记录
+	if !selfConfig.HistoryEnabled {
+		logger.Infow("删除历史已关闭（historyEnabled=false），不写入任何记录，/filess/history 返回 503")
+	} else if err := initHistoryDB(selfConfig.HistoryPath); err != nil {
 		logger.Errorw("删除历史库初始化失败，该功能不可用", zap.Error(err))
 	} else if historyDB != nil {
 		logger.Infof("删除历史库已就绪: %s（保留 %d 天）", selfConfig.HistoryPath, effectiveRetentionDays())

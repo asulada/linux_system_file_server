@@ -60,8 +60,10 @@ maxDeltaFiles: 8
 # 调大则容忍更长的增量链，启动时要多应用几个文件
 deltaMergeRatio: 4
 
-# 删除历史库（SQLite）路径，置空则关闭 /filess/history
+# 删除历史库（SQLite），默认关闭。
+# 关闭时完全不打开库、不产生写入，/filess/history 返回 503；开启后按删除事件落盘。
 # 单独一个库文件：index.db 是定长快照格式，加表就得升版本、触发全量重扫
+historyEnabled: false
 historyPath: ./deleted.db
 
 # 删除历史保留天数，每日 03:00 的任务会清掉更旧的记录

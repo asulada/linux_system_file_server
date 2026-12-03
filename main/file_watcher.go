@@ -769,7 +769,7 @@ func (f *FileSystemIndex) removeWithReason(path string, isDir bool, reason strin
 
 	// 删除历史只记「最外层」这一条：目录递归删时 walkDelete 会在每个子节点上
 	// 跑一遍，若在那里记录，rm -rf 十万个文件就是十万条。
-	if !replaying.Load() {
+	if !replaying.Load() && historyOn.Load() {
 		name := filepath.Base(path)
 		size, modTime, modTimeNs := int64(0), int64(0), int64(0)
 		isDirNode := isDir

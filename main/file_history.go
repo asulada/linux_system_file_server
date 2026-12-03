@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -66,6 +67,7 @@ type historyGroup struct {
 
 var (
 	historyDB      *sql.DB
+	historyOn      atomic.Bool // 库是否可用；关闭后 recordDelete 直接短路
 	historyMu      sync.Mutex
 	historyGroups  = make(map[string]*historyGroup)
 	historyPending int
@@ -120,6 +122,7 @@ func initHistoryDB(path string) error {
 	}
 
 	historyDB = db
+	historyOn.Store(true)
 	return nil
 }
 
@@ -150,7 +153,7 @@ func historyGroupKey(path string) string {
 //
 // 注意调用方可能持有全局索引锁 mu，这里只做内存 append，绝不碰磁盘。
 func recordDelete(row historyRow) {
-	if historyDB == nil {
+	if !historyOn.Load() || historyDB == nil {
 		return
 	}
 	key := historyGroupKey(row.Path)
@@ -354,6 +357,7 @@ func cleanupHistory() int64 {
 
 // closeHistory 把还没落库的分组写完并关闭数据库。
 func closeHistory() {
+	historyOn.Store(false)
 	historyMu.Lock()
 	historyClosing = true
 	keys := make([]string, 0, len(historyGroups))
@@ -433,7 +437,7 @@ type HistoryRes struct {
 func QueryHistory(req *HistoryReq) (*HistoryRes, error) {
 	begin := time.Now()
 	if historyDB == nil {
-		return nil, &changeQueryError{Status: http.StatusServiceUnavailable, Msg: "删除历史功能未启用（historyPath 为空）"}
+		return nil, &changeQueryError{Status: http.StatusServiceUnavailable, Msg: "删除历史功能未启用（historyEnabled=false 或 historyPath 为空）"}
 	}
 
 	start, startSet, err := parseFlexTime(req.Start, "start")
