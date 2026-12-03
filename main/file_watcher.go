@@ -744,6 +744,20 @@ func (f *FileSystemIndex) scanDirectory(path string) {
 }
 
 func (f *FileSystemIndex) Remove(path string, isDir bool) {
+	f.removeWithReason(path, isDir, deleteReasonDeleted)
+}
+
+// RemoveMovedOut 处理「移出监控区」：索引里确实要删，但对业务方来说这不是删除。
+func (f *FileSystemIndex) RemoveMovedOut(path string, isDir bool) {
+	f.removeWithReason(path, isDir, deleteReasonMoved)
+}
+
+// RemoveReconciled 处理「溢出对账时发现磁盘上已经不存在」的节点。
+func (f *FileSystemIndex) RemoveReconciled(path string, isDir bool) {
+	f.removeWithReason(path, isDir, deleteReasonRecon)
+}
+
+func (f *FileSystemIndex) removeWithReason(path string, isDir bool, reason string) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -751,6 +765,34 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 	id, ok := PathMap[pathOffset]
 	if !ok {
 		return
+	}
+
+	// 删除历史只记「最外层」这一条：目录递归删时 walkDelete 会在每个子节点上
+	// 跑一遍，若在那里记录，rm -rf 十万个文件就是十万条。
+	if !replaying.Load() {
+		name := filepath.Base(path)
+		size, modTime, modTimeNs := int64(0), int64(0), int64(0)
+		isDirNode := isDir
+		if node, exists := Nodes[id]; exists {
+			name = Store.Get(node.NameOff, node.NameLen)
+			size, modTime, modTimeNs = node.Size, node.ModTime, node.ModTimeNs
+			isDirNode = node.IsDir()
+		}
+		if isDirNode {
+			// 子项先被删会把这个目录的 Size 扣到 0，补回删除前的子树大小
+			size += takeDirShrink(id)
+		}
+		recordDelete(historyRow{
+			Path:      path,
+			Name:      name,
+			Parent:    filepath.Dir(path),
+			IsDir:     isDirNode,
+			Size:      size,
+			ModTime:   modTime,
+			ModTimeNs: modTimeNs,
+			DeletedAt: time.Now().Unix(),
+			Reason:    reason,
+		})
 	}
 
 	var walkDelete func(uint64)
@@ -801,6 +843,7 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 		// 获取要删除的目录节点
 		node := Nodes[id]
 		// 【核心修复】只在最外层更新一次父节点的 Size
+		noteDirShrink(node.ParentID, node.Size)
 		f.UpsertParentSize(id, -node.Size)
 		// 递归删除所有子节点（不更新父节点 Size）
 		walkDelete(id)
@@ -812,6 +855,7 @@ func (f *FileSystemIndex) Remove(path string, isDir bool) {
 				delete(children, id) // O(1) 操作
 
 				// 更新父节点的 Size
+				noteDirShrink(node.ParentID, node.Size)
 				f.UpsertParentSize(id, -node.Size)
 			}
 
@@ -923,7 +967,7 @@ func (f *FileSystemIndex) pruneMissingNodes(roots []string) int {
 			break
 		}
 		if _, err := os.Stat(p.path); err != nil && os.IsNotExist(err) {
-			f.Remove(p.path, p.isDir)
+			f.RemoveReconciled(p.path, p.isDir)
 			pruned++
 		}
 	}
@@ -1127,7 +1171,7 @@ func (f *FileSystemIndex) handleMoveEvent(event *unix.InotifyEvent, fullPath str
 			if _, exists := f.pendingMoves[cookie]; exists {
 				delete(f.pendingMoves, cookie)
 				f.muMove.Unlock()
-				f.Remove(path, isDir) // 确定是删除
+				f.RemoveMovedOut(path, isDir) // 移出监控区
 			} else {
 				f.muMove.Unlock()
 			}

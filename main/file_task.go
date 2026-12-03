@@ -45,6 +45,9 @@ func (f *FileSystemIndex) StartPersistenceTask(ctx context.Context, storagePath 
 				logger.Infof("执行定时清理无用字节块...")
 				Store.Compact()
 
+				// 清理超过保留天数的删除历史
+				cleanupHistory()
+
 				// 定时保存
 				logger.Infof("执行定时自动保存...")
 				CheckAndCheckpoint()
@@ -63,6 +66,7 @@ func (f *FileSystemIndex) StartPersistenceTask(ctx context.Context, storagePath 
 				// 优先写增量：退出时不必重写整个索引。
 				// 固化失败时 WAL 会保留，下次启动重放即可。
 				CheckpointNow("收到退出信号")
+				closeHistory()
 
 				logger.Infof("数据已安全持久化，耗时: %v", time.Since(start))
 				os.Exit(0)
@@ -70,6 +74,7 @@ func (f *FileSystemIndex) StartPersistenceTask(ctx context.Context, storagePath 
 			case <-ctx.Done():
 				// 如果父 context 被取消（用于程序内部逻辑退出）
 				CheckpointNow("context 取消")
+				closeHistory()
 				return
 			}
 		}()

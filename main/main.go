@@ -55,6 +55,11 @@ type Config struct {
 	MaxDeltaFiles int `mapstructure:"maxDeltaFiles"`
 	// DeltaMergeRatio 增量文件总量超过基线的 1/N 就合并，默认 4（即 1/4）。
 	DeltaMergeRatio int `mapstructure:"deltaMergeRatio"`
+	// HistoryPath 删除历史的 SQLite 库路径，默认 ./deleted.db；置空则关闭该功能。
+	// 单独一个库文件：index.db 是定长快照，加表就得升版本、触发全量重扫。
+	HistoryPath string `mapstructure:"historyPath"`
+	// HistoryRetentionDays 删除历史保留天数，默认 30，每日 3 点清理过期记录。
+	HistoryRetentionDays int `mapstructure:"historyRetentionDays"`
 }
 
 func initLog() (*zap.SugaredLogger, func()) {
@@ -91,6 +96,8 @@ func initConfig() {
 	v.SetDefault("watchAttrib", false)
 	v.SetDefault("maxDeltaFiles", 8)
 	v.SetDefault("deltaMergeRatio", 4)
+	v.SetDefault("historyPath", "./deleted.db")
+	v.SetDefault("historyRetentionDays", 30)
 	if err := v.ReadInConfig(); err != nil {
 		logger.Errorw("err", zap.Error(err))
 	}
@@ -379,6 +386,7 @@ func startInnerServer(addr string) *http.Server {
 	inner.POST("/filess/changed", changed)
 	inner.POST("/filess/list", listDir)
 	inner.POST("/filess/digest", digestDir)
+	inner.POST("/filess/history", historyList)
 	inner.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "Page not found"})
 	})
@@ -403,6 +411,13 @@ func main() {
 
 	fileSystem = NewFileSystemIndex()
 	fileSystem.Start(selfConfig.Roots, selfConfig.DumpPath)
+
+	// 删除历史库：初始化失败只影响 /history，不影响索引与监听主链路
+	if err := initHistoryDB(selfConfig.HistoryPath); err != nil {
+		logger.Errorw("删除历史库初始化失败，该功能不可用", zap.Error(err))
+	} else if historyDB != nil {
+		logger.Infof("删除历史库已就绪: %s（保留 %d 天）", selfConfig.HistoryPath, effectiveRetentionDays())
+	}
 
 	//创建一个服务
 	ginServer := gin.Default()
@@ -477,6 +492,7 @@ func main() {
 		files.POST("/changed", BasicAuthMiddleware(), changed)
 		files.POST("/list", BasicAuthMiddleware(), listDir)
 		files.POST("/digest", BasicAuthMiddleware(), digestDir)
+		files.POST("/history", BasicAuthMiddleware(), historyList)
 		files.POST("/create", BasicAuthMiddleware(), create)
 		files.POST("/delete", BasicAuthMiddleware(), deleteFile)
 		files.POST("/deleteInvalid", BasicAuthMiddleware(), deleteInvalid)

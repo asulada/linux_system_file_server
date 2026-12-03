@@ -12,6 +12,7 @@
 - 🌐 **Web 界面**: 提供美观的 Vue + Element UI 前端界面
 - 📊 **文件管理**: 支持文件删除、无效文件导出等功能
 - 🕒 **变更检测**: 按目录 + 时间范围查询变更、列目录子项、目录指纹对比（可检出删除）
+- 🗑️ **删除历史**: 删除/移出记录落 SQLite，可跨重启按时间窗、子树、类型查询
 - ⚡ **并发处理**: 支持并行扫描和多线程索引构建
 
 ## 技术栈
@@ -537,13 +538,86 @@ done
   - 「`hash` 变了 + `/filess/changed` 返回 `changed: false`」**不等于**只发生了删除：移动/重命名时移入的文件保留原 `mtime`，若原 `mtime` 早于查询窗口，`/changed` 同样看不见。判断删除请用上表的 `structHash` 规则，别用这个推断。
   - 「`hash` 和 `structHash` 都没变」是可靠的：期间什么都没发生（被 `excludeSuffix` 排除的文件不参与指纹，那些本来就没进索引）。
 
+### 删除历史接口
+
+- **URL**: `POST /filess/history`
+- **说明**: 分页查询被删除/移出的文件与目录。索引里删掉的东西不留痕迹，唯一能追的就是这个库——它由 inotify 事件写进 `deleted.db`（SQLite），因此**服务停过、机器重启过都还在**，对接端什么时候来拉都行。
+- **请求参数**:
+
+  | 参数 | 类型 | 必填 | 说明 |
+  | --- | --- | --- | --- |
+  | `path` | string | 否 | 限定子树，绝对路径；不传查全部 |
+  | `start` / `end` | number \| string | 否 | **删除时间**范围，`start` 缺省不限，`end` 缺省不限 |
+  | `reason` | string | 否 | `deleted` / `moved_out` / `reconcile`，不传则全部 |
+  | `limit` | int | 否 | 返回条数，缺省 200，最大 2000 |
+  | `beforeDeletedAt` | int64 | 否 | 游标翻页：上一页的 `nextDeletedAt` |
+  | `beforeId` | int64 | 否 | 游标翻页：上一页的 `nextId` |
+
+- **响应示例**:
+
+```json
+{
+  "status": 200,
+  "message": "查询成功",
+  "data": {
+    "path": "/root/go/2",
+    "count": 37,
+    "returned": 2,
+    "hasMore": true,
+    "nextDeletedAt": 1764764812,
+    "nextId": 91,
+    "retentionDays": 30,
+    "pendingInMemory": 0,
+    "elapsedMs": 0.412,
+    "items": [
+      {
+        "id": 91,
+        "path": "/root/go/2/pkg/old",
+        "name": "old",
+        "parentPath": "/root/go/2/pkg",
+        "isDir": true,
+        "size": 211000,
+        "modTime": 1764500000,
+        "modTimeText": "2026-11-30 14:13:20",
+        "deletedAt": 1764764812,
+        "deletedAtText": "2026-12-03 17:06:52",
+        "reason": "deleted"
+      }
+    ]
+  }
+}
+```
+
+- **`reason` 的三种取值**：
+  - `deleted` —— 真的被删了（`rm`、`rm -rf`，或跨文件系统 `mv` 出去）
+  - `moved_out` —— 被 `rename` 移出监控范围，文件在别处还活着
+  - `reconcile` —— 事件队列溢出后对账时发现磁盘上已经没了
+- **`pendingInMemory`**：已经在内存里、还没落库的条数。正常应为 0，持续不为 0 说明删除很密集或在等静默窗口。
+
+- **为什么会有延迟**：写入按“`roots` 下第一层目录”分组做 debounce，同一组连续 3 秒没有新删除才落库（一组最长压制 30 秒）。所以 `rm` 完立刻查可能看不到，**最多等 3 秒**。这么做是为了让 `rm -rf` 一棵树只留一条目录记录——内核是“子先父后”派发的，不延迟就只能先写十万条再删掉。
+- **一条目录记录代表整棵树**：`rm -rf dirA` 只写 `dirA` 一条，`size` 是删除前那棵子树的字节数，`items` 里不会有它的子文件。要具体清单，删除前先 `/filess/list` 存一份。
+- **跨文件系统 `mv` 会记成 `deleted`**：内核在这种场景下做的是“复制 + 删除”，本来就没有 MOVED 事件。只有同文件系统内的 `rename` 才产生 `moved_out`。
+- **和 `/filess/changed` 的分工**：`/changed` 能看新增、修改、以及**时间窗内**的移动（以“新路径出现”的形式），看不见删除；`/history` 只覆盖删除和移出。两个都不覆盖“时间窗外的移动”——那需要完整事件流水。
+
+```bash
+# 查某个目录下的删除记录
+curl -X POST http://127.0.0.1:9102/filess/history \
+  -H "token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"path":"/root/go/2","start":"2026-12-01 00:00:00","limit":50}'
+
+# 只要真删除，翻页
+curl -X POST http://127.0.0.1:9102/filess/history \
+  -H "token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"deleted","limit":200,"beforeDeletedAt":1764764812,"beforeId":91}'
+```
+
 ### 内部端口（免 token）
 
-`/filess/changed`、`/filess/list`、`/filess/digest` 这三个只读查询接口还挂在另一个端口上：路径不变、不校验 `token`，供同机或内网的其他服务调用。
+`/filess/changed`、`/filess/list`、`/filess/digest`、`/filess/history` 这四个只读查询接口还挂在另一个端口上：路径不变、不校验 `token`，供同机或内网的其他服务调用。
 
 - 默认地址 `http://127.0.0.1:9103`，只监听回环地址，本机之外的请求连不上
 - 由 `go.yaml` 的 `innerAddr` 控制，默认 `127.0.0.1:9103`；配成空串则不启动这个端口
-- 该端口只注册了这三个路由，其余路径一律 404，`create`/`delete`/`deleteInvalid`/`exportInvalid` 等写操作一个都不暴露
+- 该端口只注册了这四个路由，其余路径一律 404，`create`/`delete`/`deleteInvalid`/`exportInvalid` 等写操作一个都不暴露
 - 调用方不在本机（容器网络、另一台机器）时，把 `innerAddr` 改成 `0.0.0.0:9103`，并用防火墙/安全组限制来源
 - 这个端口没有鉴权，等价于"谁连上谁就能读到索引里的路径信息"，不要暴露到公网
 
