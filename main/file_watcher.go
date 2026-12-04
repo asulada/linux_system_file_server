@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -88,24 +89,107 @@ func underPendingRoot(path string, pendingRoots []string) bool {
 //
 // rootReady 存的是上一次看到的挂载状态。它必须能被事件循环直接改写：
 // 内核卸载文件系统时会发 IN_UNMOUNT，把对应 root 立刻记成不可用，
-// 这样即便 umount && mount 在 30 秒采样间隔内跑完（两次采样都是 true），
+// 这样即便 umount && mount 在 60 秒采样间隔内跑完（两次采样都是 true），
 // 下一次采样也能看到 true→false→true 的变化并触发恢复。
 //
-// rootDev 存挂载点所在文件系统的 st_dev：换了块盘挂到同一路径时它必变，
-// 此时索引里每个路径都指向新盘上不存在的文件，必须清空重扫，光补 watch 只会让假索引继续"实时"。
+// rootDev 存挂载点所在文件系统的身份，用来判断"挂回来的是不是同一块盘"。
+// 光看 st_dev 不够：loop/dm/USB 重新枚举会让设备号变，NFS/CIFS 每次重新挂载
+// 都会重新分配匿名设备号——这些都会把"同一块盘"误判成"换了盘"，白扫一遍全量。
+// 所以再加三个旁证：文件系统类型、挂载源（/proc/mounts 第一列）、总块数。
 var (
 	rootStateMu sync.Mutex
 	rootReady   = make(map[string]bool)
-	rootDev     = make(map[string]uint64)
+	rootDev     = make(map[string]rootIdentity)
 )
 
-// statRootDev 返回路径所在文件系统的设备号
-func statRootDev(path string) (uint64, bool) {
+// rootIdentity 是判断"同一块盘"的依据集合。字段都可比较，能直接用于 ==。
+type rootIdentity struct {
+	Dev    uint64 `json:"dev"`    // st_dev
+	FSType string `json:"fstype"` // ext4 / nfs4 / cifs / tmpfs ...
+	Source string `json:"source"` // /proc/mounts 第一列：/dev/disk/by-uuid/xxx、192.168.1.10:/export
+	Blocks uint64 `json:"blocks"` // 文件系统总字节数（statfs Blocks*Bsize），用于挡住"设备号撞车"
+}
+
+// sameDisk 判断两次观测到的是不是同一个文件系统。
+//
+// 顺序有讲究：设备号先命中就直接认（本地盘的常见路径，零成本）；
+// 设备号不一致时再看挂载源与类型——网络盘重新挂载只有这条能认出来。
+// 都认不出就当换盘，宁可多扫一次，也不能让索引描述另一块盘。
+func sameDisk(a, b rootIdentity) bool {
+	// 挂载源不同 → 一定不是同一个东西。这条必须放在设备号判断前面：
+	// 换了一块同容量的盘、恰好占到同一个设备节点时（跨重启换盘很常见），
+	// 设备号会一样，但按 UUID / 设备节点写的挂载源会变。
+	if a.Source != "" && b.Source != "" && a.Source != b.Source {
+		return false
+	}
+	if a.Dev != 0 && a.Dev == b.Dev {
+		return true
+	}
+	if a.FSType != "" && a.Source != "" && a.FSType == b.FSType && a.Source == b.Source {
+		// 块数任一侧拿不到时不参与判断；都拿到就必须相等（resize 过视为换盘，安全方向）
+		if a.Blocks == 0 || b.Blocks == 0 || a.Blocks == b.Blocks {
+			return true
+		}
+	}
+	return false
+}
+
+// probeRoot 采集一个 root 当前的挂载身份；路径不存在或无权限时返回 false。
+func probeRoot(path string) (rootIdentity, bool) {
+	var id rootIdentity
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
-		return 0, false
+		return id, false
 	}
-	return uint64(st.Dev), true
+	id.Dev = uint64(st.Dev)
+
+	var sf unix.Statfs_t
+	if err := unix.Statfs(path, &sf); err == nil {
+		id.Blocks = uint64(sf.Blocks) * uint64(sf.Bsize)
+	}
+
+	if e, ok := lookupMountEntry(path); ok {
+		id.FSType = e.fstype
+		id.Source = e.source
+	}
+	return id, true
+}
+
+type mountEntry struct {
+	source string
+	fstype string
+}
+
+// lookupMountEntry 返回 path 最近的祖先挂载点信息；一路退到 / 才命中时视为未挂载。
+func lookupMountEntry(path string) (mountEntry, bool) {
+	entries := make(map[string]mountEntry, 64)
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return mountEntry{}, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		mp := filepath.Clean(strings.ReplaceAll(fields[1], "\\040", " "))
+		entries[mp] = mountEntry{
+			source: strings.ReplaceAll(fields[0], "\\040", " "),
+			fstype: fields[2],
+		}
+	}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if e, ok := entries[p]; ok {
+			if p == "/" {
+				return mountEntry{}, false
+			}
+			return e, true
+		}
+		if p == "/" || p == "." || p == "" {
+			break
+		}
+	}
+	return mountEntry{}, false
 }
 
 // rootOf 返回 path 所属的根目录（取最长前缀），不属于任何 root 时返回 ""
@@ -167,20 +251,59 @@ func (f *FileSystemIndex) scanAndWatchRoot(root string) {
 	f.setupWatches(f.fd, scanChan)
 }
 
-// waitForMountAndScan 等待挂载点就绪后执行扫描（冷启动时未挂载的 root 使用）
-func (f *FileSystemIndex) waitForMountAndScan(root string) {
-	defer safeRecover("waitForMountAndScan")
-	logger.Warnw("根目录未挂载，后台等待挂载...", "路径", root)
-	for {
-		if Cancel.Load() {
-			return
+// rootsDevFile 记录每个 root 当前索引所描述的那块盘的设备号（st_dev）。
+//
+// 只用它回答一个问题：重启后盘挂回来时，是同一块盘还是换了一块？
+// 没有这份记录，启动时未挂载的 root 就无法判断，只能按"换盘"清空重扫，
+// 于是 automount 场景每次开机都要全量扫一遍。
+//
+// 单独一个小文件而不是塞进 index.db：index.db 是定长快照格式，加字段要升版本、
+// 触发全量重扫，为一个 st_dev 不值当。
+func rootsDevFile() string {
+	if dir := filepath.Dir(selfConfig.DumpPath); dir != "" && dir != "." {
+		return filepath.Join(dir, "roots.dev")
+	}
+	return "roots.dev"
+}
+
+// loadRootDevs 读取上次记录的挂载身份，文件不存在或损坏都返回空表（不致命）。
+// 兼容第一版格式（map[root]st_dev 的纯数字），读到的只带 Dev，其余字段为空。
+func loadRootDevs() map[string]rootIdentity {
+	out := make(map[string]rootIdentity)
+	data, err := os.ReadFile(rootsDevFile())
+	if err != nil {
+		return out
+	}
+	if err := json.Unmarshal(data, &out); err == nil {
+		return out
+	}
+	old := make(map[string]uint64)
+	if err := json.Unmarshal(data, &old); err == nil {
+		logger.Infow("设备号记录为旧格式，已按设备号迁移", "条目数", len(old))
+		for k, v := range old {
+			out[k] = rootIdentity{Dev: v}
 		}
-		if isMountReady(root) {
-			logger.Infow("检测到挂载点就绪，开始扫描", "路径", root)
-			f.scanAndWatchRoot(root)
-			return
-		}
-		time.Sleep(10 * time.Second)
+		return out
+	}
+	logger.Warnw("设备号记录损坏，按首次运行处理", "文件", rootsDevFile(), "错误", err)
+	return make(map[string]rootIdentity)
+}
+
+// saveRootDevsLocked 落盘设备号表，调用方必须已持有 rootStateMu。
+// 先写 .tmp 再 rename，避免进程被 kill 时留下半截文件。
+func saveRootDevsLocked() {
+	data, err := json.Marshal(rootDev)
+	if err != nil {
+		return
+	}
+	path := rootsDevFile()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		logger.Warnw("设备号记录写入失败", "文件", tmp, "错误", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		logger.Warnw("设备号记录落盘失败", "文件", path, "错误", err)
 	}
 }
 
@@ -196,18 +319,31 @@ func (f *FileSystemIndex) waitForMountAndScan(root string) {
 func (f *FileSystemIndex) watchMounts(roots []string) {
 	defer safeRecover("watchMounts")
 	rootStateMu.Lock()
+	// 先读上次记录的设备号：启动时未挂载的 root 靠它才能在挂回来时判断是不是同一块盘。
+	savedDev := loadRootDevs()
 	for _, root := range roots {
 		ready := isMountReady(root)
 		rootReady[root] = ready
-		if ready {
-			if dev, ok := statRootDev(root); ok {
-				rootDev[root] = dev
-			}
+		if id, ok := probeRoot(root); ok && ready {
+			rootDev[root] = id
+		} else if d, ok := savedDev[root]; ok {
+			rootDev[root] = d
 		}
 	}
+	saveRootDevsLocked()
 	rootStateMu.Unlock()
 
-	ticker := time.NewTicker(30 * time.Second)
+	// 采样周期由 mountCheckInterval 配置（秒），默认 60。
+	// 稳态下这就是唯一开销（每 root 一次 isMountReady + 一次 stat）；
+	// 它只影响「盘挂回来后多久接上监听」，不影响卸载瞬间的冻结（那是事件驱动的）。
+	interval := time.Duration(selfConfig.MountCheckInterval) * time.Second
+	if interval <= 0 {
+		interval = 60 * time.Second
+	} else if interval < time.Second {
+		interval = time.Second
+	}
+	logger.Infow("挂载状态采样已启动", "周期", interval.String())
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -218,33 +354,48 @@ func (f *FileSystemIndex) watchMounts(roots []string) {
 		case <-ticker.C:
 			for _, root := range roots {
 				ok := isMountReady(root)
-				curDev, hasDev := statRootDev(root)
+				curID, hasDev := probeRoot(root)
 
 				rootStateMu.Lock()
 				prev := rootReady[root]
-				oldDev := rootDev[root]
+				oldID := rootDev[root]
 				rootReady[root] = ok
-				if ok && hasDev {
-					rootDev[root] = curDev
+				if ok && hasDev && curID != oldID {
+					rootDev[root] = curID
+					saveRootDevsLocked()
 				}
 				rootStateMu.Unlock()
 
 				switch {
 				case ok && !prev:
 					// 挂载恢复（含 umount→mount 被 IN_UNMOUNT 提前标脏的情况）
-					if hasDev && oldDev != 0 && curDev != oldDev {
-						logger.Warnw("挂载点恢复但设备号变了（换盘），清空重扫", "路径", root, "旧设备", oldDev, "新设备", curDev)
-						f.purgeRoot(root)
-						f.scanAndWatchRoot(root)
-					} else {
+					switch {
+					case !hasDev:
+						logger.Warnw("挂载点已就绪但读不到挂载信息，本轮跳过恢复", "路径", root)
+					case sameDisk(oldID, curID):
+						// 同一块盘：索引描述的仍是盘上的内容，只把 watch 挂回去
 						n := f.recoverWatches(root)
 						logger.Infow("挂载点恢复，仅重建监听（未读盘）", "路径", root, "目录数", n)
+					default:
+						// oldID 为空：没有历史记录，无法证明是同一块盘；
+						// 否则就是确定换了盘。两种都清空重扫——宁可多扫一次，
+						// 也不能让索引描述另一块盘上并不存在的文件。
+						why := "换盘"
+						if oldID.Dev == 0 && oldID.Source == "" {
+							why = "无历史记录"
+						}
+						logger.Warnw("挂载点恢复但身份不符，清空重扫", "路径", root, "原因", why,
+							"旧设备", oldID.Dev, "新设备", curID.Dev, "新挂载源", curID.Source, "文件系统", curID.FSType)
+						removed := f.purgeRoot(root)
+						f.scanAndWatchRoot(root)
+						logger.Infow("清空重扫完成", "路径", root, "清理节点", removed)
 					}
-				case ok && prev && hasDev && oldDev != 0 && curDev != oldDev:
+				case ok && prev && hasDev && oldID.Dev != 0 && !sameDisk(oldID, curID):
 					// 中间态没被采样到，但盘换了
-					logger.Warnw("设备号变化（换盘），清空重扫", "路径", root, "旧设备", oldDev, "新设备", curDev)
-					f.purgeRoot(root)
+					logger.Warnw("设备号变化（换盘），清空重扫", "路径", root, "旧设备", oldID.Dev, "新设备", curID.Dev)
+					removed := f.purgeRoot(root)
 					f.scanAndWatchRoot(root)
+					logger.Infow("清空重扫完成", "路径", root, "清理节点", removed)
 				case !ok && prev:
 					logger.Warnw("检测到挂载点消失，索引冻结（不清节点，等恢复）", "路径", root)
 				}
@@ -405,13 +556,13 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	//加载到数据
 	if err == nil && len(Nodes) > 0 {
 		logger.Info("热启动：正在从内存恢复监听...")
-		// 收集未挂载的 root：跳过其监听恢复，等待挂载成功后重新扫描
+		// 收集未挂载的 root：跳过其监听恢复。挂载状态由 watchMounts 统一接管，
+		// 它按 roots.dev 里记的设备号判断是"同盘补 watch"还是"换盘清空重扫"。
 		pendingRoots := make([]string, 0, len(roots))
 		for _, root := range roots {
 			if !isMountReady(root) {
-				logger.Warnw("根目录未挂载，后台等待挂载", "路径", root)
+				logger.Warnw("根目录未挂载，已跳过监听恢复，等挂载后由采样器接管", "路径", root)
 				pendingRoots = append(pendingRoots, root)
-				go f.waitForMountAndScan(root)
 			}
 		}
 		pathChan := make(chan *OffsetStringChan, 10000)
@@ -421,7 +572,7 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 				node := Nodes[id]
 				if node.IsDir() {
 					path := GetPathUint64(pathOffset)
-					// 跳过未挂载 root 下的目录，挂载恢复后再由 waitForMountAndScan 扫描监听
+					// 跳过未挂载 root 下的目录，挂载恢复后由 watchMounts 统一处理
 					if underPendingRoot(path, pendingRoots) {
 						continue
 					}
@@ -446,14 +597,13 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 		// 冷启动扫描是"读盘"不是"变更"：关掉脏追踪（否则百万节点全标脏），
 		// 扫描结束后直接写一份全量基线
 		dirtyEnabled.Store(false)
-		// 只扫描已挂载的根目录，未挂载的启动后台等待（挂载成功后自动扫描监听）
+		// 只扫描已挂载的根目录；未挂载的交给 watchMounts（挂载后按 roots.dev 决定补 watch 还是重扫）
 		readyRoots := make([]string, 0, len(roots))
 		for _, root := range roots {
 			if isMountReady(root) {
 				readyRoots = append(readyRoots, root)
 			} else {
-				logger.Warnw("根目录未挂载，后台等待挂载", "路径", root)
-				go f.waitForMountAndScan(root)
+				logger.Warnw("根目录未挂载，本次跳过扫描，等挂载后由采样器接管", "路径", root)
 			}
 		}
 		scanChan := make(chan *ScanResult, 10000)

@@ -63,6 +63,11 @@ type Config struct {
 	HistoryPath string `mapstructure:"historyPath"`
 	// HistoryRetentionDays 删除历史保留天数，默认 30，每日 3 点清理过期记录。
 	HistoryRetentionDays int `mapstructure:"historyRetentionDays"`
+	// MountCheckInterval 挂载状态采样周期（秒），默认 60。
+	// 卸载瞬间的冻结是事件驱动的（IN_UNMOUNT），不受这个值影响；
+	// 它只决定「盘挂回来之后最多多久把 watch 接上」以及稳态下的 stat 频率。
+	// 本地盘用默认值够；挂的是网络盘、要求恢复更快可调小到 10。
+	MountCheckInterval int `mapstructure:"mountCheckInterval"`
 }
 
 func initLog() (*zap.SugaredLogger, func()) {
@@ -100,6 +105,7 @@ func initConfig() {
 	v.SetDefault("maxDeltaFiles", 8)
 	v.SetDefault("deltaMergeRatio", 4)
 	v.SetDefault("historyEnabled", false)
+	v.SetDefault("mountCheckInterval", 60)
 	v.SetDefault("historyPath", "./deleted.db")
 	v.SetDefault("historyRetentionDays", 30)
 	if err := v.ReadInConfig(); err != nil {
