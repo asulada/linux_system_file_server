@@ -1,0 +1,26 @@
+# 构建产物
+/target/
+*.exe
+
+# 依赖缓存（用 -mod=vendor 构建，但 vendor 不入库）
+/vendor/
+/go.sum
+
+# 运行时数据
+index.db
+index.db.*
+index.wal
+deleted.db
+deleted.db-*
+logs/
+
+# 编辑器与工具
+.idea/
+.codegraph/
+.memory/
+.reasonix/
+reasonix.toml
+
+# 系统
+.DS_Store
+Thumbs.db

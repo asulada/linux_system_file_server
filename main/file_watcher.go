@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,6 +84,55 @@ func underPendingRoot(path string, pendingRoots []string) bool {
 	return false
 }
 
+// 根目录挂载状态的"上次观测值"。
+//
+// rootReady 存的是上一次看到的挂载状态。它必须能被事件循环直接改写：
+// 内核卸载文件系统时会发 IN_UNMOUNT，把对应 root 立刻记成不可用，
+// 这样即便 umount && mount 在 30 秒采样间隔内跑完（两次采样都是 true），
+// 下一次采样也能看到 true→false→true 的变化并触发恢复。
+//
+// rootDev 存挂载点所在文件系统的 st_dev：换了块盘挂到同一路径时它必变，
+// 此时索引里每个路径都指向新盘上不存在的文件，必须清空重扫，光补 watch 只会让假索引继续"实时"。
+var (
+	rootStateMu sync.Mutex
+	rootReady   = make(map[string]bool)
+	rootDev     = make(map[string]uint64)
+)
+
+// statRootDev 返回路径所在文件系统的设备号
+func statRootDev(path string) (uint64, bool) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
+// rootOf 返回 path 所属的根目录（取最长前缀），不属于任何 root 时返回 ""
+func rootOf(path string, roots []string) string {
+	best := ""
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if path == r || strings.HasPrefix(path, r+"/") {
+			if len(r) > len(best) {
+				best = r
+			}
+		}
+	}
+	return best
+}
+
+// markRootNotReady 把 root 记成"当前不可用"，等重新挂载后恢复
+func markRootNotReady(root, why string) {
+	rootStateMu.Lock()
+	was := rootReady[root]
+	rootReady[root] = false
+	rootStateMu.Unlock()
+	if was {
+		logger.Warnw("根目录所在文件系统已卸载，监听失效，等待重新挂载", "路径", root, "原因", why)
+	}
+}
+
 var (
 	scanningRootsMu sync.Mutex
 	scanningRoots   = make(map[string]bool)
@@ -134,14 +184,28 @@ func (f *FileSystemIndex) waitForMountAndScan(root string) {
 	}
 }
 
-// watchMounts 定期检查所有根目录的挂载状态。
-// 挂载点从"未挂载"变为"已挂载"时触发该目录的扫描+监听。
+// watchMounts 定期检查所有根目录的挂载状态，磁盘恢复时把索引接回去。
+//
+// 恢复分两档，按 st_dev 判断挂回来的是不是同一块盘：
+//   - 同一块盘：只重建 watch（不读盘），成本 O(目录数)
+//   - 换了一块盘：清空该 root 的旧节点再全量重扫，否则索引描述的是一堆新盘上不存在的文件
+//
+// 之所以不能只靠"这次和上次采样"比对状态：umount && mount 若在采样间隔内完成，
+// 两次采样都看到 true，中间态被跳过。所以 IN_UNMOUNT 会直接改写 rootReady
+// （见 markRootNotReady），把变化留给下一次采样去发现。
 func (f *FileSystemIndex) watchMounts(roots []string) {
 	defer safeRecover("watchMounts")
-	prev := make(map[string]bool, len(roots))
+	rootStateMu.Lock()
 	for _, root := range roots {
-		prev[root] = isMountReady(root)
+		ready := isMountReady(root)
+		rootReady[root] = ready
+		if ready {
+			if dev, ok := statRootDev(root); ok {
+				rootDev[root] = dev
+			}
+		}
 	}
+	rootStateMu.Unlock()
 
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -154,16 +218,117 @@ func (f *FileSystemIndex) watchMounts(roots []string) {
 		case <-ticker.C:
 			for _, root := range roots {
 				ok := isMountReady(root)
-				if ok && !prev[root] {
-					logger.Infow("检测到挂载点恢复，重新扫描", "路径", root)
-					go f.scanAndWatchRoot(root)
-				} else if !ok && prev[root] {
-					logger.Warnw("检测到挂载点消失", "路径", root)
+				curDev, hasDev := statRootDev(root)
+
+				rootStateMu.Lock()
+				prev := rootReady[root]
+				oldDev := rootDev[root]
+				rootReady[root] = ok
+				if ok && hasDev {
+					rootDev[root] = curDev
 				}
-				prev[root] = ok
+				rootStateMu.Unlock()
+
+				switch {
+				case ok && !prev:
+					// 挂载恢复（含 umount→mount 被 IN_UNMOUNT 提前标脏的情况）
+					if hasDev && oldDev != 0 && curDev != oldDev {
+						logger.Warnw("挂载点恢复但设备号变了（换盘），清空重扫", "路径", root, "旧设备", oldDev, "新设备", curDev)
+						f.purgeRoot(root)
+						f.scanAndWatchRoot(root)
+					} else {
+						n := f.recoverWatches(root)
+						logger.Infow("挂载点恢复，仅重建监听（未读盘）", "路径", root, "目录数", n)
+					}
+				case ok && prev && hasDev && oldDev != 0 && curDev != oldDev:
+					// 中间态没被采样到，但盘换了
+					logger.Warnw("设备号变化（换盘），清空重扫", "路径", root, "旧设备", oldDev, "新设备", curDev)
+					f.purgeRoot(root)
+					f.scanAndWatchRoot(root)
+				case !ok && prev:
+					logger.Warnw("检测到挂载点消失，索引冻结（不清节点，等恢复）", "路径", root)
+				}
 			}
 		}
 	}
+}
+
+// recoverWatches 只重建 root 下的 watch，不读盘。
+//
+// 文件系统卸载时内核会摘掉该盘上所有 watch（IN_UNMOUNT + IN_IGNORED），
+// 重新挂载不会自动恢复；这里按索引里已有的目录路径逐个重挂。
+// 关键点：必须先 DeleteWd 清掉旧映射——内核已把它们作废，留着会让 addWatch
+// 看到 PathToWd 里有记录就直接 return，watch 永远补不回来。
+func (f *FileSystemIndex) recoverWatches(root string) int {
+	mu.RLock()
+	paths := make([]string, 0, 256)
+	offsets := make([]uint64, 0, 256)
+	for pathOffset, id := range PathMap {
+		node, ok := Nodes[id]
+		if !ok || !node.IsDir() {
+			continue
+		}
+		path := GetPathUint64(pathOffset)
+		if path == "" || !underPendingRoot(path, []string{root}) {
+			continue
+		}
+		paths = append(paths, path)
+		offsets = append(offsets, pathOffset)
+	}
+	mu.RUnlock()
+
+	for i, path := range paths {
+		DeleteWd(offsets[i])
+		f.addWatch(f.fd, path, offsets[i])
+	}
+	return len(paths)
+}
+
+// purgeRoot 清空某个 root 下的全部索引节点（换盘后必须做）。
+// 只删最外层：父路径也在待删集合里时跳过，避免 walkDelete 重复遍历。
+// 不写删除历史——这是维护动作，不是用户删文件。
+func (f *FileSystemIndex) purgeRoot(root string) int {
+	type entry struct {
+		path  string
+		isDir bool
+	}
+	var targets []entry
+
+	mu.RLock()
+	for pathOffset, id := range PathMap {
+		node, ok := Nodes[id]
+		if !ok {
+			continue
+		}
+		path := GetPathUint64(pathOffset)
+		if path == "" || !underPendingRoot(path, []string{root}) {
+			continue
+		}
+		targets = append(targets, entry{path: path, isDir: node.IsDir()})
+	}
+	mu.RUnlock()
+
+	// 短的在前，父路径先 CHOSEN，子路径就会被前缀覆盖判定跳过
+	sort.Slice(targets, func(i, j int) bool { return len(targets[i].path) < len(targets[j].path) })
+
+	chosen := make([]string, 0, 16)
+	deleted := 0
+	for _, t := range targets {
+		covered := false
+		for _, c := range chosen {
+			if strings.HasPrefix(t.path, c+"/") {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		chosen = append(chosen, t.path)
+		f.removeSilent(t.path, t.isDir)
+		deleted++
+	}
+	return deleted
 }
 
 func (f *FileSystemIndex) Close() {
@@ -758,6 +923,16 @@ func (f *FileSystemIndex) RemoveReconciled(path string, isDir bool) {
 }
 
 func (f *FileSystemIndex) removeWithReason(path string, isDir bool, reason string) {
+	f.remove(path, isDir, true, reason)
+}
+
+// removeSilent 删节点但不写删除历史：换盘清空、对账清理都属于维护动作，
+// 不是用户删文件，记进去只会污染 /filess/history。
+func (f *FileSystemIndex) removeSilent(path string, isDir bool) {
+	f.remove(path, isDir, false, deleteReasonRecon)
+}
+
+func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason string) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -769,7 +944,7 @@ func (f *FileSystemIndex) removeWithReason(path string, isDir bool, reason strin
 
 	// 删除历史只记「最外层」这一条：目录递归删时 walkDelete 会在每个子节点上
 	// 跑一遍，若在那里记录，rm -rf 十万个文件就是十万条。
-	if !replaying.Load() && historyOn.Load() {
+	if record && !replaying.Load() && historyOn.Load() {
 		name := filepath.Base(path)
 		size, modTime, modTimeNs := int64(0), int64(0), int64(0)
 		isDirNode := isDir
@@ -1088,6 +1263,35 @@ func (f *FileSystemIndex) runEventLoop(fd int) {
 					f.recoverIndexAfterOverflow("IN_Q_OVERFLOW")
 					return
 				}
+				// 文件系统被卸载 / watch 被内核摘掉：该 wd 上的一切从此失效。
+				// IN_UNMOUNT 一定属于卸载，直接记 root 不可用并把旧 wd 映射清掉；
+				// IN_IGNORED 也可能只是"被监听的目录被删了"，只有盘真的不在时才当卸载处理。
+				if mask&(unix.IN_UNMOUNT|unix.IN_IGNORED) != 0 {
+					wd := int(event.Wd)
+					if pathOffset := GetWdPath(wd); pathOffset != 0 {
+						path := GetPathUint64(pathOffset)
+						if root := rootOf(path, selfConfig.Roots); root != "" {
+							if mask&unix.IN_UNMOUNT != 0 {
+								// 收到 IN_UNMOUNT 就说明盘确实被卸过。这里不看 isMountReady：
+								// umount && mount 若在几十毫秒内跑完，处理事件时盘已经回来了，
+								// 用当前状态判断会得出"一切正常"，watch 却已经没了。
+								markRootNotReady(root, "IN_UNMOUNT")
+							} else if !isMountReady(root) {
+								// IN_IGNORED 也可能只是"被监听的目录被删了"，只有盘真不在时才当卸载
+								markRootNotReady(root, "IN_IGNORED")
+							}
+						}
+						if mask&unix.IN_UNMOUNT != 0 {
+							// 内核已把这个 wd 作废，留着会让 recoverWatches 误判"已监听"
+							DeleteWd(pathOffset)
+							return
+						}
+					}
+					if mask&unix.IN_UNMOUNT != 0 {
+						return
+					}
+				}
+
 				name := unix.ByteSliceToString(buf[offset+unix.SizeofInotifyEvent : offset+unix.SizeofInotifyEvent+event.Len])
 
 				if name == "" || name == "." || name == ".." {
