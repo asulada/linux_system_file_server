@@ -8,11 +8,12 @@ package main
 //
 //   - postings(gram, id) 复合主键 + WITHOUT ROWID，主键即覆盖索引，查询不回表
 //   - gram_df(gram, df) 存文档频率，查询时用来挑最小的 gram 当驱动集
-//   - meta(key, value) 存格式版本与上次构建时的节点数，用于判断能否复用
+//   - meta(key, value) 存格式版本、节点数与节点指纹，用于判断能否复用
 //
-// 索引里存的是 1..3 长度的 gram（ngramSQLiteMax）。4 字以上的关键词由查询侧
-// 切成 3 字窗口求交，再回到原名做一次 strings.Contains 验证 —— 求交只保证
-// "这些三元组都出现过"，不保证连续和顺序，验证那一步不能省。
+// 索引里存的是 1..10 长度的 gram（ngramSQLiteMax），与内存后端一致：长度
+// 不超过 10 的关键词整词查一次表即可命中；超过 10 的由查询侧切成 10 字窗口
+// 求交，再回到原名做一次 strings.Contains 验证 —— 求交只保证"这些窗口都
+// 出现过"，不保证连续和顺序，验证那一步不能省。
 
 import (
 	"database/sql"
@@ -29,10 +30,11 @@ import (
 const (
 	// ngramSQLiteVersion 索引格式版本。改了 gram 规则或表结构就 +1，
 	// 旧库会在启动时被判定为不兼容而整体重建。
-	ngramSQLiteVersion = 1
+	ngramSQLiteVersion = 2
 
-	// ngramSQLiteMax 建索引时 gram 的最大长度。只有 1..3 三种长度。
-	ngramSQLiteMax = 3
+	// ngramSQLiteMax 建索引时 gram 的最大长度，1..10 全部长度。
+	// 与内存后端一致，长关键词能整词命中，不用求交。
+	ngramSQLiteMax = 10
 
 	// ngramSQLiteBatch 单个事务里写入的节点数。太大提交时抖动明显，
 	// 太小 WAL 与 fsync 次数过多。
@@ -490,11 +492,11 @@ func ngramSQLiteBlockSet(blk string) ([]uint64, bool) {
 
 // ngramSQLiteSearch 用倒排库完成一次关键词查询。
 //
-// 流程：关键词 -> 按 splitRegexp 切块 -> 块内取材（<=3 字整块查表，>3 字切
-// 3 字窗口求交）-> 块与块 AND -> 回到原名 strings.Contains 精确验证。
+// 流程：关键词 -> 按 splitRegexp 切块 -> 块内取材（<=10 字整块查表，>10 字
+// 切 10 字窗口求交）-> 块与块 AND -> 回到原名 strings.Contains 精确验证。
 //
-// 验证不可省：trigram 求交只保证"这些三元组都出现过"，顺序和连续性都没有
-// 约束，"季度财务" 的候选集里会混进 "财度季务"。
+// 验证不可省：窗口求交只保证"这些片段都出现过"，顺序和连续性都没有约束，
+// "季度财务" 的候选集里会混进 "财度季务"。
 func ngramSQLiteSearch(keywords []string) []uint64 {
 	var acc []uint64
 	started := false
@@ -588,6 +590,15 @@ func buildNgramSQLiteIndex() {
 
 	// 重建期间必须让 /search 返回"构建中"，否则查询会读到只写了一半的库。
 	searchReady.Store(false)
+
+	// 构建期关掉同步：这个库是可重建的产物，掉电最多重建一次，
+	// 比每批都 fsync 拖成几十分钟划算。写完立刻恢复。
+	_, _ = ngramDB.Exec(`PRAGMA synchronous = OFF`)
+	_, _ = ngramDB.Exec(`PRAGMA cache_size = -131072`)
+	defer func() {
+		_, _ = ngramDB.Exec(`PRAGMA synchronous = NORMAL`)
+		_, _ = ngramDB.Exec(`PRAGMA cache_size = -65536`)
+	}()
 
 	start := time.Now()
 	if err := ngramDBReset(nodeCount, fingerprint); err != nil {
