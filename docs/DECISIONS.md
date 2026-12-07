@@ -247,3 +247,5 @@
 
 **未做**：`zapcore.NewSamplerWithOptions` 限流（会丢日志，错误风暴场景才需要）；异步 core（多一个 goroutine 和队列，收益不如缓冲直接）。
 
+**后续（同日，VM 实测发现漏刷）**：最初把"空闲也要落盘"写成写入路径里的时间判断（`now - lastFlush >= 1s`），只有**下一次写入**到来时才会触发。VM 冒烟时暴露：服务启动后刷完最后几条就再无写入，缓冲区里的日志永远不落盘，`logs/` 目录一直是空的（stdout 有内容，文件没有）。改成在"写入后缓冲区非空且没有挂定时器"时 `time.AfterFunc(idleFlushInterval, flushIdle)`，不常驻 goroutine。新增 `TestIdleFlushWithoutFurtherWrites`（写一条后不再写，3 秒内必须在文件里看到）。
+

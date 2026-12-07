@@ -117,8 +117,9 @@ func InitLogger(lCfg LogConfig) (func(), error) {
 // 滚动在写入时惰性判断：跨天后的第一条日志就落进新文件，不需要定时任务，
 // 也不会在没有任何写入的日期凭空创建空文件。
 //
-// 写入先经过 bufio 缓冲再落到 lumberjack，攒满 bufferSize 或距上次落盘超过
-// idleFlushInterval 才发生一次 write 系统调用；崩溃最多丢 idleFlushInterval 内的日志。
+// 写入先经过 bufio 缓冲再落到 lumberjack，攒满 bufferSize 才发生一次 write 系统调用；
+// 缓冲区里有内容时挂一个 idleFlushInterval 后触发的定时器兜底落盘，
+// 所以低写入量下日志最多延迟一个间隔就能在文件里看到，崩溃最多丢这个间隔内的日志。
 type dailyRotateWriter struct {
 	baseFilename string // 基础文件名（不含日期与扩展名）
 	ext          string // 文件扩展名
@@ -127,7 +128,7 @@ type dailyRotateWriter struct {
 	currentFile  *lumberjack.Logger
 	buffer       *bufio.Writer // 包住 currentFile 的写缓冲
 	bufferSize   int
-	lastFlush    int64 // 上次 flush 的 unix 纳秒
+	flushTimer   *time.Timer // 缓冲区非空时挂的一次性落盘定时器，nil 表示没有待落盘内容
 	maxSize      int
 	maxBackups   int
 	maxAge       int
@@ -150,15 +151,35 @@ func (w *dailyRotateWriter) Write(p []byte) (n int, err error) {
 	if err != nil {
 		return n, err
 	}
-	// 攒满时 bufio 已经在 Write 内部落盘；这里只负责"空闲也必须落盘"的时间兜底，
-	// 避免低写入量时日志长时间停在缓冲区里。
-	if w.buffer.Buffered() > 0 && now.UnixNano()-w.lastFlush >= int64(idleFlushInterval) {
-		if ferr := w.buffer.Flush(); ferr != nil {
-			return n, ferr
-		}
-		w.lastFlush = now.UnixNano()
+	// 攒满时 bufio 已经在 Write 内部落盘；这里负责"只写了几条就没人再写"的场景：
+	// 挂一个一次性定时器，到点把缓冲区刷下去，不必等下一次写入发生。
+	if w.buffer.Buffered() > 0 && w.flushTimer == nil {
+		w.flushTimer = time.AfterFunc(idleFlushInterval, w.flushIdle)
 	}
 	return n, nil
+}
+
+// flushIdle 是空闲兜底：定时器到点后把缓冲区刷进文件。
+// 不常驻 goroutine，只在真的有内容待落盘时才存在这么一次。
+func (w *dailyRotateWriter) flushIdle() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.flushTimer = nil
+	if w.buffer == nil || w.currentFile == nil {
+		return
+	}
+	if err := w.buffer.Flush(); err != nil {
+		fmt.Fprintf(os.Stderr, "logger: 定时刷盘失败: %v\n", err)
+	}
+}
+
+// stopFlushTimerLocked 取消尚未触发的定时器。调用方必须持有 w.mu。
+func (w *dailyRotateWriter) stopFlushTimerLocked() {
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
 }
 
 // Sync 实现 zapcore.WriteSyncer 接口：把缓冲区里剩下的内容立即落盘。
@@ -169,9 +190,8 @@ func (w *dailyRotateWriter) Sync() error {
 	if w.buffer == nil {
 		return nil
 	}
-	err := w.buffer.Flush()
-	w.lastFlush = time.Now().UnixNano()
-	return err
+	w.stopFlushTimerLocked()
+	return w.buffer.Flush()
 }
 
 // Close 刷干净缓冲后关闭当前文件，可重复调用。
@@ -182,6 +202,7 @@ func (w *dailyRotateWriter) Close() error {
 	if w.currentFile == nil {
 		return nil
 	}
+	w.stopFlushTimerLocked()
 	var err error
 	if w.buffer != nil {
 		err = w.buffer.Flush()
@@ -196,8 +217,9 @@ func (w *dailyRotateWriter) Close() error {
 
 // rotateLocked 切换到按 now 所在日期的文件，并算出下一个零点。调用方必须持有 w.mu。
 // 日期分解（time.Date）只在这里发生，一天一次。
-// 切文件前先把缓冲刷进旧文件，否则前一天最后几条会落进新一天的文件里。
+// 切文件前先取消定时器、把缓冲刷进旧文件，否则前一天最后几条会落进新一天的文件里。
 func (w *dailyRotateWriter) rotateLocked(now time.Time) {
+	w.stopFlushTimerLocked()
 	if w.buffer != nil {
 		if err := w.buffer.Flush(); err != nil {
 			// 刷不进去只能记一笔，但仍然要切文件，否则会一直往旧文件写
@@ -211,7 +233,6 @@ func (w *dailyRotateWriter) rotateLocked(now time.Time) {
 	w.nextMidnight = nextMidnightUnix(now)
 	w.currentFile = w.createLogger()
 	w.buffer = bufio.NewWriterSize(w.currentFile, w.bufferSize)
-	w.lastFlush = now.UnixNano()
 }
 
 // nextMidnightUnix 返回 t 所在时区下一个零点的 unix 秒。
@@ -261,7 +282,6 @@ func getLogWriter(filename string, maxsize, maxBackup, maxAge int, withStdout bo
 		currentDate:  now.Format("2006-01-02"),
 		nextMidnight: nextMidnightUnix(now),
 		bufferSize:   defaultBufferSize,
-		lastFlush:    now.UnixNano(),
 		maxSize:      maxsize,
 		maxBackups:   maxBackup,
 		maxAge:       maxAge,

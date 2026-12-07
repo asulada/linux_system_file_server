@@ -162,6 +162,28 @@ func TestBufferedWriteNeedsSync(t *testing.T) {
 	}
 }
 
+// 只写一条就没人再写了，定时器必须把它刷下去——否则低频服务（比如一天只有启动那几条日志）
+// 的文件会一直是空的，线上排障时看 logs/ 什么都没有
+func TestIdleFlushWithoutFurtherWrites(t *testing.T) {
+	dir := t.TempDir()
+	_, rw := getLogWriter(filepath.Join(dir, "app.log"), 10, 1, 1, false)
+	defer rw.Close()
+
+	if _, err := rw.Write([]byte("only-line\n")); err != nil {
+		t.Fatalf("写入失败: %v", err)
+	}
+
+	todayPath := filepath.Join(dir, dailyName("app", ".log"))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(todayPath); err == nil && strings.Contains(string(b), "only-line") {
+			return // 定时器如期刷下去了
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("等了 3 秒，日志仍未落盘——空闲兜底定时器没生效")
+}
+
 // 跨天滚动在写入时惰性发生：把 nextMidnight 拨到过去，下一次写入必须换到今天的文件，
 // 且没有写入的日期不会凭空产生空文件
 func TestLazyRotateOnWrite(t *testing.T) {
