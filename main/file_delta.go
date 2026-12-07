@@ -40,15 +40,20 @@ const DeltaMagic = "DLTGO001"
 const DeltaVersion uint32 = 1
 
 const (
-	// defaultMaxDeltaFiles 是允许累积的增量文件数，超过就合并成新基线
-	defaultMaxDeltaFiles = 8
+	// defaultMaxDeltaFiles 是磁盘上允许同时存在的增量文件数硬上限（安全阀）。
+	//
+	// 它不参与"什么时候该合并"的决策：合并要重写整份索引，成本与 delta 内容多少
+	// 无关，所以哪怕攒到几十份、每份只有几 KB，也不值得为"少打开几个文件"付一次
+	// 全量写。真正的主判据是体积（见 deltaMergeRatio）。这个上限只防病态场景——
+	// 例如反复重启、每分钟都产生一份几 KB 的补丁，启动时不宜打开上千个文件。
+	defaultMaxDeltaFiles = 64
 	// defaultDeltaMergeRatio 表示 delta 总大小达到基线的 1/4 就合并
 	defaultDeltaMergeRatio = 4
 )
 
-// maxDeltaFilesLimit 返回允许累积的增量文件数上限（go.yaml: maxDeltaFiles）。
-// 合并一次要重写全量基线，节点越多越贵；机器慢或目录树很大时可以调小，
-// 让基线保持更新、单次重写更小。
+// maxDeltaFilesLimit 返回允许累积的增量文件数硬上限（go.yaml: maxDeltaFiles）。
+// 它只在"体积判据一直没触发"时兜底，正常场景应该由 deltaMergeRatio 先触发；
+// 调小会让合并更频繁（每次更小的全量重写），调大则容忍更长的增量链。
 func maxDeltaFilesLimit() int {
 	if n := selfConfig.MaxDeltaFiles; n > 0 {
 		return n
@@ -394,27 +399,39 @@ func removeNodeByID(id uint64) {
 }
 
 // shouldMergeDeltas 判断增量链是否该合并成新基线。
+// shouldMergeDeltas 判断现在是否该合并增量链。
+//
+// 主判据是体积：delta 总量超过基线的 1/deltaMergeRatio。
+// 份数只是硬上限，用来兜住"体积一直很小但份数无限增长"的病态场景。
+//
+// 为什么份数不能当主判据：合并的成本是重写整份索引（百万节点约 130MB、数秒），
+// 与 delta 里有多少内容无关；而不合并的代价只是启动时多 open/read 几个文件
+// （每份几 KB，微秒级）。所以几份小补丁触发一次全量写是纯亏——旧实现按
+// "份数 >= 8" 合并，每次重启只改几十个文件的场景会在第 9 次重启白付一次全量。
 func shouldMergeDeltas(basePath string) bool {
 	seqs := listDeltaFiles(basePath)
 	if len(seqs) == 0 {
 		return false
 	}
-	// 用 >= 而不是 >：maxDeltaFiles 的语义是"磁盘上最多同时存在几个 delta"，
-	// 攒够上限的那一次 checkpoint 就先合并再写，而不是先写到上限+1 再合并
-	if len(seqs) >= maxDeltaFilesLimit() {
-		return true
-	}
+
 	var total int64
 	for _, seq := range seqs {
 		if info, err := os.Stat(deltaPath(basePath, seq)); err == nil {
 			total += info.Size()
 		}
 	}
-	baseInfo, err := os.Stat(basePath)
-	if err != nil || baseInfo.Size() == 0 {
-		return false
+
+	// 主判据：体积达到基线的一部分。基线缺失（首次冷启动）时无法比较，
+	// 跳过体积判据、只靠下面的份数兜底。
+	if baseInfo, err := os.Stat(basePath); err == nil && baseInfo.Size() > 0 {
+		if total*int64(deltaMergeRatioLimit()) > baseInfo.Size() {
+			return true
+		}
 	}
-	return total*int64(deltaMergeRatioLimit()) > baseInfo.Size()
+
+	// 安全阀：份数到硬上限，无条件合并（用 >= 而不是 >：语义是"磁盘上最多
+	// 同时存在 maxDeltaFiles 个"，攒够的那一次 checkpoint 就先合并再写）。
+	return len(seqs) >= maxDeltaFilesLimit()
 }
 
 // mergeDeltas 写一份新的全量基线并删除所有增量文件。

@@ -101,7 +101,7 @@ func initConfig() {
 	v.SetDefault("dumpPath", "./dump")
 	v.SetDefault("innerAddr", "127.0.0.1:9103")
 	v.SetDefault("watchAttrib", false)
-	v.SetDefault("maxDeltaFiles", 8)
+	v.SetDefault("maxDeltaFiles", defaultMaxDeltaFiles)
 	v.SetDefault("deltaMergeRatio", 4)
 	v.SetDefault("historyEnabled", false)
 	v.SetDefault("mountCheckInterval", 60)
