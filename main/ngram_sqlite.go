@@ -1,0 +1,651 @@
+package main
+
+// ngram_sqlite.go —— SQLite 版的 N-gram 倒排索引（不使用 FTS5）。
+//
+// 为什么另做一套：内存 roaring 位图版（file_index.go）在 1..10 的 gram 范围下
+// 每名字要占十几 KB，600 万文件就是几 GB 常驻堆，而且每次启动都要从零重建
+// （600 万 x 80us 约 8 分钟）。这里把倒排直接落到 SQLite：
+//
+//   - postings(gram, id) 复合主键 + WITHOUT ROWID，主键即覆盖索引，查询不回表
+//   - gram_df(gram, df) 存文档频率，查询时用来挑最小的 gram 当驱动集
+//   - meta(key, value) 存格式版本与上次构建时的节点数，用于判断能否复用
+//
+// 索引里存的是 1..3 长度的 gram（ngramSQLiteMax）。4 字以上的关键词由查询侧
+// 切成 3 字窗口求交，再回到原名做一次 strings.Contains 验证 —— 求交只保证
+// "这些三元组都出现过"，不保证连续和顺序，验证那一步不能省。
+
+import (
+	"database/sql"
+	"fmt"
+	"hash/fnv"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/ncruces/go-sqlite3/driver"
+)
+
+const (
+	// ngramSQLiteVersion 索引格式版本。改了 gram 规则或表结构就 +1，
+	// 旧库会在启动时被判定为不兼容而整体重建。
+	ngramSQLiteVersion = 1
+
+	// ngramSQLiteMax 建索引时 gram 的最大长度。只有 1..3 三种长度。
+	ngramSQLiteMax = 3
+
+	// ngramSQLiteBatch 单个事务里写入的节点数。太大提交时抖动明显，
+	// 太小 WAL 与 fsync 次数过多。
+	ngramSQLiteBatch = 500
+)
+
+// ngramItem 一次索引写入的最小单位：索引对象是节点 ID + 它的完整路径。
+type ngramItem struct {
+	id   uint64
+	name string
+}
+
+var (
+	ngramDB   *sql.DB
+	ngramDBMu sync.Mutex
+)
+
+// ngramHash 与内存版共用同一套 FNV-1a，保证两套后端算出的 gram 键一致，
+// 便于互相校验，也避免将来切换后端时语义漂移。
+func ngramHash(s string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(s))
+	return h.Sum64()
+}
+
+// ngramGrams 把路径切成去重后的 gram 哈希列表。
+//
+// 切块规则必须与 file_index.go 的 splitRegexp 完全一致：关键词查询时要用
+// 同一条规则切，否则 "_"、"+" 之类的分隔符会让两边对不上。
+func ngramGrams(name string) []uint64 {
+	chunks := splitRegexp.Split(strings.ToLower(name), -1)
+	seen := make(map[uint64]struct{}, 64)
+	out := make([]uint64, 0, 64)
+	for _, chunk := range chunks {
+		runes := []rune(chunk)
+		n := len(runes)
+		for i := 0; i < n; i++ {
+			for length := 1; length <= ngramSQLiteMax && i+length <= n; length++ {
+				h := ngramHash(string(runes[i : i+length]))
+				if _, ok := seen[h]; ok {
+					continue
+				}
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+// ngramDBOpen 打开（或创建）倒排库。
+//
+// 用单连接：SQLite 同一时刻只允许一个写者，多连接只会把竞争从应用层挪到
+// busy_timeout 上。读也多不到哪去 —— 求交是短查询，串行足够。
+func ngramDBOpen(path string) error {
+	// cache_size 用负数表示 KB，-65536 即 64MB 页缓存。
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)"
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return fmt.Errorf("打开倒排库失败: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	schema := []string{
+		`CREATE TABLE IF NOT EXISTS postings (
+			gram INTEGER NOT NULL,
+			id   INTEGER NOT NULL,
+			PRIMARY KEY (gram, id)
+		) WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS gram_df (
+			gram INTEGER PRIMARY KEY,
+			df   INTEGER NOT NULL
+		) WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS meta (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		)`,
+	}
+	for _, q := range schema {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return fmt.Errorf("建表失败: %w", err)
+		}
+	}
+
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return fmt.Errorf("倒排库不可用: %w", err)
+	}
+
+	ngramDB = db
+	return nil
+}
+
+// ngramDBClose 关闭倒排库。关闭前把 WAL 合并回主库，避免残留 -wal 文件。
+func ngramDBClose() {
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+	if ngramDB == nil {
+		return
+	}
+	_, _ = ngramDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_ = ngramDB.Close()
+	ngramDB = nil
+}
+
+// ngramDBMeta 读 meta 表的一个键，缺省返回空串。
+func ngramDBMeta(key string) string {
+	var v string
+	if err := ngramDB.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&v); err != nil {
+		return ""
+	}
+	return v
+}
+
+// ngramMix64 是 splitmix64 的终混函数，用来把 (id, name) 摊平再累加。
+func ngramMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+// ngramIndexFingerprint 计算当前节点集合的指纹，用来判断倒排库是否还对得上。
+//
+// 累加和满足交换律，与 map 遍历顺序无关。只比节点数是不够的：切到内存后端
+// 跑过一段（或换了快照但数量恰好相同）之后，库里的 gram 与索引已经不一致，
+// 节点数却一样，会静默复用一个错的库。
+func ngramIndexFingerprint() uint64 {
+	mu.RLock()
+	defer mu.RUnlock()
+
+	var sum uint64
+	for id, node := range Nodes {
+		name := Store.Get(node.NameOff, node.NameLen)
+		sum += ngramMix64(id ^ ngramHash(name))
+	}
+	return sum
+}
+
+// ngramDBCheckReusable 判断现有库能否直接复用。
+//
+// 校验三项：格式版本、上次建好时的节点数、节点集合指纹。任何一项不符
+// 说明索引与库已经错位（换过快照、手工删过库、或曾在内存后端跑过），
+// 返回 false 走全量重建。不做逐条校验：增量写入是跟随 Upsert/Remove 的。
+func ngramDBCheckReusable(nodeCount int, fingerprint uint64) bool {
+	if v := ngramDBMeta("version"); v != fmt.Sprint(ngramSQLiteVersion) {
+		return false
+	}
+	if v := ngramDBMeta("nodes"); v != fmt.Sprint(nodeCount) {
+		return false
+	}
+	if v := ngramDBMeta("fingerprint"); v != fmt.Sprint(fingerprint) {
+		return false
+	}
+	var rows int64
+	if err := ngramDB.QueryRow(`SELECT COUNT(*) FROM postings`).Scan(&rows); err != nil {
+		return false
+	}
+	return rows > 0
+}
+
+// ngramDBReset 清空所有倒排数据并写回新的版本号、节点数与指纹。
+func ngramDBReset(nodeCount int, fingerprint uint64) error {
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM postings`, `DELETE FROM gram_df`} {
+		if _, err := tx.Exec(q); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('version', ?)`,
+		fmt.Sprint(ngramSQLiteVersion)); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('nodes', ?)`,
+		fmt.Sprint(nodeCount)); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('fingerprint', ?)`,
+		fmt.Sprint(fingerprint)); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// ngramDBAddBatch 批量写入一批节点的 gram。
+//
+// 整批走同一个事务：63 个 gram x 500 个文件 = 3 万多次 Exec 只提交一次。
+// 分开提交会把写入速度打到原来的几十分之一。
+func ngramDBAddBatch(items []ngramItem) error {
+	if ngramDB == nil || len(items) == 0 {
+		return nil
+	}
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	insPost, err := tx.Prepare(`INSERT OR IGNORE INTO postings(gram, id) VALUES(?, ?)`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer insPost.Close()
+	updDF, err := tx.Prepare(`INSERT INTO gram_df(gram, df) VALUES(?, 1)
+		ON CONFLICT(gram) DO UPDATE SET df = df + 1`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer updDF.Close()
+
+	for _, it := range items {
+		for _, g := range ngramGrams(it.name) {
+			if _, err := insPost.Exec(int64(g), int64(it.id)); err != nil {
+				tx.Rollback()
+				return err
+			}
+			if _, err := updDF.Exec(int64(g)); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// ngramDBRemoveItems 批量删除一批节点的 gram。
+//
+// df 减到 <=0 时直接删行：留着 df=0 的行会让驱动集排序把它排到最前面，
+// 每次查询都白扫一次空表。
+func ngramDBRemoveItems(items []ngramItem) error {
+	if ngramDB == nil || len(items) == 0 {
+		return nil
+	}
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	delPost, err := tx.Prepare(`DELETE FROM postings WHERE gram = ? AND id = ?`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer delPost.Close()
+	decDF, err := tx.Prepare(`UPDATE gram_df SET df = df - 1 WHERE gram = ?`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer decDF.Close()
+	dropDF, err := tx.Prepare(`DELETE FROM gram_df WHERE gram = ? AND df <= 0`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer dropDF.Close()
+
+	for _, it := range items {
+		for _, g := range ngramGrams(it.name) {
+			if _, err := delPost.Exec(int64(g), int64(it.id)); err != nil {
+				tx.Rollback()
+				return err
+			}
+			if _, err := decDF.Exec(int64(g)); err != nil {
+				tx.Rollback()
+				return err
+			}
+			if _, err := dropDF.Exec(int64(g)); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// ngramDBGramDFs 返回每个 gram 的文档频率；有任何一个 gram 不存在时返回
+// ok=false —— 那说明这个三元组根本没进过索引，候选集必然为空，可以直接短路。
+func ngramDBGramDFs(grams []uint64) ([]int64, bool, error) {
+	dfs := make([]int64, len(grams))
+	for i, g := range grams {
+		var df int64
+		err := ngramDB.QueryRow(`SELECT df FROM gram_df WHERE gram = ?`, int64(g)).Scan(&df)
+		if err == sql.ErrNoRows {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		dfs[i] = df
+	}
+	return dfs, true, nil
+}
+
+// ngramDBIntersect 求多个 gram 的交集，返回节点 ID。
+//
+// 两种情形：
+//   - 只有一个 gram：直接扫它的 posting
+//   - 多个 gram：按 df 升序，最小那个当驱动集，其余用 EXISTS 精确探测。
+//     等价于内存版"按 cardinality 升序求交"，但不用把中间集合物化成临时表。
+func ngramDBIntersect(grams []uint64) ([]uint64, bool, error) {
+	if ngramDB == nil || len(grams) == 0 {
+		return nil, false, nil
+	}
+	dfs, ok, err := ngramDBGramDFs(grams)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
+	}
+
+	order := make([]int, len(grams))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool { return dfs[order[a]] < dfs[order[b]] })
+
+	if len(grams) == 1 {
+		ids, err := ngramDBScanGram(grams[order[0]])
+		return ids, true, err
+	}
+
+	var sb strings.Builder
+	sb.WriteString("SELECT p0.id FROM postings p0 WHERE p0.gram = ?")
+	args := make([]any, 0, len(grams))
+	args = append(args, int64(grams[order[0]]))
+	for i := 1; i < len(order); i++ {
+		fmt.Fprintf(&sb, " AND EXISTS (SELECT 1 FROM postings p%d WHERE p%d.gram = ? AND p%d.id = p0.id)",
+			i, i, i)
+		args = append(args, int64(grams[order[i]]))
+	}
+	ids, err := ngramDBCollect(sb.String(), args...)
+	return ids, true, err
+}
+
+// ngramDBScanGram 取单个 gram 的全部节点 ID。
+func ngramDBScanGram(gram uint64) ([]uint64, error) {
+	return ngramDBCollect(`SELECT id FROM postings WHERE gram = ?`, int64(gram))
+}
+
+func ngramDBCollect(query string, args ...any) ([]uint64, error) {
+	rows, err := ngramDB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]uint64, 0, 1024)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, uint64(id))
+	}
+	return out, rows.Err()
+}
+
+// ngramDBStats 返回 posting 行数与唯一 gram 数，用于日志与运维排查。
+func ngramDBStats() (int64, int64) {
+	if ngramDB == nil {
+		return 0, 0
+	}
+	var rows, grams int64
+	_ = ngramDB.QueryRow(`SELECT COUNT(*) FROM postings`).Scan(&rows)
+	_ = ngramDB.QueryRow(`SELECT COUNT(*) FROM gram_df`).Scan(&grams)
+	return rows, grams
+}
+
+// ---------------------------------------------------------------------------
+// 查询侧
+// ---------------------------------------------------------------------------
+
+// intersectIDs 求两个升序 ID 切片的交集，返回新切片。
+func intersectIDs(a, b []uint64) []uint64 {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, min(len(a), len(b)))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	return out
+}
+
+// ensureSorted 只在确实无序时才排序。SQLite 走 (gram,id) 主键扫描时天然有序，
+// 这一遍 O(n) 检查比无脑 sort.Slice 便宜。
+func ensureSorted(ids []uint64) []uint64 {
+	for i := 1; i < len(ids); i++ {
+		if ids[i] < ids[i-1] {
+			sort.Slice(ids, func(a, b int) bool { return ids[a] < ids[b] })
+			return ids
+		}
+	}
+	return ids
+}
+
+// ngramSQLiteBlockSet 把一个"块"（不含分隔符的连续串）变成候选 ID 集合。
+//
+// 返回 ok=false 表示这个块里至少有一个 gram 不在索引中 —— 那这个块不可能
+// 出现在任何文件名里，整条查询可以直接短路，不用再去验证。
+func ngramSQLiteBlockSet(blk string) ([]uint64, bool) {
+	rs := []rune(blk)
+	grams := make([]uint64, 0, 8)
+	if len(rs) <= ngramSQLiteMax {
+		grams = append(grams, ngramHash(blk))
+	} else {
+		seen := make(map[uint64]struct{}, len(rs))
+		for i := 0; i+ngramSQLiteMax <= len(rs); i++ {
+			h := ngramHash(string(rs[i : i+ngramSQLiteMax]))
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			grams = append(grams, h)
+		}
+	}
+	ids, ok, err := ngramDBIntersect(grams)
+	if err != nil {
+		logger.Errorw("倒排库查询失败", "块", blk, "error", err)
+		return nil, false
+	}
+	if !ok {
+		return nil, false
+	}
+	return ensureSorted(ids), true
+}
+
+// ngramSQLiteSearch 用倒排库完成一次关键词查询。
+//
+// 流程：关键词 -> 按 splitRegexp 切块 -> 块内取材（<=3 字整块查表，>3 字切
+// 3 字窗口求交）-> 块与块 AND -> 回到原名 strings.Contains 精确验证。
+//
+// 验证不可省：trigram 求交只保证"这些三元组都出现过"，顺序和连续性都没有
+// 约束，"季度财务" 的候选集里会混进 "财度季务"。
+func ngramSQLiteSearch(keywords []string) []uint64 {
+	var acc []uint64
+	started := false
+	valid := make([]string, 0, len(keywords))
+
+	for _, raw := range keywords {
+		kw := strings.ToLower(strings.TrimSpace(raw))
+		if kw == "" {
+			continue
+		}
+		valid = append(valid, kw)
+		for _, blk := range splitRegexp.Split(kw, -1) {
+			if blk == "" {
+				continue
+			}
+			ids, ok := ngramSQLiteBlockSet(blk)
+			if !ok {
+				return nil
+			}
+			if !started {
+				acc, started = ids, true
+			} else {
+				acc = intersectIDs(acc, ids)
+			}
+			if len(acc) == 0 {
+				return nil
+			}
+		}
+	}
+	if len(valid) == 0 || len(acc) == 0 {
+		return nil
+	}
+
+	// 精确验证：候选集通常已经很小，逐条取路径判断是否真的包含关键词。
+	mu.RLock()
+	defer mu.RUnlock()
+	out := make([]uint64, 0, len(acc))
+	for _, id := range acc {
+		node, exists := Nodes[id]
+		if !exists {
+			continue
+		}
+		p := strings.ToLower(Store.Get(node.PathOff, node.PathLen))
+		hit := true
+		for _, kw := range valid {
+			if !strings.Contains(p, kw) {
+				hit = false
+				break
+			}
+		}
+		if hit {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// 构建与全量重建
+// ---------------------------------------------------------------------------
+
+// ngramSQLiteMode 是否使用 SQLite 倒排后端。由配置项 ngramBackend 决定，
+// 默认仍是内存位图；切换后端只影响 /search 的取候选方式，接口与分页不变。
+func ngramSQLiteMode() bool {
+	return ngramBackend == "sqlite"
+}
+
+// buildNgramSQLiteIndex 为当前全部节点建立或复用倒排库。
+//
+// 复用条件（版本一致 + 节点数一致 + 有数据）满足时直接跳过，这是相对内存版
+// 最大的好处：600 万节点重启不必再花几分钟重建。
+func buildNgramSQLiteIndex() {
+	if ngramDB == nil {
+		logger.Errorw("倒排库未初始化，/search 将返回空结果")
+		return
+	}
+
+	mu.RLock()
+	nodeCount := len(Nodes)
+	mu.RUnlock()
+
+	fingerprint := ngramIndexFingerprint()
+
+	if ngramDBCheckReusable(nodeCount, fingerprint) {
+		rows, grams := ngramDBStats()
+		searchReady.Store(true)
+		logger.Infow("倒排库复用已有索引",
+			"节点数", nodeCount, "倒排行数", rows, "唯一gram", grams)
+		return
+	}
+
+	// 重建期间必须让 /search 返回"构建中"，否则查询会读到只写了一半的库。
+	searchReady.Store(false)
+
+	start := time.Now()
+	if err := ngramDBReset(nodeCount, fingerprint); err != nil {
+		logger.Errorw("清空倒排库失败", "error", err)
+		return
+	}
+
+	// 分批持读锁取名字、锁外写库：写库是 fsync 密集的，不能卡住事件循环。
+	mu.RLock()
+	ids := make([]uint64, 0, len(Nodes))
+	for id := range Nodes {
+		ids = append(ids, id)
+	}
+	mu.RUnlock()
+
+	indexed := 0
+	batch := make([]ngramItem, 0, ngramSQLiteBatch)
+	for i := 0; i < len(ids); i += ngramSQLiteBatch {
+		end := i + ngramSQLiteBatch
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch = batch[:0]
+		mu.RLock()
+		for _, id := range ids[i:end] {
+			if node, ok := Nodes[id]; ok {
+				batch = append(batch, ngramItem{
+					id:   id,
+					name: Store.Get(node.NameOff, node.NameLen),
+				})
+			}
+		}
+		mu.RUnlock()
+
+		if err := ngramDBAddBatch(batch); err != nil {
+			logger.Errorw("写入倒排库失败", "已写入", indexed, "error", err)
+			return
+		}
+		indexed += len(batch)
+	}
+
+	searchReady.Store(true)
+	rows, grams := ngramDBStats()
+	logger.Infow("倒排库构建完成",
+		"节点数", indexed, "倒排行数", rows, "唯一gram", grams,
+		"耗时", time.Since(start).String())
+}
+
+// ngramSQLiteIndexOne 单条增量写入，供 AddToIndex 分派。
+func ngramSQLiteIndexOne(name string, id uint64) {
+	if err := ngramDBAddBatch([]ngramItem{{id: id, name: name}}); err != nil {
+		logger.Errorw("倒排库增量写入失败", "id", id, "error", err)
+	}
+}
+
+// ngramSQLiteRemoveOne 单条增量删除，供 RemoveFromIndex 分派。
+func ngramSQLiteRemoveOne(name string, id uint64) {
+	if err := ngramDBRemoveItems([]ngramItem{{id: id, name: name}}); err != nil {
+		logger.Errorw("倒排库增量删除失败", "id", id, "error", err)
+	}
+}

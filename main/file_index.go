@@ -57,8 +57,16 @@ func (mgr *IndexManager) hash(s string) uint64 {
 	return h.Sum64()
 }
 
+// ngramBackend 倒排索引用哪套后端：memory（内存 roaring 位图，默认）或
+// sqlite（落盘倒排，见 ngram_sqlite.go）。由配置项 ngramBackend 注入。
+var ngramBackend = "memory"
+
 // AddToIndex 将路径分解为 N-gram 并存入位图
 func (mgr *IndexManager) AddToIndex(name string, id uint64) {
+	if ngramSQLiteMode() {
+		ngramSQLiteIndexOne(name, id)
+		return
+	}
 	grams := mgr.generateNgrams(name)
 
 	for _, g := range grams {
@@ -78,6 +86,10 @@ func (mgr *IndexManager) AddToIndex(name string, id uint64) {
 
 // RemoveFromIndex 从位图中移除特定 ID 的索引
 func (mgr *IndexManager) RemoveFromIndex(name string, id uint64) {
+	if ngramSQLiteMode() {
+		ngramSQLiteRemoveOne(name, id)
+		return
+	}
 	grams := mgr.generateNgrams(name)
 	for _, g := range grams {
 		h := mgr.hash(g)
@@ -149,6 +161,16 @@ func buildNgramIndexAsync() {
 
 		ngramBuilding.Store(true)
 		start := time.Now()
+
+		// sqlite 后端自己带持久化与复用判断，不需要 pendingRemovals 补偿。
+		if ngramSQLiteMode() {
+			buildNgramSQLiteIndex()
+			ngramBuilding.Store(false)
+			pendingRemovalsMu.Lock()
+			pendingRemovals = nil
+			pendingRemovalsMu.Unlock()
+			return
+		}
 
 		mu.RLock()
 		ids := make([]uint64, 0, len(Nodes))
@@ -401,39 +423,48 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 	}
 	searchCache.mu.RUnlock()
 
-	// 2. 🧩 缓存未命中，走原有的倒排索引、Bitmap 计算
-	var resultBitmap *roaring64.Bitmap
-	for _, k := range keywords {
-		if len(k) < MinGram {
-			continue
-		}
-		h := mgr.hash(k)
-		shard := mgr.shards[h%ShardCount]
+	// 2. 🧩 缓存未命中，取候选 ID 集合
+	var allIDs []uint64
+	if ngramSQLiteMode() {
+		allIDs = ngramSQLiteSearch(keywords)
+	} else {
+		var resultBitmap *roaring64.Bitmap
+		for _, k := range keywords {
+			if len(k) < MinGram {
+				continue
+			}
+			h := mgr.hash(k)
+			shard := mgr.shards[h%ShardCount]
 
-		shard.mu.RLock()
-		rb, ok := shard.data[h]
-		if !ok {
+			shard.mu.RLock()
+			rb, ok := shard.data[h]
+			if !ok {
+				shard.mu.RUnlock()
+				return &SearchPageResult{IDs: []uint64{}, Total: 0, Offset: offset, Limit: limit}
+			}
+			if resultBitmap == nil {
+				resultBitmap = rb.Clone()
+			} else {
+				resultBitmap.And(rb)
+			}
 			shard.mu.RUnlock()
+		}
+
+		if resultBitmap == nil {
 			return &SearchPageResult{IDs: []uint64{}, Total: 0, Offset: offset, Limit: limit}
 		}
-		if resultBitmap == nil {
-			resultBitmap = rb.Clone()
-		} else {
-			resultBitmap.And(rb)
+
+		// 从 Bitmap 提取 ID 列表
+		allIDs = make([]uint64, 0, resultBitmap.GetCardinality())
+		it := resultBitmap.Iterator()
+		for it.HasNext() {
+			id := it.Next()
+			allIDs = append(allIDs, id)
 		}
-		shard.mu.RUnlock()
 	}
 
-	if resultBitmap == nil {
+	if len(allIDs) == 0 {
 		return &SearchPageResult{IDs: []uint64{}, Total: 0, Offset: offset, Limit: limit}
-	}
-
-	// 从 Bitmap 提取 ID 列表
-	allIDs := make([]uint64, 0, resultBitmap.GetCardinality())
-	it := resultBitmap.Iterator()
-	for it.HasNext() {
-		id := it.Next()
-		allIDs = append(allIDs, id)
 	}
 
 	// 结果排序

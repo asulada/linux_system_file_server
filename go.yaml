@@ -75,3 +75,14 @@ historyRetentionDays: 30
 # 挂的是网络盘、要求恢复更快时可调小到 10；本地盘用 60 就够。
 mountCheckInterval: 60
 
+# 倒排索引后端：memory（内存 roaring 位图，默认）或 sqlite
+# memory：查询最快（亚毫秒），但 1..10 的 gram 每名字十几 KB，600 万文件要几 GB 堆，
+#        且每次启动都要从零重建（约 8 分钟）。
+# sqlite：倒排落盘（1..3 的 gram），内存几乎为零、重启直接复用，
+#        但单次查询慢一个量级（毫秒级），且 4 字以上关键词要靠切 3 字窗口求交。
+ngramBackend: memory
+
+# sqlite 后端的倒排库路径，默认 ./ngram.db
+# 倒排是派生数据：删掉只会让 /search 下次启动重建，不影响 index.db 里的文件索引。
+ngramPath: ./ngram.db
+

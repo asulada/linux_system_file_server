@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	jwt "system_file_server/auth"
 	logConfig "system_file_server/logger"
@@ -68,6 +69,12 @@ type Config struct {
 	// 它只决定「盘挂回来之后最多多久把 watch 接上」以及稳态下的 stat 频率。
 	// 本地盘用默认值够；挂的是网络盘、要求恢复更快可调小到 10。
 	MountCheckInterval int `mapstructure:"mountCheckInterval"`
+	// NgramBackend 倒排索引后端：memory（内存 roaring 位图，默认）或 sqlite。
+	// sqlite 落在磁盘上，内存占用大幅下降、重启可复用，但单次查询慢一个量级。
+	NgramBackend string `mapstructure:"ngramBackend"`
+	// NgramPath sqlite 后端的倒排库路径，默认 ./ngram.db。
+	// 与 index.db 分开：倒排是派生数据，删掉只会让 /search 重建，不影响文件索引。
+	NgramPath string `mapstructure:"ngramPath"`
 }
 
 func initLog() (*zap.SugaredLogger, func()) {
@@ -107,6 +114,8 @@ func initConfig() {
 	v.SetDefault("mountCheckInterval", 60)
 	v.SetDefault("historyPath", "./deleted.db")
 	v.SetDefault("historyRetentionDays", 30)
+	v.SetDefault("ngramBackend", "memory")
+	v.SetDefault("ngramPath", "./ngram.db")
 	if err := v.ReadInConfig(); err != nil {
 		logger.Errorw("err", zap.Error(err))
 	}
@@ -200,6 +209,10 @@ func search(c *gin.Context) {
 		return
 	}
 	result := fileSystem.Search(req)
+	// 记录关键词和命中数：线上要看 /search 的真实使用频率和单次代价，
+	// 光靠 TimingMiddleware 只能看到"请求了多少次"，看不到"搜什么、命中多少"。
+	logger.Infow("搜索", "关键词", req.Keywords, "命中", result.Total,
+		"offset", req.Offset, "limit", req.Limit)
 	SendResponse(c, http.StatusOK, "", result)
 }
 
@@ -419,6 +432,22 @@ func main() {
 	defer logger.Sync() // 刷新日志缓存
 
 	fileSystem = NewFileSystemIndex()
+
+	// 倒排索引后端：必须在 Start 之前定下来，启动扫描会边入库边写倒排。
+	ngramBackend = strings.ToLower(strings.TrimSpace(selfConfig.NgramBackend))
+	if ngramBackend == "" {
+		ngramBackend = "memory"
+	}
+	if ngramSQLiteMode() {
+		if err := ngramDBOpen(selfConfig.NgramPath); err != nil {
+			logger.Errorw("倒排库初始化失败，/search 将不可用", zap.Error(err))
+		} else {
+			logger.Infof("倒排索引后端: sqlite（%s）", selfConfig.NgramPath)
+		}
+	} else {
+		logger.Infof("倒排索引后端: 内存位图（gram 1..10）")
+	}
+
 	fileSystem.Start(selfConfig.Roots, selfConfig.DumpPath)
 
 	// 删除历史库：默认关闭，historyEnabled=true 才建库并记录

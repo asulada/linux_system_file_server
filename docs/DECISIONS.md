@@ -314,3 +314,28 @@
 - 索引完整性：`/list` 递归 totalCount 2500 = 2000 文件 + 500 目录，与磁盘一致；主链路回归 `run2.sh` 31/31。
 
 
+
+## 2026-12-07 新增 sqlite 倒排后端：`ngramBackend=sqlite`（默认仍是 memory）
+
+**结论**：`/search` 的倒排可以落到 SQLite（`postings(gram,id)` 复合主键 `WITHOUT ROWID` + `gram_df(gram,df)`），gram 范围 1–3，长关键词切成 3 字窗口求交 + 原名 `strings.Contains` 验证。`ngramBackend: memory | sqlite`，默认 `memory`，不影响对外接口。
+
+**背景**：用户实测生产 RSS 4.0G，要求评估"砍倒排换内存"或"换存储后端"。我给出的实测（20 万拟真中文名、块长 15–30 字）：1..3 与 1..10 的差别只在"4–10 字关键词能否命中"，1..10 的代价是 1542MB / 1677ms，1..3 是 32MB / 176ms。用户据此要求"新建一个分支，用 sqlite 上实现 ngram，不要用 FTS5 trigram"（FTS5 trigram 是固定 3 字符、没有 gram 长度参数、`detail=none` 也压不到这个量级）。
+
+**关键设计**：
+- 求交用"按 `df` 升序取最小驱动集 + 其余 `EXISTS` 探测"，等价于内存版按 cardinality 排序求交，但不物化中间集合。不用 `GROUP BY ... HAVING COUNT(*)=k`（要扫全部行），也不用 `INTERSECT`（每个分支都建临时 B 树）。
+- `df` 减到 0 直接删行，否则空 gram 会长期占据驱动集第一位。
+- 复用判定：`version` + `nodes` + `fingerprint`（`mix64(id ^ fnv(name))` 的累加和，与遍历顺序无关）。**只比节点数不够**：在 memory 后端跑过一段时间后库已过期、节点数却能一样，会静默复用错的库（VM 上实测到过：`报表` 应 2 条，返回 0 条且不报错）。
+- 重建前必须 `searchReady = false`，否则查询会读到写了一半的库。
+
+**代价**：写入多一次事务（每节点约 12 行 postings，39 节点 = 457 行）；`ngram.db` 与 `index.db` 各自维护；换后端时要全量重建一次。
+
+**验证**（VM Debian 13，`/opt/sfs-run/ngsqlite4.sh`）：
+- 39 节点、13 个关键词，两后端命中数**只有 1 处不同**：`2026年第三季度财务报表汇总表`（12 字）memory 0 / sqlite 1 —— 正是该后端要修的 >10 字盲区。
+- 不可复用的场景：sqlite 建库 → 切 memory 新增文件 → 切回 sqlite，指纹不符触发重建，结果与 memory 一致；随后重启走 `倒排库复用已有索引`。
+- 增量串行：新增后 `丙方合同`=1，删除后=0，`postings` 行数回到 457。
+- 主链路 `run2.sh` 31/31。
+
+**未做 / 已知局限**：
+- 39 节点规模下查询延迟被 HTTP 开销（0.5–0.9ms）掩盖，**大库上的延迟与库体积尚未实测**；600 万节点按 12 行/节点外推约 7000 万行，需按 `postings` 实际行数再评估。
+- `memory` 后端的 1..10 未改；`/search` 的关键词长度分布日志（`logger.Infow("搜索", ...)`）尚未上线采集。
+- 两个后端并存，只有 `sqlite` 支持 >10 字关键词，属语义差异，需要时以 `ngramBackend` 统一。
