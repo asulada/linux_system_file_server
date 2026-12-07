@@ -37,8 +37,9 @@
 system_file_server/
 ├── auth/                    # 认证模块
 │   └── jwt_util.go         # JWT 工具类
-├── logger/                  # 日志模块
-│   └── log_config.go       # 日志配置
+├── logger/                  # 日志模块（可独立复用）
+│   ├── log_config.go       # 日志初始化与按天滚动
+│   └── log_config_test.go  # 单元测试
 ├── main/                    # 主程序
 │   ├── main.go             # 入口文件和路由配置
 │   ├── file_entity.go      # 文件实体定义
@@ -743,6 +744,44 @@ N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启�
 判定偏向「不同」是有意的：误判成换盘只多扫一次，误判成同盘会让索引描述另一块盘上并不存在的文件。`roots.dev` 损坏或读不到按「首次运行」处理，不阻断启动；旧格式（纯设备号）会自动迁移。
 
 不在恢复路径上清空索引是有意的：卸载不等于删除，清空会让按 `/list` 做删除同步的对端把备份一起删掉。
+
+### 日志子包（`logger/`）
+
+`logger/` 是不依赖本项目任何业务代码的独立包，只依赖 `go.uber.org/zap` 与 `github.com/natefinch/lumberjack`，复制这三个文件到别的项目即可复用。
+
+**配置**
+
+| 字段 | 配置键 | 说明 |
+| --- | --- | --- |
+| `Level` | `log.level` | `debug` / `info` / `warn` / `error`，非法值会返回错误 |
+| `FileName` | `log.filename` | 日志路径，默认 `./logs/default.log` |
+| `MaxSize` | `log.maxsize` | 单文件上限（MB），默认 100 |
+| `MaxAge` | `log.maxage` | 保留天数，默认 30 |
+| `MaxBackups` | `log.maxbackups` | 保留文件数，默认 3 |
+| `IsStdout` | `log.isstdout` | 是否同时输出到控制台 |
+| `IsStackTrace` | `log.isstacktrace` | `error` 及以上是否附带堆栈 |
+
+**两种用法**
+
+```go
+// 1) 独立实例，不碰全局状态，可在同一进程里创建多套
+zl, cleanup, err := logger.New(cfg)
+if err != nil { return err }
+defer cleanup()
+zl.Info("hello", zap.String("k", "v"))
+
+// 2) 替换 zap 全局，兼容到处写 zap.L() 的老代码（本项目用这种）
+cleanup, err := logger.InitLogger(cfg)
+defer cleanup()
+```
+
+`cleanup` 永远是幂等的、永远非 `nil`，重复调用或 `defer` 兜底都不会 panic。
+
+**文件命名**：按天滚动，写成 `app.2026-12-07.log` 与 `app-error.2026-12-07.log`。错误文件只收 `error` 及以上，且**不会再往控制台写**——历史版本里两个 core 都挂了 `os.Stdout`，导致每条 error 在控制台出现两遍。
+
+**跨天滚动**在写入时惰性判断：跨天后的第一条日志直接落进新文件，没有定时任务，也不会给没有写入的日期创建空文件。切文件前会先把写缓冲刷进旧文件，所以凌晨那几条不会跑到新一天的文件里。
+
+**写入缓冲**：每条日志先经 `bufio` 缓冲（256KB）再落到文件，攒满或距上次落盘超过 1 秒才发生一次 `write` 系统调用。实测单条写入从 2700ns 降到约 82ns（33 倍）。代价是**崩溃时最多丢 1 秒内的日志**（进程被 `kill -9` 时缓冲区没来得及落盘）；优雅退出走 `cleanup()` 会先 `Sync()` 刷干净再关文件，不丢。`zl.Sync()` 现在是一次真实的刷盘调用，手工排障时可以先 `Sync` 再去看文件。
 
 ## 性能优化
 

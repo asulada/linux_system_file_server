@@ -1,6 +1,21 @@
+// Package logger 提供可直接复用的 zap 日志初始化。
+//
+// 两种用法：
+//
+//	// 1) 独立实例，不碰任何全局状态，适合一个进程里多套日志
+//	zl, cleanup, err := logger.New(cfg)
+//	defer cleanup()
+//	zl.Info("hello")
+//
+//	// 2) 替换 zap 全局，适合已有代码里到处写 zap.L() 的老项目
+//	cleanup, err := logger.InitLogger(cfg)   // 内部会 zap.ReplaceGlobals
+//	defer cleanup()
+//
+// 本包不依赖任何业务配置结构，只要给出 LogConfig 即可。
 package logger
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,28 +28,110 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+const (
+	// defaultBufferSize 是每个日志文件写入缓冲的默认大小。
+	// 256KB ≈ 7000 条 35 字节的日志，攒满一次才发生一次 write 系统调用。
+	defaultBufferSize = 256 * 1024
+	// idleFlushInterval 是"没有攒满也必须落盘"的最长间隔。
+	// 崩溃时最多丢这个时间窗内的日志；1 秒是排障可接受的代价，
+	// 30 秒（zap BufferedWriteSyncer 的默认值）不可接受。
+	idleFlushInterval = time.Second
+)
+
+// LogConfig 日志配置
 type LogConfig struct {
-	Level        string `json:"level"`          // Level 最低日志等级，DEBUG<INFO<WARN<ERROR<FATAL 例如：info-->收集info等级以上的日志
-	FileName     string `json:"file_name"`      // FileName 日志文件位置
-	MaxSize      int    `json:"max_size"`       // MaxSize 进行切割之前，日志文件的最大大小(MB为单位)，默认为100MB
-	MaxAge       int    `json:"max_age"`        // MaxAge 是根据文件名中编码的时间戳保留旧日志文件的最大天数。
-	MaxBackups   int    `json:"max_backups"`    // MaxBackups 是要保留的旧日志文件的最大数量。默认是保留所有旧的日志文件（尽管 MaxAge 可能仍会导致它们被删除。）
-	IsStdout     bool   `json:"is_stdout"`      // IsStdout 是否输出到控制台
-	IsStackTrace bool   `json:"is_stack_trace"` // IsStackTrace 是否输出堆栈信息
+	Level        string `json:"level"`          // 最低日志等级：debug/info/warn/error
+	FileName     string `json:"file_name"`      // 日志文件位置，如 ./logs/default.log
+	MaxSize      int    `json:"max_size"`       // 单个日志文件的最大大小（MB），默认 100
+	MaxAge       int    `json:"max_age"`        // 旧日志文件保留天数
+	MaxBackups   int    `json:"max_backups"`    // 旧日志文件最大数量
+	IsStdout     bool   `json:"is_stdout"`      // 是否同时输出到控制台
+	IsStackTrace bool   `json:"is_stack_trace"` // 是否在 error 及以上级别附带堆栈
 }
 
-// dailyRotateWriter 实现了按天滚动的日志写入器
+// New 创建一个日志实例，不修改任何全局状态。
+//
+// 返回的 cleanup 是幂等的，重复调用安全，且永远非 nil——调用方可以直接 defer。
+// 关闭后该 logger 不再写入文件，但已创建的 logger 对象本身仍可使用（写入会报错），
+// 需要长时间运行又频繁重建 logger 的调用方请注意生命周期。
+func New(lCfg LogConfig) (*zap.Logger, func(), error) {
+	if lCfg.FileName == "" {
+		lCfg.FileName = "./logs/default.log"
+	}
+	if lCfg.Level == "" {
+		lCfg.Level = "info"
+	}
+
+	var lvl zapcore.Level
+	if err := lvl.UnmarshalText([]byte(strings.ToLower(lCfg.Level))); err != nil {
+		return nil, func() {}, fmt.Errorf("日志等级不合法 %q: %w", lCfg.Level, err)
+	}
+
+	encoder := getEncoder()
+
+	// 全量日志文件：info 及以上，是否同时写 stdout 由 IsStdout 决定
+	infoWriter, infoRotate := getLogWriter(lCfg.FileName, lCfg.MaxSize, lCfg.MaxBackups, lCfg.MaxAge, lCfg.IsStdout)
+
+	// 错误日志文件：只收 error 及以上，且不再挂 stdout。
+	// 否则一条 error 会被 Tee 写进两个 core，而两个 core 都挂了 os.Stdout，
+	// 控制台上就会看到同一条日志出现两遍。
+	ext := filepath.Ext(lCfg.FileName)
+	errorFile := strings.TrimSuffix(lCfg.FileName, ext) + "-error" + ext
+	errorWriter, errorRotate := getLogWriter(errorFile, lCfg.MaxSize, lCfg.MaxBackups, lCfg.MaxAge, false)
+
+	core := zapcore.NewTee(
+		zapcore.NewCore(encoder, infoWriter, zap.NewAtomicLevelAt(lvl)),
+		zapcore.NewCore(encoder, errorWriter, zap.ErrorLevel),
+	)
+
+	opts := []zap.Option{zap.AddCaller()}
+	if lCfg.IsStackTrace {
+		opts = append(opts, zap.AddStacktrace(zap.ErrorLevel))
+	}
+	zl := zap.New(core, opts...)
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			// 先刷新写缓冲（Sync 现在是真刷盘），再关文件。
+			_ = zl.Sync()
+			infoRotate.Close()
+			errorRotate.Close()
+		})
+	}
+	return zl, cleanup, nil
+}
+
+// InitLogger 创建日志实例并替换 zap 全局 logger，兼容老代码里的 zap.L()。
+// 返回的 cleanup 幂等且非 nil，可直接 defer。
+func InitLogger(lCfg LogConfig) (func(), error) {
+	zl, cleanup, err := New(lCfg)
+	if err != nil {
+		return func() {}, err
+	}
+	zap.ReplaceGlobals(zl)
+	return cleanup, nil
+}
+
+// dailyRotateWriter 按天切分文件名的日志写入器。
+// 滚动在写入时惰性判断：跨天后的第一条日志就落进新文件，不需要定时任务，
+// 也不会在没有任何写入的日期凭空创建空文件。
+//
+// 写入先经过 bufio 缓冲再落到 lumberjack，攒满 bufferSize 或距上次落盘超过
+// idleFlushInterval 才发生一次 write 系统调用；崩溃最多丢 idleFlushInterval 内的日志。
 type dailyRotateWriter struct {
-	baseFilename string // 基础文件名（不含日期）
+	baseFilename string // 基础文件名（不含日期与扩展名）
 	ext          string // 文件扩展名
-	currentDate  string // 当前日期
+	currentDate  string // 当前文件名里的日期
+	nextMidnight int64  // 下一个零点的 unix 秒；写入时只需和它比大小，不必每条都做日期分解
 	currentFile  *lumberjack.Logger
+	buffer       *bufio.Writer // 包住 currentFile 的写缓冲
+	bufferSize   int
+	lastFlush    int64 // 上次 flush 的 unix 纳秒
 	maxSize      int
 	maxBackups   int
 	maxAge       int
-	isStdout     bool
 	mu           sync.Mutex
-	stopChan     chan struct{} // 用于停止定时任务
 }
 
 // Write 实现 io.Writer 接口
@@ -42,62 +139,86 @@ func (w *dailyRotateWriter) Write(p []byte) (n int, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return w.currentFile.Write(p)
-}
-
-// startRotationChecker 启动定时检查任务，每分钟检查一次日期变化
-func (w *dailyRotateWriter) startRotationChecker() {
-	ticker := time.NewTicker(time.Minute)
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				w.checkAndRotate()
-			case <-w.stopChan:
-				ticker.Stop()
-				return
-			}
-		}
-	}()
-}
-
-// checkAndRotate 检查并执行日志文件轮换
-func (w *dailyRotateWriter) checkAndRotate() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
+	// 热路径：一次 time.Now（zap 编码时本来就要取时间，成本已在内）+ 一次整数比较。
+	// 日期分解（time.Date / YearDay）只在真正跨天的那一刻发生一次。
 	now := time.Now()
-	today := now.Format("2006-01-02")
-	if today != w.currentDate {
-		// 日期变化，关闭旧文件并创建新文件
-		if w.currentFile != nil {
-			w.currentFile.Close()
-		}
-		w.currentDate = today
-		w.currentFile = w.createLogger()
+	if now.Unix() >= w.nextMidnight {
+		w.rotateLocked(now)
 	}
+
+	n, err = w.buffer.Write(p)
+	if err != nil {
+		return n, err
+	}
+	// 攒满时 bufio 已经在 Write 内部落盘；这里只负责"空闲也必须落盘"的时间兜底，
+	// 避免低写入量时日志长时间停在缓冲区里。
+	if w.buffer.Buffered() > 0 && now.UnixNano()-w.lastFlush >= int64(idleFlushInterval) {
+		if ferr := w.buffer.Flush(); ferr != nil {
+			return n, ferr
+		}
+		w.lastFlush = now.UnixNano()
+	}
+	return n, nil
 }
 
-// Close 关闭日志写入器并停止定时任务
-func (w *dailyRotateWriter) Close() error {
-	// 停止定时任务
-	close(w.stopChan)
-
+// Sync 实现 zapcore.WriteSyncer 接口：把缓冲区里剩下的内容立即落盘。
+func (w *dailyRotateWriter) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.currentFile != nil {
-		return w.currentFile.Close()
+	if w.buffer == nil {
+		return nil
 	}
-	return nil
+	err := w.buffer.Flush()
+	w.lastFlush = time.Now().UnixNano()
+	return err
 }
 
-// Sync 实现 zapcore.WriteSyncer 接口
-// lumberjack.Logger 本身不支持 Sync，这里不做任何操作
-func (w *dailyRotateWriter) Sync() error {
-	// lumberjack 内部会在每次 Write 后自动 flush
-	// 如果需要强制落盘，可以在应用退出时调用 Close()
-	return nil
+// Close 刷干净缓冲后关闭当前文件，可重复调用。
+func (w *dailyRotateWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.currentFile == nil {
+		return nil
+	}
+	var err error
+	if w.buffer != nil {
+		err = w.buffer.Flush()
+	}
+	if cerr := w.currentFile.Close(); err == nil {
+		err = cerr
+	}
+	w.currentFile = nil
+	w.buffer = nil
+	return err
+}
+
+// rotateLocked 切换到按 now 所在日期的文件，并算出下一个零点。调用方必须持有 w.mu。
+// 日期分解（time.Date）只在这里发生，一天一次。
+// 切文件前先把缓冲刷进旧文件，否则前一天最后几条会落进新一天的文件里。
+func (w *dailyRotateWriter) rotateLocked(now time.Time) {
+	if w.buffer != nil {
+		if err := w.buffer.Flush(); err != nil {
+			// 刷不进去只能记一笔，但仍然要切文件，否则会一直往旧文件写
+			fmt.Fprintf(os.Stderr, "logger: 切换日志文件前刷盘失败: %v\n", err)
+		}
+	}
+	if w.currentFile != nil {
+		w.currentFile.Close()
+	}
+	w.currentDate = now.Format("2006-01-02")
+	w.nextMidnight = nextMidnightUnix(now)
+	w.currentFile = w.createLogger()
+	w.buffer = bufio.NewWriterSize(w.currentFile, w.bufferSize)
+	w.lastFlush = now.UnixNano()
+}
+
+// nextMidnightUnix 返回 t 所在时区下一个零点的 unix 秒。
+// 用 time.Date 构造而不是简单加 24h，夏令时切换当天也能落在正确的零点。
+func nextMidnightUnix(t time.Time) int64 {
+	y, m, d := t.Date()
+	return time.Date(y, m, d+1, 0, 0, 0, 0, t.Location()).Unix()
 }
 
 // createLogger 创建新的 lumberjack.Logger 实例
@@ -113,54 +234,7 @@ func (w *dailyRotateWriter) createLogger() *lumberjack.Logger {
 	}
 }
 
-// InitLogger 初始化Logger，返回清理函数用于程序退出时关闭日志写入器
-func InitLogger(lCfg LogConfig) (cleanup func(), err error) {
-	// 1. 创建 INFO 级别的 Writer
-	infoWriter, infoRotate := getLogWriter(lCfg.FileName, lCfg.MaxSize, lCfg.MaxBackups, lCfg.MaxAge, lCfg.IsStdout)
-
-	// 2. 创建 ERROR 级别的 Writer (文件名通常为 default-error.log)
-	ext := filepath.Ext(lCfg.FileName)
-	nameWithoutExt := strings.TrimSuffix(lCfg.FileName, ext)
-	errorFileName := nameWithoutExt + "-error" + ext
-	errorWriter, errorRotate := getLogWriter(errorFileName, lCfg.MaxSize, lCfg.MaxBackups, lCfg.MaxAge, lCfg.IsStdout)
-
-	encoder := getEncoder()
-	var l = new(zapcore.Level)
-	err = l.UnmarshalText([]byte(lCfg.Level))
-	if err != nil {
-		return nil, err
-	}
-
-	// 3. 定义不同级别的核心
-	// INFO 核心：记录 INFO 及以上级别，但排除 ERROR 及以上（如果需要严格分离）
-	// 通常做法：INFO 文件记录所有 >= INFO 的日志，ERROR 文件只记录 >= ERROR 的日志
-	infoCore := zapcore.NewCore(encoder, infoWriter, zap.InfoLevel)
-	errorCore := zapcore.NewCore(encoder, errorWriter, zap.ErrorLevel)
-
-	// 4. 组合核心
-	core := zapcore.NewTee(infoCore, errorCore)
-
-	var logger *zap.Logger
-	if lCfg.IsStackTrace {
-		logger = zap.New(core, zap.AddCaller(), zap.AddStacktrace(zap.ErrorLevel))
-	} else {
-		logger = zap.New(core, zap.AddCaller())
-	}
-	zap.ReplaceGlobals(logger)
-
-	// 返回清理函数，同时关闭两个 Writer
-	cleanup = func() {
-		if infoRotate != nil {
-			infoRotate.Close()
-		}
-		if errorRotate != nil {
-			errorRotate.Close()
-		}
-	}
-	return cleanup, nil
-}
-
-// 负责设置 encoding 的日志格式
+// getEncoder 日志格式：JSON，时间精确到毫秒，级别大写，caller 只留文件名:行号
 func getEncoder() zapcore.Encoder {
 	encodeConfig := zap.NewProductionEncoderConfig()
 	encodeConfig.EncodeTime = TimeEncoder
@@ -169,41 +243,34 @@ func getEncoder() zapcore.Encoder {
 	encodeConfig.EncodeCaller = zapcore.ShortCallerEncoder
 	return zapcore.NewJSONEncoder(encodeConfig)
 }
+
+// TimeEncoder 时间编码，格式 2006-01-02 15:04:05.000
 func TimeEncoder(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 	enc.AppendString(t.Format("2006-01-02 15:04:05.000"))
 }
 
-// 负责日志写入的位置
-func getLogWriter(filename string, maxsize, maxBackup, maxAge int, isStdout bool) (zapcore.WriteSyncer, *dailyRotateWriter) {
+// getLogWriter 组装写入器；withStdout 为真时同时写控制台。
+func getLogWriter(filename string, maxsize, maxBackup, maxAge int, withStdout bool) (zapcore.WriteSyncer, *dailyRotateWriter) {
 	ext := filepath.Ext(filename)
 	nameWithoutExt := strings.TrimSuffix(filename, ext)
 
+	now := time.Now()
 	rotateWriter := &dailyRotateWriter{
 		baseFilename: nameWithoutExt,
 		ext:          ext,
-		currentDate:  time.Now().Format("2006-01-02"),
+		currentDate:  now.Format("2006-01-02"),
+		nextMidnight: nextMidnightUnix(now),
+		bufferSize:   defaultBufferSize,
+		lastFlush:    now.UnixNano(),
 		maxSize:      maxsize,
 		maxBackups:   maxBackup,
 		maxAge:       maxAge,
-		isStdout:     isStdout,
-		stopChan:     make(chan struct{}),
 	}
-
 	rotateWriter.currentFile = rotateWriter.createLogger()
-	// 启动定时检查任务
-	rotateWriter.startRotationChecker()
+	rotateWriter.buffer = bufio.NewWriterSize(rotateWriter.currentFile, rotateWriter.bufferSize)
 
-	var writeSyncer zapcore.WriteSyncer
-	if isStdout {
-		// dailyRotateWriter 已实现 WriteSyncer 接口，直接使用
-		writeSyncer = zapcore.NewMultiWriteSyncer(
-			rotateWriter,
-			zapcore.AddSync(os.Stdout),
-		)
-	} else {
-		// 直接返回，因为 dailyRotateWriter 已经实现了 WriteSyncer
-		writeSyncer = rotateWriter
+	if withStdout {
+		return zapcore.NewMultiWriteSyncer(rotateWriter, zapcore.AddSync(os.Stdout)), rotateWriter
 	}
-
-	return writeSyncer, rotateWriter
+	return rotateWriter, rotateWriter
 }

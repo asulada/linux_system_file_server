@@ -226,3 +226,24 @@
 
 **验证**：`sameDisk` 逻辑逐字复制成独立程序跑 11 个用例全过（含 NFS 重挂、换导出、跨重启换盘撞号、旧格式、空记录、块数缺失）；VM `mount2.sh` 三场景仍全绿，`roots.dev` 实际内容为 `{"dev":1792,"fstype":"ext4","source":"/dev/loop0","blocks":57381888}`；主链路回归 31/31。
 
+---
+
+## 2026-12-07 日志写入加 256KB / 1 秒缓冲
+
+**结论**：`logger/dailyRotateWriter` 内部用 `bufio.Writer`（256KB）包住 `lumberjack.Logger`，写满或距上次落盘超过 1 秒才发生一次 `write` 系统调用。
+
+**背景**：用户问「zap 没有对量大时候的优化吗」。zap 的三层优化里我们只用到了"不分配"（`buffer.Buffer` 池化）和"不该编码"（`CheckedEntry` 先判级别），第三层"不急着落盘"没接——每条日志一次 syscall。实测整条 `Write` 2700ns，其中跨天判断只有 6–12ns，瓶颈全在 syscall。
+
+**为什么自己写 bufio 而不是用 `zapcore.BufferedWriteSyncer`**：`BufferedWriteSyncer` 接在 WriteSyncer 层，缓冲区里的字节要在 flush 时才决定写进哪个文件；跨零点的那一刻，前一天最后几条会被刷进新一天的文件（日期错了）。把缓冲放在 `dailyRotateWriter` 内部，`rotateLocked` 切文件前先 `w.buffer.Flush()`，日期归属就永远正确。
+
+**代价**：崩溃（`kill -9`、断电）时最多丢 1 秒内的日志；优雅退出走 `cleanup()` → `zl.Sync()` → `Close()`，不丢。1 秒是有意选的——zap 默认 30 秒，排障时丢半分钟通常正是最想看的那半分钟。
+
+**同步语义变更**：`Sync()` 从 no-op 变成真实刷盘，`Close()` 先刷缓冲再关文件；跨天滚动、`MaxSize` 滚动（lumberjack 内部）都发生在缓冲之下，不需要额外处理。
+
+**实测**（Windows 本机，16 线程，400k×2）：
+- `Write`（带缓冲）：2700ns → **81–84ns**，吞吐 22 MB/s → **1100+ MB/s**
+- 对照：不经缓冲直接写 lumberjack 的版本反而掉到 5000ns+（大量小写入把磁盘调度打散）
+- 完整 zap 路径（编码 + core + 缓冲写入）3.2–5.8µs，编码仍是主要成本
+
+**未做**：`zapcore.NewSamplerWithOptions` 限流（会丢日志，错误风暴场景才需要）；异步 core（多一个 goroutine 和队列，收益不如缓冲直接）。
+

@@ -73,12 +73,11 @@ type Config struct {
 func initLog() (*zap.SugaredLogger, func()) {
 	cleanup, err := logConfig.InitLogger(selfConfig.Log)
 	if err != nil {
-		fmt.Println(err)
+		// 配置写错也不要让服务起不来：zap 全局此时仍是默认的 no-op logger，
+		// 至少保证进程能跑，错误直接打到标准错误。
+		fmt.Fprintln(os.Stderr, "日志初始化失败，回退到默认输出:", err)
 	}
-	// L()：获取全局logger
-	logger := zap.L()
-	zap.ReplaceGlobals(logger)
-	return logger.Sugar(), cleanup
+	return zap.L().Sugar(), cleanup
 }
 
 func initConfig() {
