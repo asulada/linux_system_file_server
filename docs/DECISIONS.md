@@ -289,4 +289,28 @@
 - 单元测试 4 个新增用例全过：只设 `MaxAge=30` 时 40/31 天删、29/1 天留；只设 `MaxBackups=3` 时 5 份留最新 3 份；两者都设时按更严的删（40/35/10 删，5/1 留）；别的前缀 / 别的扩展名 / `app-old.log` 不误删，同名前缀的过期日文件照删。
 - `go test ./logger` 全绿、`go vet ./logger` 干净、`GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -o target\sfs-linux ./main` exit 0（44607632 字节，md5 `775bfdef831eb2f30d21d78ec124c764`）。
 
+---
+
+## 2026-12-07 派生字段不标脏：目录 Size 重算与字符串 Compact 不再污染 delta
+
+**结论**：新增 `SetNodeDerived`（`main/file_entity.go:89`），只写回节点、**不进脏集合**。`rebuildDirSizes`（`main/file_save.go:365`）与 `Store.Compact`（`main/file_string_store.go:100`、`:126`）改用它；真正的外部变更仍走 `SetNode`。
+
+**背景**：用户发现 `index.db.1.delta` 7.2MB，而一天的正常增量只有十几 KB。解析该文件：48116 条 upserts 里 **48111 条是目录、只有 5 个文件**，deletes 5 条；目录 mtime 分布在 782 个不同日期（当天只有 13 条）——证明这些目录不是"被改过"，而是被内部重算了一遍。
+
+**根因**：`rebuildDirSizes` 在每次启动 `ReplayWAL` 之后跑（`onReplayDone`，`main/file_save.go:158-162`），把目录 Size 重算成"子树字节之和"，写回用 `SetNode(&p)`；`SetNode` 的第一件事是 `markNodeDirty(node.ID)`。于是**每重启一次，全部目录进脏集合**，下次 checkpoint 就把它们全写进 delta：48k 目录 × 约 150 字节路径 = 7.2MB。
+
+**同类问题**：`Store.Compact()`（每天 3 点，`main/file_task.go:46`）重写每个节点的 `PathOff`/`NameOff` 后也调 `SetNode`，等于把整个索引标记为变更——凌晨 3 点之后的第一次 checkpoint 会写一份"索引那么大"的 delta。
+
+**为什么可以不落盘**：目录 Size 是子项的派生值、字符串偏移是存储布局的派生值，两者每次启动都会重算（`rebuildDirSizes` 在 `onReplayDone` 里无条件跑；`Compact` 只在内存里重排）。delta 里记录的是**路径字符串**而不是偏移（`main/file_delta.go:248-253` 用 `Store.Get` 取字符串），应用时重新插入字符串获得新偏移，所以偏移本来就不需要持久化。
+
+**代价**：无。脏集合变小，checkpoint 更快；派生值仍随下一次全量基线落盘。
+
+**未做**：`repairParentLinksLocked`（`main/file_watcher.go:799`）仍用 `SetNode`——它改的是结构性父关系，且只在真的修复了不一致时才触发（`fixed > 0`），规模小，保留保守语义。
+
+**验证**（VM，`ret2.sh`）：
+- 造 500 目录 × 4 文件（2000 文件），冷启动 + 正常退出 → 写基线 `index.db` 201323 字节、无 delta。
+- 启动 → 只改 1 个文件 → 退出：`index.db.0.delta` **308 字节，upserts=4（目录 3 / 文件 1）**，正好是文件本身加它的三级祖先。
+- 启动 → 什么都不改 → 退出：日志 `增量快照已保存 节点数:0`、**不产生 delta**（修前这里会是 500+ 目录）。日志同时确认 `已重算目录大小 目录数:506`。
+- 索引完整性：`/list` 递归 totalCount 2500 = 2000 文件 + 500 目录，与磁盘一致；主链路回归 `run2.sh` 31/31。
+
 

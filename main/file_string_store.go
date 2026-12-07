@@ -96,8 +96,8 @@ func (ss *StringStore) Compact() {
 			newStore = append(newStore, oldName...)
 
 			node.NameOff = newNameOff
-			// 必须写回 Map
-			SetNode(&node)
+			// 必须写回 Map；偏移是布局派生值，不标脏（否则一次 Compact 会把整个索引写进 delta）
+			SetNodeDerived(&node)
 			continue
 		}
 
@@ -122,8 +122,8 @@ func (ss *StringStore) Compact() {
 		newPathKey := GetUint64(node.PathOff, node.PathLen)
 		oldToNewPathKey[oldPathKey] = newPathKey
 
-		// 【关键】将修改后的副本写回 Map
-		SetNode(&node)
+		// 【关键】将修改后的副本写回 Map；偏移是布局派生值，不标脏
+		SetNodeDerived(&node)
 	}
 
 	// 替换底层存储

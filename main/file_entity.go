@@ -86,6 +86,16 @@ func SetNode(node *FileNode) {
 	markNodeDirty(node.ID)
 }
 
+// SetNodeDerived 写回"派生字段"，例如目录 Size（由子项累加得出）、
+// 字符串存储的 PathOff/NameOff（由 Compact 重新布局得出）。
+//
+// 这些值每次启动都会重新计算（rebuildDirSizes / 重放后重建），内容并没有变，
+// 因此不标脏：一旦标脏，一次重启就会把所有目录写进 delta（实测 4.8 万目录 = 7.2MB），
+// 一次 Compact 会把整个索引写进 delta。
+func SetNodeDerived(node *FileNode) {
+	Nodes[node.ID] = *node
+}
+
 // DeleteNodeFromMap 是 delete(Nodes, id) 的唯一入口。
 // 集中在这里是为了同时维护增量快照的删除集合。
 func DeleteNodeFromMap(id uint64) {

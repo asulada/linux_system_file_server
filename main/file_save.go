@@ -380,7 +380,7 @@ func rebuildDirSizes() (int, int64) {
 		}
 		if node.Size != 0 {
 			node.Size = 0
-			SetNode(&node)
+			SetNodeDerived(&node)
 		}
 		dirs++
 	}
@@ -400,7 +400,7 @@ func rebuildDirSizes() (int, int64) {
 				break
 			}
 			p.Size += node.Size
-			SetNode(&p)
+			SetNodeDerived(&p)
 			parent = ChildTreeMap[parent]
 		}
 	}
