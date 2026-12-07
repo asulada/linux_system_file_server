@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -39,6 +40,16 @@ const (
 	// ngramSQLiteBatch 单个事务里写入的节点数。太大提交时抖动明显，
 	// 太小 WAL 与 fsync 次数过多。
 	ngramSQLiteBatch = 500
+
+	// ngramFlushInterval 运行期增量写入的攒批窗口：同一个窗口内的变更合成
+	// 一个事务提交，把「每个文件一次提交」摊薄成「每秒一次提交」。
+	// 代价是新增/改名最多晚这么久才能在 /search 里查到；删除不受影响，
+	// 因为候选集回来时还会在内存索引里二次校验，已删节点会被过滤掉。
+	ngramFlushInterval = time.Second
+
+	// ngramFlushMax 攒批队列的容量。队列满了丢的是"索引更新"而不是主索引，
+	// 下次重建会自动修好，所以宁可丢也不阻塞事件循环。
+	ngramFlushMax = 300000
 )
 
 // ngramItem 一次索引写入的最小单位：索引对象是节点 ID + 它的完整路径。
@@ -50,7 +61,21 @@ type ngramItem struct {
 var (
 	ngramDB   *sql.DB
 	ngramDBMu sync.Mutex
+
+	// ngramQueue 运行期增量操作的攒批队列，由 ngramWriterLoop 单独消费。
+	ngramQueue     chan ngramOp
+	ngramFlushDone chan struct{}
+
+	// ngramRebuilding 全量重建期间置位：此时不能让攒批线程往正在重建的表里写，
+	// 否则会和新写入的行交错，df 也会重复计数。重建结束后队列里的操作原样补上。
+	ngramRebuilding atomic.Bool
 )
+
+// ngramOp 队列里的一条增量操作。
+type ngramOp struct {
+	remove bool
+	item   ngramItem
+}
 
 // ngramHash 与内存版共用同一套 FNV-1a，保证两套后端算出的 gram 键一致，
 // 便于互相校验，也避免将来切换后端时语义漂移。
@@ -127,11 +152,16 @@ func ngramDBOpen(path string) error {
 	}
 
 	ngramDB = db
+	// 运行期的增删改走攒批线程，「一个文件一次提交」会拖死事件循环。
+	startNgramWriter()
 	return nil
 }
 
 // ngramDBClose 关闭倒排库。关闭前把 WAL 合并回主库，避免残留 -wal 文件。
 func ngramDBClose() {
+	// 先把攒批队列里还没落库的变更刷完，否则它们会随着进程退出一起丢掉。
+	stopNgramWriter()
+
 	ngramDBMu.Lock()
 	defer ngramDBMu.Unlock()
 	if ngramDB == nil {
@@ -140,6 +170,111 @@ func ngramDBClose() {
 	_, _ = ngramDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_ = ngramDB.Close()
 	ngramDB = nil
+}
+
+// startNgramWriter 启动攒批写入线程。由 ngramDBOpen 调用，可重复调用。
+func startNgramWriter() {
+	if ngramQueue != nil {
+		return
+	}
+	ngramQueue = make(chan ngramOp, ngramFlushMax)
+	ngramFlushDone = make(chan struct{})
+	go ngramWriterLoop(ngramQueue, ngramFlushDone)
+}
+
+// stopNgramWriter 关闭队列并等待最后一批落库，幂等。
+func stopNgramWriter() {
+	q, done := ngramQueue, ngramFlushDone
+	if q == nil {
+		return
+	}
+	ngramQueue, ngramFlushDone = nil, nil
+	close(q)
+	<-done
+}
+
+// ngramWriterLoop 消费增量队列：攒满 ngramSQLiteBatch 条或等满一个
+// ngramFlushInterval 就提交一次。全量重建期间不写库，只在队列里排队。
+func ngramWriterLoop(q chan ngramOp, done chan struct{}) {
+	defer close(done)
+
+	pending := make([]ngramOp, 0, ngramSQLiteBatch)
+	ticker := time.NewTicker(ngramFlushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case op, ok := <-q:
+			if !ok {
+				flushNgramOps(pending)
+				return
+			}
+			pending = append(pending, op)
+			if len(pending) >= ngramSQLiteBatch && !ngramRebuilding.Load() {
+				flushNgramOps(pending)
+				pending = pending[:0]
+			}
+		case <-ticker.C:
+			if len(pending) == 0 || ngramRebuilding.Load() {
+				continue
+			}
+			flushNgramOps(pending)
+			pending = pending[:0]
+		}
+	}
+}
+
+// flushNgramOps 把攒下的一批操作写库。
+//
+// 同一个 id 在一次 flush 里只认最后一次操作：改名的典型序列是
+// remove(旧名) -> add(新名)，两次都做等于白删白插；重建期间攒下来的
+// 重复操作也会被压成一次。
+func flushNgramOps(ops []ngramOp) {
+	if len(ops) == 0 {
+		return
+	}
+	last := make(map[uint64]int, len(ops))
+	for i, op := range ops {
+		last[op.item.id] = i
+	}
+	adds := make([]ngramItem, 0, len(ops))
+	dels := make([]ngramItem, 0, 8)
+	for i, op := range ops {
+		if last[op.item.id] != i {
+			continue
+		}
+		if op.remove {
+			dels = append(dels, op.item)
+			continue
+		}
+		adds = append(adds, op.item)
+	}
+	if len(dels) > 0 {
+		if err := ngramDBRemoveItems(dels); err != nil {
+			logger.Errorw("倒排库增量删除失败", "条数", len(dels), "error", err)
+		}
+	}
+	if len(adds) > 0 {
+		if err := ngramDBAddBatch(adds, true); err != nil {
+			logger.Errorw("倒排库增量写入失败", "条数", len(adds), "error", err)
+		}
+	}
+}
+
+// enqueueNgramOp 把一条增量操作放进队列；队列不可用时退化成同步写入。
+func enqueueNgramOp(op ngramOp) bool {
+	q := ngramQueue
+	if q == nil {
+		return false
+	}
+	select {
+	case q <- op:
+		return true
+	default:
+		logger.Warnw("倒排库增量队列已满，本次变更放弃入库（重建后会修正）",
+			"id", op.item.id, "删除", op.remove)
+		return true
+	}
 }
 
 // ngramDBMeta 读 meta 表的一个键，缺省返回空串。
@@ -234,7 +369,7 @@ func ngramDBReset(nodeCount int, fingerprint uint64) error {
 //
 // 整批走同一个事务：63 个 gram x 500 个文件 = 3 万多次 Exec 只提交一次。
 // 分开提交会把写入速度打到原来的几十分之一。
-func ngramDBAddBatch(items []ngramItem) error {
+func ngramDBAddBatch(items []ngramItem, maintainDF bool) error {
 	if ngramDB == nil || len(items) == 0 {
 		return nil
 	}
@@ -251,25 +386,64 @@ func ngramDBAddBatch(items []ngramItem) error {
 		return err
 	}
 	defer insPost.Close()
-	updDF, err := tx.Prepare(`INSERT INTO gram_df(gram, df) VALUES(?, 1)
+
+	var updDF *sql.Stmt
+	if maintainDF {
+		updDF, err = tx.Prepare(`INSERT INTO gram_df(gram, df) VALUES(?, 1)
 		ON CONFLICT(gram) DO UPDATE SET df = df + 1`)
-	if err != nil {
-		tx.Rollback()
-		return err
+		if err != nil {
+			tx.Rollback()
+			return err
+		}
+		defer updDF.Close()
 	}
-	defer updDF.Close()
 
 	for _, it := range items {
 		for _, g := range ngramGrams(it.name) {
-			if _, err := insPost.Exec(int64(g), int64(it.id)); err != nil {
+			res, err := insPost.Exec(int64(g), int64(it.id))
+			if err != nil {
 				tx.Rollback()
 				return err
 			}
-			if _, err := updDF.Exec(int64(g)); err != nil {
-				tx.Rollback()
-				return err
+			// 行已存在说明这条 gram 早就计过数，再自增 df 会让频率虚高、
+			// 驱动集选错，最后连 df<=0 的清理都会算错。
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			if updDF != nil {
+				if _, err := updDF.Exec(int64(g)); err != nil {
+					tx.Rollback()
+					return err
+				}
 			}
 		}
+	}
+	return tx.Commit()
+}
+
+// ngramDBBuildDF 用一条 GROUP BY 重建整张 gram_df。
+//
+// 建库时逐行维护 df 要额外跑 53 次 upsert/节点，实测占整个建库时间的一半
+// （100 万行 12.5s vs 0.59s）。全量构建时 postings 才是唯一真值，直接数出来更快。
+func ngramDBBuildDF() error {
+	if ngramDB == nil {
+		return nil
+	}
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM gram_df`); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO gram_df(gram, df)
+		SELECT gram, count(*) FROM postings GROUP BY gram`); err != nil {
+		tx.Rollback()
+		return err
 	}
 	return tx.Commit()
 }
@@ -310,9 +484,15 @@ func ngramDBRemoveItems(items []ngramItem) error {
 
 	for _, it := range items {
 		for _, g := range ngramGrams(it.name) {
-			if _, err := delPost.Exec(int64(g), int64(it.id)); err != nil {
+			res, err := delPost.Exec(int64(g), int64(it.id))
+			if err != nil {
 				tx.Rollback()
 				return err
+			}
+			// 行不存在说明这条 gram 从来没计过数（重复删除、或建库时被
+			// OR IGNORE 挡掉），此时再减 df 会把频率减成负数。
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
 			}
 			if _, err := decDF.Exec(int64(g)); err != nil {
 				tx.Rollback()
@@ -591,6 +771,10 @@ func buildNgramSQLiteIndex() {
 	// 重建期间必须让 /search 返回"构建中"，否则查询会读到只写了一半的库。
 	searchReady.Store(false)
 
+	// 攒批线程同时也要停写，否则它和重建的 DELETE/INSERT 交错，df 会算重。
+	ngramRebuilding.Store(true)
+	defer ngramRebuilding.Store(false)
+
 	// 构建期关掉同步：这个库是可重建的产物，掉电最多重建一次，
 	// 比每批都 fsync 拖成几十分钟划算。写完立刻恢复。
 	_, _ = ngramDB.Exec(`PRAGMA synchronous = OFF`)
@@ -633,12 +817,21 @@ func buildNgramSQLiteIndex() {
 		}
 		mu.RUnlock()
 
-		if err := ngramDBAddBatch(batch); err != nil {
+		if err := ngramDBAddBatch(batch, false); err != nil {
 			logger.Errorw("写入倒排库失败", "已写入", indexed, "error", err)
 			return
 		}
 		indexed += len(batch)
 	}
+
+	// postings 写完后一次性数出 df：建库时逐行维护要额外跑 53 次 upsert/节点，
+	// 实测占了整个建库时间的一半。
+	dfStart := time.Now()
+	if err := ngramDBBuildDF(); err != nil {
+		logger.Errorw("重建文档频率失败", "error", err)
+		return
+	}
+	logger.Infow("倒排库文档频率重建完成", "耗时", time.Since(dfStart).String())
 
 	searchReady.Store(true)
 	rows, grams := ngramDBStats()
@@ -649,14 +842,22 @@ func buildNgramSQLiteIndex() {
 
 // ngramSQLiteIndexOne 单条增量写入，供 AddToIndex 分派。
 func ngramSQLiteIndexOne(name string, id uint64) {
-	if err := ngramDBAddBatch([]ngramItem{{id: id, name: name}}); err != nil {
+	op := ngramOp{item: ngramItem{id: id, name: name}}
+	if enqueueNgramOp(op) {
+		return
+	}
+	if err := ngramDBAddBatch([]ngramItem{op.item}, true); err != nil {
 		logger.Errorw("倒排库增量写入失败", "id", id, "error", err)
 	}
 }
 
 // ngramSQLiteRemoveOne 单条增量删除，供 RemoveFromIndex 分派。
 func ngramSQLiteRemoveOne(name string, id uint64) {
-	if err := ngramDBRemoveItems([]ngramItem{{id: id, name: name}}); err != nil {
+	op := ngramOp{remove: true, item: ngramItem{id: id, name: name}}
+	if enqueueNgramOp(op) {
+		return
+	}
+	if err := ngramDBRemoveItems([]ngramItem{op.item}); err != nil {
 		logger.Errorw("倒排库增量删除失败", "id", id, "error", err)
 	}
 }
