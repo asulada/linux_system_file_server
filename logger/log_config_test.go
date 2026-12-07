@@ -298,3 +298,135 @@ func BenchmarkZapInfo(b *testing.B) {
 		zl.Info("benchmark line", zap.String("k", "v"))
 	}
 }
+
+// historyFile 在 dir 下造一个指定日期、指定名字的空日志文件
+func historyFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("造历史文件失败 %s: %v", path, err)
+	}
+	return path
+}
+
+func datedName(base string, daysAgo int, ext string) string {
+	return base + "." + time.Now().AddDate(0, 0, -daysAgo).Format(dateLayout) + ext
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func cleanupConfig(dir string, maxAge, maxBackups int) LogConfig {
+	return LogConfig{
+		Level:        "info",
+		FileName:     filepath.Join(dir, "app.log"),
+		MaxSize:      1000,
+		MaxAge:       maxAge,
+		MaxBackups:   maxBackups,
+		IsStdout:     false,
+		IsStackTrace: false,
+	}
+}
+
+// 只设 maxAge：超过保留天数的日文件被删，保留期内的不动
+func TestCleanupDeletesByMaxAge(t *testing.T) {
+	dir := t.TempDir()
+	f40 := historyFile(t, dir, datedName("app", 40, ".log"))
+	f31 := historyFile(t, dir, datedName("app", 31, ".log"))
+	f29 := historyFile(t, dir, datedName("app", 29, ".log"))
+	f1 := historyFile(t, dir, datedName("app", 1, ".log"))
+
+	_, cleanup, err := New(cleanupConfig(dir, 30, 0))
+	if err != nil {
+		t.Fatalf("New 失败: %v", err)
+	}
+	defer cleanup()
+
+	if exists(f40) || exists(f31) {
+		t.Fatalf("超过 30 天的日文件应被删除：40天=%v 31天=%v", exists(f40), exists(f31))
+	}
+	if !exists(f29) || !exists(f1) {
+		t.Fatalf("保留期内的日文件不应被删除：29天=%v 1天=%v", exists(f29), exists(f1))
+	}
+}
+
+// 只设 maxBackups：按日期倒序最多留 N 份，多出来的删掉
+func TestCleanupDeletesByMaxBackups(t *testing.T) {
+	dir := t.TempDir()
+	paths := make(map[int]string)
+	for _, d := range []int{1, 2, 3, 4, 5} {
+		paths[d] = historyFile(t, dir, datedName("app", d, ".log"))
+	}
+
+	_, cleanup, err := New(cleanupConfig(dir, 0, 3))
+	if err != nil {
+		t.Fatalf("New 失败: %v", err)
+	}
+	defer cleanup()
+
+	for _, d := range []int{1, 2, 3} {
+		if !exists(paths[d]) {
+			t.Fatalf("%d 天前的文件应保留（maxBackups=3）", d)
+		}
+	}
+	for _, d := range []int{4, 5} {
+		if exists(paths[d]) {
+			t.Fatalf("%d 天前的文件应被删除（maxBackups=3，只留最新 3 份）", d)
+		}
+	}
+}
+
+// 两个都设：满足任一条就删（超份数 或 超天数），取更严的那个
+func TestCleanupBothTakeStricter(t *testing.T) {
+	dir := t.TempDir()
+	paths := make(map[int]string)
+	for _, d := range []int{40, 35, 10, 5, 1} {
+		paths[d] = historyFile(t, dir, datedName("app", d, ".log"))
+	}
+
+	_, cleanup, err := New(cleanupConfig(dir, 30, 2))
+	if err != nil {
+		t.Fatalf("New 失败: %v", err)
+	}
+	defer cleanup()
+
+	// 按份数：倒序 [1, 5, 10, 35, 40]，第 3 名之后全删 → 10/35/40
+	// 按天数：40 和 35 也超 30 天 → 同一条结论
+	for _, d := range []int{1, 5} {
+		if !exists(paths[d]) {
+			t.Fatalf("%d 天前的文件应保留（份数与天数都满足）", d)
+		}
+	}
+	for _, d := range []int{10, 35, 40} {
+		if exists(paths[d]) {
+			t.Fatalf("%d 天前的文件应被删除（超份数或超天数）", d)
+		}
+	}
+}
+
+// 不误删：别的前缀、别的扩展名、当天正在写的文件
+func TestCleanupLeavesForeignAndCurrentFiles(t *testing.T) {
+	dir := t.TempDir()
+	foreign1 := historyFile(t, dir, "app-old.log")
+	foreign2 := historyFile(t, dir, "other."+time.Now().AddDate(0, 0, -40).Format(dateLayout)+".log")
+	foreign3 := historyFile(t, dir, datedName("app", 40, ".log.bak"))
+	victim := historyFile(t, dir, datedName("app", 40, ".log"))
+
+	cfg := cleanupConfig(dir, 30, 0)
+	_, cleanup, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New 失败: %v", err)
+	}
+	defer cleanup()
+
+	for _, p := range []string{foreign1, foreign2, foreign3} {
+		if !exists(p) {
+			t.Fatalf("不属于本写入器的文件被误删: %s", p)
+		}
+	}
+	if exists(victim) {
+		t.Fatalf("同前缀同扩展名的过期日文件应被删除: %s", victim)
+	}
+}

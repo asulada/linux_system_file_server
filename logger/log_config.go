@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ const (
 	// 崩溃时最多丢这个时间窗内的日志；1 秒是排障可接受的代价，
 	// 30 秒（zap BufferedWriteSyncer 的默认值）不可接受。
 	idleFlushInterval = time.Second
+	// dateLayout 是日文件名里日期段的格式，清理历史文件时也用它解析。
+	dateLayout = "2006-01-02"
 )
 
 // LogConfig 日志配置
@@ -229,10 +232,12 @@ func (w *dailyRotateWriter) rotateLocked(now time.Time) {
 	if w.currentFile != nil {
 		w.currentFile.Close()
 	}
-	w.currentDate = now.Format("2006-01-02")
+	w.currentDate = now.Format(dateLayout)
 	w.nextMidnight = nextMidnightUnix(now)
 	w.currentFile = w.createLogger()
 	w.buffer = bufio.NewWriterSize(w.currentFile, w.bufferSize)
+	// 换到新的一天，顺手把超过保留期的日文件清掉（一天一次，成本是一次目录列举）
+	w.cleanupOldFiles(now)
 }
 
 // nextMidnightUnix 返回 t 所在时区下一个零点的 unix 秒。
@@ -252,6 +257,91 @@ func (w *dailyRotateWriter) createLogger() *lumberjack.Logger {
 		MaxAge:     w.maxAge,
 		MaxBackups: w.maxBackups,
 		Compress:   false,
+	}
+}
+
+// cleanupOldFiles 清理本写入器自己的历史文件。
+//
+// 为什么必须自己做：lumberjack 只认它命名的备份（`<name>-<时间戳><ext>`），
+// 我们每天的文名是 `<name>.<YYYY-MM-DD><ext>`，它推导出的前缀对不上，
+// `oldLogFiles()` 一个也匹配不到，MaxAge / MaxBackups 对日文件完全空转；
+// 而且每天都会 new 一个 lumberjack.Logger，前一天的实例已经关了，没人回头清。
+//
+// 规则（两者同时生效，也就是"超过份数或超过天数都删"，取更严的那个）：
+//   - 份数：按日期倒序，最多保留 maxBackups 份历史文件（当前正在写的那个不计入）；
+//   - 天数：日期早于 now-maxAge 天的一律删除。
+//
+// 只处理 `<base>.<YYYY-MM-DD>...<ext>` 形状的文件，别的文件一概不碰。
+func (w *dailyRotateWriter) cleanupOldFiles(now time.Time) {
+	if w.maxAge <= 0 && w.maxBackups <= 0 {
+		return
+	}
+
+	dir := filepath.Dir(w.baseFilename)
+	prefix := filepath.Base(w.baseFilename) + "."
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return // 目录还不存在 / 没权限：不影响正常写日志
+	}
+
+	var current string
+	if w.currentFile != nil {
+		current = filepath.Clean(w.currentFile.Filename)
+	}
+
+	type oldFile struct {
+		path string
+		date time.Time
+		name string
+	}
+	candidates := make([]oldFile, 0, len(entries))
+
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, w.ext) {
+			continue
+		}
+		rest := strings.TrimSuffix(strings.TrimPrefix(name, prefix), w.ext)
+		if len(rest) < len(dateLayout) {
+			continue
+		}
+		date, err := time.ParseInLocation(dateLayout, rest[:len(dateLayout)], now.Location())
+		if err != nil {
+			continue // 不是我们命名的文件，别人的日志不动
+		}
+		path := filepath.Join(dir, name)
+		if filepath.Clean(path) == current {
+			continue
+		}
+		candidates = append(candidates, oldFile{path: path, date: date, name: name})
+	}
+
+	// 新的在前：同一天里 `-<时间戳>` 的大备份名越大越新，按名字倒序即可
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].date.Equal(candidates[j].date) {
+			return candidates[i].date.After(candidates[j].date)
+		}
+		return candidates[i].name > candidates[j].name
+	})
+
+	var cutoff time.Time
+	if w.maxAge > 0 {
+		cutoff = now.AddDate(0, 0, -w.maxAge)
+	}
+
+	for i, f := range candidates {
+		tooMany := w.maxBackups > 0 && i >= w.maxBackups
+		tooOld := w.maxAge > 0 && f.date.Before(cutoff)
+		if !tooMany && !tooOld {
+			continue
+		}
+		if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "logger: 清理过期日志失败 %s: %v\n", f.path, err)
+		}
 	}
 }
 
@@ -279,7 +369,7 @@ func getLogWriter(filename string, maxsize, maxBackup, maxAge int, withStdout bo
 	rotateWriter := &dailyRotateWriter{
 		baseFilename: nameWithoutExt,
 		ext:          ext,
-		currentDate:  now.Format("2006-01-02"),
+		currentDate:  now.Format(dateLayout),
 		nextMidnight: nextMidnightUnix(now),
 		bufferSize:   defaultBufferSize,
 		maxSize:      maxsize,
@@ -288,6 +378,9 @@ func getLogWriter(filename string, maxsize, maxBackup, maxAge int, withStdout bo
 	}
 	rotateWriter.currentFile = rotateWriter.createLogger()
 	rotateWriter.buffer = bufio.NewWriterSize(rotateWriter.currentFile, rotateWriter.bufferSize)
+	// 启动时先清一次：进程可能几天才重启一次，只挂跨天那一刻清理的话，
+	// 长期不跨天（比如只在白天跑的服务）就永远没人清。
+	rotateWriter.cleanupOldFiles(now)
 
 	if withStdout {
 		return zapcore.NewMultiWriteSyncer(rotateWriter, zapcore.AddSync(os.Stdout)), rotateWriter

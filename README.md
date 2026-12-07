@@ -91,8 +91,8 @@ log:
   level: info                    # 日志级别: debug, info, warn, error
   filename: ./logs/default.log   # 日志文件路径
   maxsize: 100                   # 单个日志文件最大大小 (MB)
-  maxbackups: 3                  # 保留的旧日志文件数量
-  maxage: 30                     # 日志文件保留天数
+  maxbackups: 3                  # 日文件保留份数（与 maxage 同时生效，谁更严听谁）
+  maxage: 30                     # 日文件保留天数
   isstacktrace: true             # 是否记录堆栈信息
   isstdout: true                 # 是否输出到控制台
 
@@ -755,6 +755,8 @@ N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启�
 配置字段、两种用法、文件命名、跨天滚动与写入缓冲的约定，全部写在 [logger/README.md](logger/README.md)，随包一起走。
 
 本项目用的是第二种用法（替换 zap 全局），配置文件里对应 `log.level` / `log.filename` / `log.maxsize` / `log.maxage` / `log.maxbackups` / `log.isstdout` / `log.isstacktrace`。
+
+注意 `maxbackups` 与 `maxage` **同时对日文件生效**：超过份数或超过天数就删。当前默认值 `maxbackups: 3` + `maxage: 30` 意味着**实际只保留最近 3 天**（每天一个文件）；想按 30 天留，把 `maxbackups` 调大或设为 0。
 
 ## 性能优化
 

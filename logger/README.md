@@ -41,8 +41,8 @@ type LogConfig struct {
 	Level        string // debug / info / warn / error，非法值返回错误而不是静默降级
 	FileName     string // 如 ./logs/default.log，空则 ./logs/default.log
 	MaxSize      int    // 单文件上限（MB），默认 100
-	MaxAge       int    // 旧文件保留天数
-	MaxBackups   int    // 旧文件保留个数
+	MaxAge       int    // 日文件保留天数
+	MaxBackups   int    // 日文件保留份数（与 MaxAge 同时生效，删更严的那个）
 	IsStdout     bool   // 是否同时输出到控制台
 	IsStackTrace bool   // error 及以上是否附带堆栈
 }
@@ -53,6 +53,18 @@ type LogConfig struct {
 ## 行为约定
 
 **文件命名**：按天滚动，`app.2026-12-07.log` 与 `app-error.2026-12-07.log`。
+
+**保留策略由包自己执行，不能交给 lumberjack**：`MaxAge` / `MaxBackups` 对日文件是"满足任一条就删"，即保留 `min(天数, 份数)`：
+
+| 配置 | 行为 |
+| --- | --- |
+| `MaxAge: 30, MaxBackups: 0` | 超过 30 天的删掉 |
+| `MaxAge: 0, MaxBackups: 3` | 按日期倒序只留最新 3 份 |
+| `MaxAge: 30, MaxBackups: 3` | 两个都算，**留 3 份**（3 天） |
+
+清理在**启动时**和**每次跨天切换后**各跑一次，只删本写入器自己的文件（`<name>.<YYYY-MM-DD>[..]<ext>` 形状），别的前缀、别的扩展名一概不碰，当前正在写的文件不计入份数。
+
+为什么必须自己做：lumberjack 的 `oldLogFiles()` 从 `Filename` 推导前缀 `app.2026-12-07`，只认 `app.2026-12-07-<时间戳>.log` 这种它自己切的备份，匹配不到日文件名；而且每天都会新建一个 lumberjack 实例，前一天的实例已经关闭，没人回头清。历史版本因此**从未删除过任何日文件**。
 
 **错误文件只收 `error` 及以上，且不再往控制台写。** 历史版本里两个 core 都挂了 `os.Stdout`，同一条 error 会在控制台出现两遍。
 

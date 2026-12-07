@@ -269,3 +269,24 @@
 - 安全阀实测：把 `maxDeltaFiles` 设为 3，第 4 轮退出时日志出现 `增量链已达到合并条件，写全量基线`、delta 归零、条目仍正确（3024）。
 - 主链路回归 `run2.sh` 31/31。
 
+---
+
+## 2026-12-07 日文件保留改由 logger 包自己清理，`maxAge` 与 `maxBackups` 同时生效（取更严的）
+
+**结论**：`dailyRotateWriter` 新增 `cleanupOldFiles`，在**启动时**和**每次跨天切换后**各跑一次，按 `<base>.<YYYY-MM-DD>[..]<ext>` 匹配本写入器自己的历史日文件；`maxBackups`（保留份数）与 `maxAge`（保留天数）**同时生效**——超过份数或超过天数都删，实际保留 `min(天数, 份数)`。
+
+**背景**：用户问「超出指定时间范围不会删除吗」，实测发现 `maxage: 30` / `maxbackups: 3` 对日文件**从未生效过**：lumberjack 的 `oldLogFiles()` 用 `prefixAndExt()` 从 `Filename` 推导前缀 `app.2026-12-07`，只认它自己切的 `app.2026-12-07-<时间戳>.log`，匹配不到日文件名 `app.2026-12-07.log`；加上每天都会新建一个 lumberjack 实例，前一天的实例已经 `Close`，没人回头清。探针实测：`MaxAge:30, MaxBackups:3` 下预置三份老文件，`New()` + 写入 + `Sync` + `Close` 后"超过 30 天的日文件仍存在 3/3"。
+
+**为什么取更严而不是只按天数**：用户明确选择"两个都算"（`maxAge` 与 `maxBackups` 任一超标就删）。这与 lumberjack 文档语义一致（"keeping at most MaxBackups files, as long as none of them are older than MaxAge"），代价是 `maxage: 30` 配 `maxbackups: 3` 时实际只留 3 天——配置方必须清楚这一点，已在 `logger/README.md` 用表格写明。
+
+**为什么放在包内而不是 `zapcore.BufferedWriteSyncer` 那条路**：清理必须知道"哪些文件属于我"，而日文件名由本包生成，只有本包能可靠解析；lumberjack 侧的 `MaxAge`/`MaxBackups` 保持传下去，仍然负责它自己切的当天 size 备份。
+
+**代价**：启动与跨天各一次目录列举（`os.ReadDir`），日志目录通常几十个文件，微秒级；不做常驻定时器，也不扫描子目录。
+
+**未做**：不删子目录、不递归、不支持通配；不改 `go.yaml` 的默认值（`maxsize: 100` / `maxbackups: 3` / `maxage: 30` 原样保留）。
+
+**验证**：
+- 单元测试 4 个新增用例全过：只设 `MaxAge=30` 时 40/31 天删、29/1 天留；只设 `MaxBackups=3` 时 5 份留最新 3 份；两者都设时按更严的删（40/35/10 删，5/1 留）；别的前缀 / 别的扩展名 / `app-old.log` 不误删，同名前缀的过期日文件照删。
+- `go test ./logger` 全绿、`go vet ./logger` 干净、`GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -o target\sfs-linux ./main` exit 0（44607632 字节，md5 `775bfdef831eb2f30d21d78ec124c764`）。
+
+
