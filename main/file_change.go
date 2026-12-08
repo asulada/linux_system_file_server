@@ -275,12 +275,8 @@ func resolveIndexedPathLocked(p string) (uint64, FileNode, bool) {
 		n = 2
 	}
 	for i := 0; i < n; i++ {
-		pathOff, _ := GetPathOff(candidates[i])
-		if pathOff == 0 {
-			continue
-		}
-		id, ok := PathMap[pathOff]
-		if !ok {
+		id, _ := GetIdByPath(candidates[i])
+		if id == 0 {
 			continue
 		}
 		node, ok := Nodes[id]

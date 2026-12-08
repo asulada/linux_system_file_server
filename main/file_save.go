@@ -393,7 +393,7 @@ func rebuildDirSizes() (int, int64) {
 			continue
 		}
 		bytes += node.Size
-		parent := ChildTreeMap[id]
+		parent := node.ParentID
 		for depth := 0; depth < 512 && parent != 0; depth++ {
 			p, ok := Nodes[parent]
 			if !ok {
@@ -401,7 +401,7 @@ func rebuildDirSizes() (int, int64) {
 			}
 			p.Size += node.Size
 			SetNodeDerived(&p)
-			parent = ChildTreeMap[parent]
+			parent = p.ParentID
 		}
 	}
 	return dirs, bytes
@@ -587,9 +587,8 @@ func LoadSnapshot(filePath string) error {
 func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName string, fd int, oldPPath string, newPPath string, time int64) {
 	mu.Lock()
 	defer mu.Unlock()
-	oldPathOff, olfHash := GetPathOff(oldPath)
-	id, ok := PathMap[oldPathOff]
-	if !ok {
+	id, olfHash := GetIdByPath(oldPath)
+	if id == 0 {
 		return
 	}
 
@@ -601,7 +600,7 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 	oldPathLen := len(oldPath)
 
 	// 1. 将字符串存入字节块
-	pOff, pLen, ppOff, ppHash := Store.PutPath(newPath)
+	pOff, pLen, _, ppHash := Store.PutPath(newPath)
 	// 从完整路径中计算文件名的偏移量，避免重复存储
 	dirLen := len(newPath) - len(newName)
 	nOff := pOff + uint64(dirLen)
@@ -611,7 +610,6 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 		return
 	}
 	// 1. 处理节点本身数据
-	delete(PathMap, oldPathOff)
 	delete(PathHashIdMap, olfHash)
 
 	node.NameOff = nOff
@@ -628,10 +626,9 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 		delete(oldParentChildren, id)
 	}
 
-	parentOff, _ := GetPathOff(newPPath)
 	// 计算新父节点 ID
-	newParentID, exists := PathMap[parentOff]
-	if !exists {
+	newParentID, _ := GetIdByPath(newPPath)
+	if newParentID == 0 {
 		// 如果新父节点不存在，说明是跨根目录移动或父节点已被删除
 		logger.Errorw("新父节点不存在", "path", newPPath)
 		return
@@ -644,7 +641,6 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 		TreeMap[newParentID] = make(map[uint64]struct{})
 	}
 	TreeMap[newParentID][id] = struct{}{}
-	ChildTreeMap[id] = newParentID
 
 	node.ModTime = time
 	// 重命名不改内容，mtime 原样保留。WAL 里只记了秒，重放时补一次 stat 拿回纳秒
@@ -656,8 +652,7 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 		node.ModTimeNs = time * 1000000000
 	}
 	SetNode(&node)
-	PathMap[ppOff] = id
-	PathHashIdMap[ppHash] = ppOff
+	PathHashIdMap[ppHash] = id
 
 	// 2. 处理子项
 	if node.IsDir() {
@@ -667,22 +662,20 @@ func RenameNodeRebuild(oldPath string, oldName string, newPath string, newName s
 				childNode := Nodes[childID]
 				childOldPath := Store.Get(childNode.PathOff, childNode.PathLen)
 				//childOldPathOffset := GetUint64(childNode.PathOff, childNode.PathLen)
-				childOldPathOff, childOldPathHash := GetPathOff(childOldPath)
+				_, childOldPathHash := GetIdByPath(childOldPath)
 
 				// 安全且高效的路径拼接
 				updatedPath := newPath + childOldPath[oldPathLen:]
 
-				// 更新 PathMap 索引
-				delete(PathMap, childOldPathOff)
+				// 更新路径哈希索引
 				delete(PathHashIdMap, childOldPathHash)
 
-				cPathOff, cPathlen, cpPathOff, cpPathHash := Store.PutPath(updatedPath)
+				cPathOff, cPathlen, _, cpPathHash := Store.PutPath(updatedPath)
 				childNode.PathOff = cPathOff
 				childNode.PathLen = cPathlen
 				SetNode(&childNode)
 
-				PathMap[cpPathOff] = childID
-				PathHashIdMap[cpPathHash] = cpPathOff
+				PathHashIdMap[cpPathHash] = childID
 
 				// 3. 【核心优化】如果是目录，直接通过 O(1) 反向索引更新 wd 信息
 				if childNode.IsDir() {

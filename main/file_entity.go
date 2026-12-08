@@ -114,14 +114,12 @@ var (
 	mu     sync.RWMutex
 	lastID uint64
 	Nodes  = make(map[uint64]FileNode, 200000)
-	//PathMap = make(map[string]uint64, 200000)
-	// 路径偏移量 -> id
-	PathMap = make(map[uint64]uint64, 200000)
-	// 新增：路径哈希 -> 路径偏移量
-	// 因为 Key 是 uint64，Value 是 uint32，依然是纯数字，GC 会直接跳过扫描！
-	PathHashIdMap = make(map[uint64]uint64, 200000) // 修改为嵌套 Map：ParentID -> {ChildID: struct{}}
+	// 路径哈希 -> id（一次哈希直达节点，不再经「偏移量→id」二次查找）。
+	// Key/Value 都是纯数字，GC 直接跳过扫描。
+	PathHashIdMap = make(map[uint64]uint64, 200000)
 	TreeMap       = make(map[uint64]map[uint64]struct{}, 50000)
-	ChildTreeMap  = make(map[uint64]uint64, 50000)
+	// ChildTreeMap（id -> parentID）已删除：它与 FileNode.ParentID 同值双写，
+	// 读点一律改读 Nodes[id].ParentID。
 
 	wdMu sync.RWMutex
 	//WdMap    = make(map[int]string, 50000)
@@ -191,13 +189,16 @@ func GetPathUint64(key uint64) string {
 	return Store.Get(offset, length)
 }
 
-// 根据 路径字符串 获取 字符串hash值 后 ，判断是否存在 路径偏移量和长度的uint64数字
-func GetPathOff(path string) (uint64, uint64) {
-	offsetHash := indexManager.hash(path)
-	if offset, exists := PathHashIdMap[offsetHash]; exists {
-		return offset, offsetHash
+// GetIdByPath 按路径字符串查节点 id：hash(路径) 一次直达。
+// 返回 (id, 路径哈希)；路径不在索引里时返回 (0, 0)。
+//
+// 原先是 GetPathOff：先 PathHashIdMap[hash] 拿到 pathKey，再用 PathMap[pathKey]
+// 拿 id——同一份数据两张表、两次哈希。现在合为一张，返回值含义也从 pathKey 变成 id。
+func GetIdByPath(path string) (uint64, uint64) {
+	pathHash := indexManager.hash(path)
+	if id, exists := PathHashIdMap[pathHash]; exists {
+		return id, pathHash
 	}
-	//logger.Error("路径不存在 ", path)
 	return 0, 0
 }
 

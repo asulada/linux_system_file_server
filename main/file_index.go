@@ -1,11 +1,11 @@
 package main
 
 import (
-	"fmt"
 	"hash/fnv"
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +33,42 @@ const (
 )
 
 var splitRegexp = regexp.MustCompile(`[^\p{L}\p{Nd}]+`)
+
+// bitmapPool 复用查询期的临时位图：一次查询原本要 Clone 出一个新位图
+// （几十万 id 时 1-3 MB），高频查询会把 GC 拖起来。
+// 归还前必须 Clear()：位图里装着上一轮结果的 id，不复位就成了脏数据。
+var bitmapPool = sync.Pool{
+	New: func() any { return roaring64.NewBitmap() },
+}
+
+func getBitmap() *roaring64.Bitmap {
+	return bitmapPool.Get().(*roaring64.Bitmap)
+}
+
+func putBitmap(rb *roaring64.Bitmap) {
+	rb.Clear()
+	bitmapPool.Put(rb)
+}
+
+// searchCacheKey 手写拼接查询缓存键。
+// 原先是 fmt.Sprintf("%s|%d|%d", ...)：每条查询都要走反射、装箱两个 int，
+// 键本身还有一次 strings.Join 的临时切片。
+func searchCacheKey(keywords []string, sortBy, sortOrder int) string {
+	size := 24
+	for _, k := range keywords {
+		size += len(k) + 1
+	}
+	var b strings.Builder
+	b.Grow(size)
+	for _, k := range keywords {
+		b.WriteString(k)
+		b.WriteByte('|')
+	}
+	b.WriteString(strconv.Itoa(sortBy))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(sortOrder))
+	return b.String()
+}
 
 type IndexManager struct {
 	shards [ShardCount]*NgramShard
@@ -412,7 +448,7 @@ const (
 )
 
 func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, offset int, limit int, fileType int) *SearchPageResult {
-	cacheKey := fmt.Sprintf("%s|%d|%d", strings.Join(keywords, "|"), sortBy, sortOrder)
+	cacheKey := searchCacheKey(keywords, sortBy, sortOrder)
 
 	searchCache.mu.RLock()
 	if cached := searchCache.Get(cacheKey); cached != nil {
@@ -443,7 +479,8 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 				return &SearchPageResult{IDs: []uint64{}, Total: 0, Offset: offset, Limit: limit}
 			}
 			if resultBitmap == nil {
-				resultBitmap = rb.Clone()
+				resultBitmap = getBitmap()
+				resultBitmap.Or(rb)
 			} else {
 				resultBitmap.And(rb)
 			}
@@ -461,6 +498,7 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 			id := it.Next()
 			allIDs = append(allIDs, id)
 		}
+		putBitmap(resultBitmap)
 	}
 
 	if len(allIDs) == 0 {
@@ -472,8 +510,8 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 
 	// 3. 📂 分离文件夹和文件
 	mu.RLock()
-	dirIDs := make([]uint64, 0)
-	fileIDs := make([]uint64, 0)
+	dirIDs := make([]uint64, 0, len(sortedIDs)/4+8)
+	fileIDs := make([]uint64, 0, len(sortedIDs)+8)
 	for _, id := range sortedIDs {
 		if node, exists := Nodes[id]; exists {
 			if node.IsDir() {

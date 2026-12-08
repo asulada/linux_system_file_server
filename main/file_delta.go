@@ -387,13 +387,11 @@ func removeNodeByID(id uint64) {
 		return
 	}
 	curPath := Store.Get(node.PathOff, node.PathLen)
-	pathOff, hash := GetPathOff(curPath)
-	delete(PathMap, pathOff)
+	_, hash := GetIdByPath(curPath)
 	delete(PathHashIdMap, hash)
 	if children, ok := TreeMap[node.ParentID]; ok {
 		delete(children, id)
 	}
-	delete(ChildTreeMap, id)
 	delete(TreeMap, id)
 	delete(Nodes, id)
 }

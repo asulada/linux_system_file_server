@@ -414,13 +414,13 @@ func (f *FileSystemIndex) recoverWatches(root string) int {
 	mu.RLock()
 	paths := make([]string, 0, 256)
 	offsets := make([]uint64, 0, 256)
-	for pathOffset, id := range PathMap {
-		node, ok := Nodes[id]
-		if !ok || !node.IsDir() {
+	for _, node := range Nodes {
+		if node.Invalid || !node.IsDir() || node.PathLen == 0 {
 			continue
 		}
-		path := GetPathUint64(pathOffset)
-		if path == "" || !underPendingRoot(path, []string{root}) {
+		pathOffset := GetUint64(node.PathOff, node.PathLen)
+		path := Store.Get(node.PathOff, node.PathLen)
+		if !underPendingRoot(path, []string{root}) {
 			continue
 		}
 		paths = append(paths, path)
@@ -446,13 +446,12 @@ func (f *FileSystemIndex) purgeRoot(root string) int {
 	var targets []entry
 
 	mu.RLock()
-	for pathOffset, id := range PathMap {
-		node, ok := Nodes[id]
-		if !ok {
+	for _, node := range Nodes {
+		if node.Invalid || node.PathLen == 0 {
 			continue
 		}
-		path := GetPathUint64(pathOffset)
-		if path == "" || !underPendingRoot(path, []string{root}) {
+		path := Store.Get(node.PathOff, node.PathLen)
+		if !underPendingRoot(path, []string{root}) {
 			continue
 		}
 		targets = append(targets, entry{path: path, isDir: node.IsDir()})
@@ -568,18 +567,18 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 		pathChan := make(chan *OffsetStringChan, 10000)
 		go func() {
 			defer safeRecover("热启动恢复监听")
-			for pathOffset, id := range PathMap {
-				node := Nodes[id]
-				if node.IsDir() {
-					path := GetPathUint64(pathOffset)
-					// 跳过未挂载 root 下的目录，挂载恢复后由 watchMounts 统一处理
-					if underPendingRoot(path, pendingRoots) {
-						continue
-					}
-					pathChan <- &OffsetStringChan{
-						offset: pathOffset,
-						path:   path,
-					}
+			for _, node := range Nodes {
+				if node.Invalid || !node.IsDir() || node.PathLen == 0 {
+					continue
+				}
+				path := Store.Get(node.PathOff, node.PathLen)
+				// 跳过未挂载 root 下的目录，挂载恢复后由 watchMounts 统一处理
+				if underPendingRoot(path, pendingRoots) {
+					continue
+				}
+				pathChan <- &OffsetStringChan{
+					offset: GetUint64(node.PathOff, node.PathLen),
+					path:   path,
 				}
 			}
 			close(pathChan)
@@ -768,7 +767,7 @@ func (f *FileSystemIndex) setupWatches(fd int, scanChan <-chan *ScanResult) {
 	logger.Info("所有索引及监听建立完成")
 }
 
-// repairParentLinks 按路径重建 TreeMap / ChildTreeMap / FileNode.ParentID。
+// repairParentLinks 按路径重建 TreeMap 与 FileNode.ParentID。
 // 这是幂等的：父子关系本来就对时，它只是重算一遍。
 // 调用方必须不持有 mu（函数内部会加写锁）。
 func repairParentLinks() int {
@@ -780,7 +779,6 @@ func repairParentLinks() int {
 // repairParentLinksLocked 是 repairParentLinks 的持锁版本
 func repairParentLinksLocked() int {
 	newTree := make(map[uint64]map[uint64]struct{}, len(TreeMap))
-	newChild := make(map[uint64]uint64, len(ChildTreeMap))
 	fixed := 0
 
 	for id, node := range Nodes {
@@ -788,8 +786,7 @@ func repairParentLinksLocked() int {
 			continue
 		}
 		path := Store.Get(node.PathOff, node.PathLen)
-		pKey, _ := GetPathOff(filepath.Dir(path))
-		parentID := PathMap[pKey]
+		parentID, _ := GetIdByPath(filepath.Dir(path))
 		if parentID == id {
 			// 防御：自己不能是自己的父级
 			parentID = 0
@@ -803,11 +800,9 @@ func repairParentLinksLocked() int {
 			newTree[parentID] = make(map[uint64]struct{}, 8)
 		}
 		newTree[parentID][id] = struct{}{}
-		newChild[id] = parentID
 	}
 
 	TreeMap = newTree
-	ChildTreeMap = newChild
 	return fixed
 }
 
@@ -850,11 +845,9 @@ func (f *FileSystemIndex) Upsert(path string) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	offset, _ := GetPathOff(path)
 	// 如果已存在，仅更新元数据（如 Size, ModTime）
-	if offset != 0 {
-		if id, exists := PathMap[offset]; exists {
-			node := Nodes[id]
+	if existingID, _ := GetIdByPath(path); existingID != 0 {
+		if node, exists := Nodes[existingID]; exists {
 			// 【核心优化 1】：比对元数据
 			// 大小和 mtime 都没变才是无效触发（如仅打开查看、chmod）
 			// 必须比到纳秒：同一个文件在同一秒内被改写两次且大小不变时，
@@ -869,10 +862,10 @@ func (f *FileSystemIndex) Upsert(path string) {
 			node.ModTime = mt.Unix()
 			node.ModTimeNs = mt.UnixNano()
 
-			f.UpsertParentSize(id, node.Size-oldSize)
+			f.UpsertParentSize(existingID, node.Size-oldSize)
 			SetNode(&node)
 			WriteWAL(OpUpdate, &node, path)
-			searchCache.InvalidateByID(id)
+			searchCache.InvalidateByID(existingID)
 			return
 		}
 	}
@@ -880,13 +873,12 @@ func (f *FileSystemIndex) Upsert(path string) {
 	// 新增节点
 	id := SetRealID(atomic.AddUint64(&lastID, 1), info.IsDir())
 	parentPath := filepath.Dir(path)
-	pOffset, _ := GetPathOff(parentPath)
 
-	// 通过 PathMap 查找父节点 ID
-	parentID := PathMap[pOffset]
+	// 按路径哈希直接查父节点 id
+	parentID, _ := GetIdByPath(parentPath)
 
 	// 1. 将字符串存入字节块
-	pOff, pLen, offset, ppHash := Store.PutPath(path)
+	pOff, pLen, _, ppHash := Store.PutPath(path)
 	// 从完整路径中计算文件名的偏移量，避免重复存储
 	nameStr := info.Name()
 	dirLen := len(path) - len(nameStr)
@@ -908,8 +900,7 @@ func (f *FileSystemIndex) Upsert(path string) {
 	}
 	SetNode(node)
 
-	PathMap[offset] = id
-	PathHashIdMap[ppHash] = offset
+	PathHashIdMap[ppHash] = id
 
 	// 1. 获取或创建 Parent 的子节点集合
 	if TreeMap[parentID] == nil {
@@ -919,7 +910,6 @@ func (f *FileSystemIndex) Upsert(path string) {
 	// 2. 直接插入，Map 内部会自动处理，不需要赋值写回
 	TreeMap[parentID][id] = struct{}{}
 
-	ChildTreeMap[id] = parentID
 
 	f.UpsertParentSize(id, info.Size())
 	//SizeSort = true
@@ -935,19 +925,20 @@ func (f *FileSystemIndex) Upsert(path string) {
 	}
 }
 func (f *FileSystemIndex) UpsertParentSize(childId uint64, size int64) {
-	// 更新父节点的 Size
-	for true {
-		if parentID, ok := ChildTreeMap[childId]; ok {
-			if childId == 0 {
-				return
-			}
-			parentNode := Nodes[parentID]
-			parentNode.Size += size
-			SetNode(&parentNode)
-			childId = parentID
-		} else {
+	// 更新父节点的 Size：父子关系只认 FileNode.ParentID（ChildTreeMap 已删除）
+	for childId != 0 {
+		child, ok := Nodes[childId]
+		if !ok {
 			return
 		}
+		parentID := child.ParentID
+		if parentID == 0 {
+			return
+		}
+		parentNode := Nodes[parentID]
+		parentNode.Size += size
+		SetNode(&parentNode)
+		childId = parentID
 	}
 }
 
@@ -962,33 +953,31 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 	mu.Lock()
 	defer mu.Unlock()
 
-	offset, _ := GetPathOff(path)
-	// 如果已存在，仅更新元数据（如 Size, ModTime）
-	if offset != 0 {
-		if id, exists := PathMap[offset]; exists {
-			node := Nodes[id]
+	// 如果已存在，仅更新元数据（如 ModTime）
+	if existingID, _ := GetIdByPath(path); existingID != 0 {
+		if node, exists := Nodes[existingID]; exists {
+			pathKey := GetUint64(node.PathOff, node.PathLen)
 			if node.ModTime == mt.Unix() && node.ModTimeNs == mt.UnixNano() {
 				// 元数据没变，只需确保监听在位
-				f.addWatch(f.fd, path, offset)
+				f.addWatch(f.fd, path, pathKey)
 				return
 			}
 			node.ModTime = mt.Unix()
 			node.ModTimeNs = mt.UnixNano()
 			SetNode(&node)
 			WriteWAL(OpUpdate, &node, path)
-			searchCache.InvalidateByID(id)
+			searchCache.InvalidateByID(existingID)
+			// 2. 添加系统监听
+			f.addWatch(f.fd, path, pathKey)
 		}
-		// 2. 添加系统监听
-		f.addWatch(f.fd, path, offset)
 		return
 	}
 
 	// 新增节点
 	id := SetRealID(atomic.AddUint64(&lastID, 1), true)
 
-	// 通过 PathMap 查找父节点 ID
-	parentOffset, _ := GetPathOff(parentPath)
-	parentID := PathMap[parentOffset]
+	// 按路径哈希直接查父节点 id
+	parentID, _ := GetIdByPath(parentPath)
 
 	// 1. 将字符串存入字节块
 	pOff, pLen, offset, pHash := Store.PutPath(path)
@@ -1012,8 +1001,7 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 	SetNode(node)
 
 	offset = GetUint64(pOff, pLen)
-	PathMap[offset] = id
-	PathHashIdMap[pHash] = offset
+	PathHashIdMap[pHash] = id
 
 	// 1. 获取或创建 Parent 的子节点集合
 	if TreeMap[parentID] == nil {
@@ -1022,7 +1010,6 @@ func (f *FileSystemIndex) UpsertDir(path string, name string, parentPath string,
 
 	// 2. 直接插入，Map 内部会自动处理，不需要赋值写回
 	TreeMap[parentID][id] = struct{}{}
-	ChildTreeMap[id] = parentID
 
 	f.addWatch(f.fd, path, offset)
 	// 如果是新目录，启动异步扫描，补充已有内容
@@ -1086,9 +1073,8 @@ func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason st
 	mu.Lock()
 	defer mu.Unlock()
 
-	pathOffset, hash := GetPathOff(path)
-	id, ok := PathMap[pathOffset]
-	if !ok {
+	id, hash := GetIdByPath(path)
+	if id == 0 {
 		return
 	}
 
@@ -1127,7 +1113,6 @@ func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason st
 		if !nodeExists {
 			// 节点不存在，直接清理集合
 			delete(TreeMap, currID)
-			delete(ChildTreeMap, currID)
 			return
 		}
 
@@ -1138,7 +1123,8 @@ func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason st
 
 		// 2. 获取路径并清理索引
 		curPath := Store.Get(node.PathOff, node.PathLen)
-		pathOff, hash := GetPathOff(curPath)
+		_, hash := GetIdByPath(curPath)
+		pathKey := GetUint64(node.PathOff, node.PathLen)
 
 		// 3. 清理搜索索引 (N-gram)
 		indexManager.RemoveFromIndex(Store.Get(node.NameOff, node.NameLen), currID)
@@ -1146,17 +1132,15 @@ func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason st
 			WriteWAL(OpDelete, &node, curPath)
 		}
 
-		delete(PathMap, pathOff)
 		delete(PathHashIdMap, hash)
 
 		// 3. 清理 WdMap 和 PathToWd
-		DeleteWd(pathOffset)
+		DeleteWd(pathKey)
 
-		// 4. 更新父节点的 Size（在删除 ChildTreeMap 之前调用）
+		// 4. 更新父节点的 Size（必须在节点从 Nodes 移除之前调用）
 		//f.UpsertParentSize(currID, -node.Size)
 
 		// 5. 删除父子关系
-		delete(ChildTreeMap, currID)
 		delete(TreeMap, currID)
 
 		// 6. 最后删除节点本身
@@ -1191,13 +1175,11 @@ func (f *FileSystemIndex) remove(path string, isDir bool, record bool, reason st
 			}
 
 			// 清理 PathMap 和 Nodes
-			delete(PathMap, pathOffset)
 			delete(PathHashIdMap, hash)
 
 			DeleteNodeFromMap(id)
 
 			// 清理反向索引
-			delete(ChildTreeMap, id)
 
 			// 确保清理空的子节点集合（理论上文件不应该有子节点）
 			delete(TreeMap, id)
@@ -1276,12 +1258,14 @@ func (f *FileSystemIndex) pruneMissingNodes(roots []string) int {
 	}
 	var list []pathPair
 	mu.RLock()
-	for pathOff, id := range PathMap {
-		path := GetPathUint64(pathOff)
-		if path == "" || !underPendingRoot(path, roots) {
+	for _, node := range Nodes {
+		if node.Invalid || node.PathLen == 0 {
 			continue
 		}
-		node := Nodes[id]
+		path := Store.Get(node.PathOff, node.PathLen)
+		if !underPendingRoot(path, roots) {
+			continue
+		}
 		list = append(list, pathPair{path: path, isDir: node.IsDir()})
 	}
 	mu.RUnlock()
@@ -1580,9 +1564,8 @@ func (f *FileSystemIndex) addWatchLocked(fd int, fullPath string, pathOff uint64
 func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath string, newName string, fd int, oldPPath string, newPPath string, mtSec int64, mtimeNs int64) {
 	mu.Lock()
 	defer mu.Unlock()
-	oldPathOff, olfHash := GetPathOff(oldPath)
-	id, ok := PathMap[oldPathOff]
-	if !ok {
+	id, olfHash := GetIdByPath(oldPath)
+	if id == 0 {
 		return
 	}
 
@@ -1598,28 +1581,24 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 	pOff, pLen, ppOff, ppHash := Store.PutPath(newPath)
 
 	// 【修复】目标路径已存在节点时（覆盖重命名），先彻底清理旧节点，防止孤立节点累积导致重复记录
-	if existingOff, existingHash := GetPathOff(newPath); existingOff != 0 {
-		if existingID, exists := PathMap[existingOff]; exists && existingID != id {
-			if existingNode, nodeExists := Nodes[existingID]; nodeExists {
-				// 从旧父节点的子节点集合中移除
-				if children, ok := TreeMap[existingNode.ParentID]; ok {
-					delete(children, existingID)
-				}
-				// 更新父节点大小
-				f.UpsertParentSize(existingID, -existingNode.Size)
-				// 清理搜索索引 (N-gram)
-				indexManager.RemoveFromIndex(Store.Get(existingNode.NameOff, existingNode.NameLen), existingID)
-				WriteWAL(OpDelete, &existingNode, newPath)
-				// 清理路径索引
-				delete(PathMap, existingOff)
-				delete(PathHashIdMap, existingHash)
-				DeleteWd(existingOff)
-				// 清理节点
-				DeleteNodeFromMap(existingID)
-				delete(ChildTreeMap, existingID)
-				delete(TreeMap, existingID)
-				searchCache.InvalidateByID(existingID)
+	if existingID, existingHash := GetIdByPath(newPath); existingID != 0 && existingID != id {
+		if existingNode, nodeExists := Nodes[existingID]; nodeExists {
+			// 从旧父节点的子节点集合中移除
+			if children, ok := TreeMap[existingNode.ParentID]; ok {
+				delete(children, existingID)
 			}
+			// 更新父节点大小
+			f.UpsertParentSize(existingID, -existingNode.Size)
+			// 清理搜索索引 (N-gram)
+			indexManager.RemoveFromIndex(Store.Get(existingNode.NameOff, existingNode.NameLen), existingID)
+			WriteWAL(OpDelete, &existingNode, newPath)
+			// 清理路径索引（PathToWd/WdMap 的键是 pathKey，从节点重算）
+			delete(PathHashIdMap, existingHash)
+			DeleteWd(GetUint64(existingNode.PathOff, existingNode.PathLen))
+			// 清理节点
+			DeleteNodeFromMap(existingID)
+			delete(TreeMap, existingID)
+			searchCache.InvalidateByID(existingID)
 		}
 	}
 	WriteWALRename(id, mtSec, oldPath, newPath)
@@ -1634,8 +1613,8 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 		logger.Errorf("文件名过长: %s, 长度: %d", newName, nLen)
 		return
 	}
-	// 1. 处理节点本身数据
-	delete(PathMap, oldPathOff)
+	// 1. 处理节点本身数据（PathToWd 的键是 pathKey，必须在改写 PathOff 之前取）
+	oldPathKey := GetUint64(node.PathOff, node.PathLen)
 	delete(PathHashIdMap, olfHash)
 
 	node.NameOff = nOff
@@ -1652,10 +1631,9 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 		delete(oldParentChildren, id)
 	}
 
-	parentOff, _ := GetPathOff(newPPath)
 	// 计算新父节点 ID
-	newParentID, exists := PathMap[parentOff]
-	if !exists {
+	newParentID, _ := GetIdByPath(newPPath)
+	if newParentID == 0 {
 		// 如果新父节点不存在，说明是跨根目录移动或父节点已被删除
 		logger.Error("新父节点不存在", newPPath)
 		return
@@ -1668,7 +1646,6 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 		TreeMap[newParentID] = make(map[uint64]struct{})
 	}
 	TreeMap[newParentID][id] = struct{}{}
-	ChildTreeMap[id] = newParentID
 
 	node.ModTime = mtSec
 	// 重命名不改内容，mtime 原样保留（含纳秒）。此前这里按秒回推纳秒，
@@ -1678,13 +1655,12 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 	}
 	node.ModTimeNs = mtimeNs
 	SetNode(&node)
-	PathMap[ppOff] = id
-	PathHashIdMap[ppHash] = ppOff
+	PathHashIdMap[ppHash] = id
 
 	// 2. 处理子项
 	if node.IsDir() {
 		// 3 同步更新自身的 wd 索引
-		DeleteWd(oldPathOff)
+		DeleteWd(oldPathKey)
 		f.addWatchLocked(fd, newPath, ppOff)
 
 		var renameChild func(uint64)
@@ -1693,13 +1669,13 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 				childNode := Nodes[childID]
 				childOldPath := Store.Get(childNode.PathOff, childNode.PathLen)
 				//childOldPathOffset := GetUint64(childNode.PathOff, childNode.PathLen)
-				childOldPathOff, childOldPathHash := GetPathOff(childOldPath)
+				childOldPathKey := GetUint64(childNode.PathOff, childNode.PathLen)
+				_, childOldPathHash := GetIdByPath(childOldPath)
 
 				// 安全且高效的路径拼接
 				updatedPath := newPath + childOldPath[oldPathLen:]
 
-				// 更新 PathMap 索引
-				delete(PathMap, childOldPathOff)
+				// 更新路径哈希索引
 				delete(PathHashIdMap, childOldPathHash)
 
 				cPathOff, cPathlen, cpPathOff, cpPathHash := Store.PutPath(updatedPath)
@@ -1707,12 +1683,11 @@ func (f *FileSystemIndex) RenameNode(oldPath string, oldName string, newPath str
 				childNode.PathLen = cPathlen
 				SetNode(&childNode)
 
-				PathMap[cpPathOff] = childID
-				PathHashIdMap[cpPathHash] = cpPathOff
+				PathHashIdMap[cpPathHash] = childID
 
 				// 3. 【核心优化】如果是目录，直接通过 O(1) 反向索引更新 wd 信息
 				if childNode.IsDir() {
-					DeleteWd(childOldPathOff)
+					DeleteWd(childOldPathKey)
 					f.addWatchLocked(fd, updatedPath, cpPathOff)
 
 					renameChild(childID)
@@ -1737,7 +1712,7 @@ func ApplyToMemory(n *FileNode, path string) {
 
 	// 2. 存入你的 StringStore (Store)，获取偏移量
 	// 这样 Nodes 里的 NameOff 和 NameLen 就恢复了
-	pOff, pLen, ppOff, pHash := Store.PutPath(path)
+	pOff, pLen, _, pHash := Store.PutPath(path)
 	// 计算文件名在已存储路径中的偏移位置
 	dirLen := len(path) - len(name)
 	nOff := pOff + uint64(dirLen)
@@ -1758,15 +1733,13 @@ func ApplyToMemory(n *FileNode, path string) {
 	SetNode(n)
 
 	// 5. 恢复路径反查 ID 的 Map
-	PathMap[ppOff] = n.ID
-	PathHashIdMap[pHash] = ppOff
+	PathHashIdMap[pHash] = n.ID
 
 	// 6. 恢复树形结构 (TreeMap)
 	if TreeMap[n.ParentID] == nil {
 		TreeMap[n.ParentID] = make(map[uint64]struct{})
 	}
 	TreeMap[n.ParentID][n.ID] = struct{}{}
-	ChildTreeMap[n.ID] = n.ParentID
 
 	// 7. 恢复搜索索引 (N-gram)
 	// 批量加载阶段跳过，交给 buildNgramIndexAsync 后台统一重建
@@ -1787,7 +1760,7 @@ func ApplyToMemoryUnLock(n *FileNode, path string) {
 
 	// 2. 存入你的 StringStore (Store)，获取偏移量
 	// 这样 Nodes 里的 NameOff 和 NameLen 就恢复了
-	pOff, pLen, ppOff, pHash := Store.PutPath(path)
+	pOff, pLen, _, pHash := Store.PutPath(path)
 	// 计算文件名在已存储路径中的偏移位置
 	dirLen := len(path) - len(name)
 	nOff := pOff + uint64(dirLen)
@@ -1807,15 +1780,13 @@ func ApplyToMemoryUnLock(n *FileNode, path string) {
 	SetNode(n)
 
 	// 5. 恢复路径反查 ID 的 Map
-	PathMap[ppOff] = n.ID
-	PathHashIdMap[pHash] = ppOff
+	PathHashIdMap[pHash] = n.ID
 
 	// 6. 恢复树形结构 (TreeMap)
 	if TreeMap[n.ParentID] == nil {
 		TreeMap[n.ParentID] = make(map[uint64]struct{})
 	}
 	TreeMap[n.ParentID][n.ID] = struct{}{}
-	ChildTreeMap[n.ID] = n.ParentID
 
 	// 7. 恢复搜索索引 (N-gram)
 	// 批量加载阶段跳过，交给 buildNgramIndexAsync 后台统一重建

@@ -192,24 +192,19 @@ func updatePathToWd(oldToNewPathKey map[uint64]uint64) {
 	}
 }
 
-// rebuildAllMaps 重建 PathMap 和 PathHashIdMap
+// rebuildAllMaps 重建路径哈希索引（hash(路径) -> id）
 // ⚠️ 注意：此函数必须在持有 mu 锁的情况下调用
+//
+// Compact 只改偏移量、不改路径内容，哈希与 id 都不变，理论上索引无需重建；
+// 保留重建是为了兜住索引缺失（增量重放、节点复用出现的漏写）。
 func rebuildAllMaps() {
-	// 重新初始化 PathMap 和 PathHashIdMap
-	PathMap = make(map[uint64]uint64, len(Nodes))
 	PathHashIdMap = make(map[uint64]uint64, len(Nodes))
 
-	// 遍历所有节点，使用新的偏移量重建索引
 	for id, node := range Nodes {
 		if node.Invalid {
 			continue
 		}
-
-		pathKey := GetUint64(node.PathOff, node.PathLen)
-		PathMap[pathKey] = id
-
 		pathStr := string(Store.Data[node.PathOff : node.PathOff+uint64(node.PathLen)])
-		pathHash := indexManager.hash(pathStr)
-		PathHashIdMap[pathHash] = pathKey
+		PathHashIdMap[indexManager.hash(pathStr)] = id
 	}
 }

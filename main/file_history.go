@@ -227,8 +227,7 @@ func filterHistoryRows(rows []historyRow) []historyRow {
 		if underAnyDir(row.Path, dropDirs) {
 			continue
 		}
-		parentOff, _ := GetPathOff(filepath.Dir(row.Path))
-		if _, ok := PathMap[parentOff]; !ok {
+		if parentID, _ := GetIdByPath(filepath.Dir(row.Path)); parentID == 0 {
 			continue
 		}
 		out = append(out, row)
