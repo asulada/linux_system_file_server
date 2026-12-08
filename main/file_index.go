@@ -2,6 +2,7 @@ package main
 
 import (
 	"hash/fnv"
+	"os"
 	"regexp"
 	"runtime"
 	"sort"
@@ -33,6 +34,50 @@ const (
 )
 
 var splitRegexp = regexp.MustCompile(`[^\p{L}\p{Nd}]+`)
+
+// generateNgrams 包级版本：CSR 倒排（file_index_csr.go）与内存 roaring 版
+// 共用同一套 gram 切分，任何一边改规则两边都会跟着变。
+func generateNgrams(name string) []string {
+	chunks := splitRegexp.Split(strings.ToLower(name), -1)
+	var res []string
+	for _, chunk := range chunks {
+		runes := []rune(chunk)
+		n := len(runes)
+		for i := 0; i < n; i++ {
+			for length := MinGram; length <= MaxGram && i+length <= n; length++ {
+				res = append(res, string(runes[i:i+length]))
+			}
+		}
+	}
+	return res
+}
+
+// hashGram 与 IndexManager.hash 同算法（FNV-64a）：CSR 版按 hash 排序存键，
+// 查询时对关键词做同样的 hash 二分即可，不必存 gram 原文。
+func hashGram(s string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(s))
+	return h.Sum64()
+}
+
+// ngramCSRMode 纯内存倒排的紧凑实现开关：SFS_NGRAM_STORE=csr 时启用
+// （file_index_csr.go），默认仍是 roaring64 位图。
+var (
+	ngramCSRMode = os.Getenv("SFS_NGRAM_STORE") == "csr"
+	ngramPFor    = os.Getenv("SFS_NGRAM_PFOR") != "0"
+	csrOnce      sync.Once
+	csrIdx       *csrIndex
+)
+
+func ensureCSRIndex() *csrIndex {
+	csrOnce.Do(func() {
+		csrIdx = newCSRIndex(ngramPFor)
+		logger.Infow("倒排索引后端", "实现", "csr", "pfor", ngramPFor)
+	})
+	return csrIdx
+}
+
+
 
 // bitmapPool 复用查询期的临时位图：一次查询原本要 Clone 出一个新位图
 // （几十万 id 时 1-3 MB），高频查询会把 GC 拖起来。
@@ -103,6 +148,12 @@ func (mgr *IndexManager) AddToIndex(name string, id uint64) {
 		ngramSQLiteIndexOne(name, id)
 		return
 	}
+	if ngramCSRMode {
+		if cid, ok := csrID(id); ok {
+			ensureCSRIndex().add(name, cid)
+		}
+		return
+	}
 	grams := mgr.generateNgrams(name)
 
 	for _, g := range grams {
@@ -124,6 +175,12 @@ func (mgr *IndexManager) AddToIndex(name string, id uint64) {
 func (mgr *IndexManager) RemoveFromIndex(name string, id uint64) {
 	if ngramSQLiteMode() {
 		ngramSQLiteRemoveOne(name, id)
+		return
+	}
+	if ngramCSRMode {
+		if cid, ok := csrID(id); ok {
+			ensureCSRIndex().remove(name, cid)
+		}
 		return
 	}
 	grams := mgr.generateNgrams(name)
@@ -148,18 +205,7 @@ func (mgr *IndexManager) RemoveFromIndex(name string, id uint64) {
 }
 
 func (mgr *IndexManager) generateNgrams(path string) []string {
-	chunks := splitRegexp.Split(strings.ToLower(path), -1)
-	var res []string
-	for _, chunk := range chunks {
-		runes := []rune(chunk)
-		n := len(runes)
-		for i := 0; i < n; i++ {
-			for length := MinGram; length <= MaxGram && i+length <= n; length++ {
-				res = append(res, string(runes[i:i+length]))
-			}
-		}
-	}
-	return res
+	return generateNgrams(path)
 }
 
 var (
@@ -246,6 +292,15 @@ func buildNgramIndexAsync() {
 				indexed++
 			}
 			runtime.Gosched()
+		}
+
+		// CSR 后端：构建期是 map+切片累积，这里一次性折叠成有序数组并释放 map。
+		// 必须在补删之前冻结：补删走 overlay，对已冻结的分片就是增量删除。
+		if ngramCSRMode {
+			tFreeze := time.Now()
+			ix := ensureCSRIndex()
+			ix.freeze()
+			logger.Infow("倒排索引冻结完成", "耗时", time.Since(tFreeze).String(), "唯一gram", ix.gramCount())
 		}
 
 		// 补上构建期间发生的删除
@@ -463,6 +518,8 @@ func (mgr *IndexManager) Search(keywords []string, sortBy int, sortOrder int, of
 	var allIDs []uint64
 	if ngramSQLiteMode() {
 		allIDs = ngramSQLiteSearch(keywords)
+	} else if ngramCSRMode {
+		allIDs = ensureCSRIndex().search(keywords)
 	} else {
 		var resultBitmap *roaring64.Bitmap
 		for _, k := range keywords {

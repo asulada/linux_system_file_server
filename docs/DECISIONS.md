@@ -410,3 +410,81 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 **未做**：
 - 换 Rust：本机无 `rustc`/`cargo`、项目 0 处 cgo，工具链 2 天起步；省 170MB GC，不划算。真要上只做「独立进程 + IPC」形态，不做 cgo 同进程。
 - 整体重写（7367 行 / 16 文件）：只换语言 1.9G→1.2G，只改结构 1.9G→0.55G，两者都做 0.38G——重写换来的边际收益最小。
+
+---
+
+## 2026-12-08 纯内存路线的实测天花板：倒排换 CSR+PFor + `GOMEMLIMIT` 封顶，1M 节点 1.2GB
+
+**结论**：不换后端（仍纯内存、不落盘、不换语言），1M 节点可以稳到 **RSS 1.20GB / 峰值 1.38GB**（现状 2.83GB，**−58%**），冷查询比现状快 15–45%，建索引 38.0s → 18–23s，重启 41.4s → 22–25s。要两件事一起做：
+
+1. **倒排索引 `roaring64` → CSR + 块内 PFOR 差值打包**：新文件 `main/file_index_csr.go`（约 560 行）+ `main/file_index_csr_test.go`。开关 `SFS_NGRAM_STORE=csr`，`SFS_NGRAM_PFOR=0` 关打包；**默认仍是 `memory`，没动默认值**。
+2. **进程加 `GOMEMLIMIT`（软上限）**：1M 用 `1200MiB`；`900MiB` 也跑得动，但 GC 开始咬 CPU（建库 31.5s、查询再慢 40%）。
+
+### 实测（VM 4 核 / 8GB / tmpfs，1,000,000 文件 + 2,000 目录 = 1,002,008 节点）
+
+口径：`/opt/sfs-run/vm-mem.sh <bin> <tag> [env=val...]`，新树 `CLEAN=1`（删 `index.db/index.wal`）、重启 `CLEAN=0`；「就绪」= 启动到 `搜索索引构建完成`；RSS 取 `/proc/<pid>/status`；「冷查询」= 缓存未命中时一次 HTTP `/filess/search`（含排序 + JSON）。
+
+| 配置 | 就绪(新树) | 建索引 | RSS(就绪) | RSS(空闲 25s) | 就绪(重启) | RSS(重启) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 基线 `memory`(roaring) | 50.5 s | 38.0 s | 2,821 MB | 2,837 MB | 41.4 s | 2,831 MB |
+| CSR+PFor | 30.3 s | 18.0 s | 2,150 MB | 2,150 MB | 22.2 s | 2,062 MB |
+| CSR+PFor + `GOMEMLIMIT=1200MiB` | 36.4 s | 22.6 s | **1,204 MB** | **1,202 MB** | 25.3 s | 1,220 MB |
+| CSR+PFor + `GOMEMLIMIT=900MiB` | 42.5 s | 31.5 s | 876 MB | 880 MB | 33.4 s | 903 MB |
+| roaring + `GOMEMLIMIT=1800MiB` | 77.0 s | 64.1 s | 2,231 MB | 2,199 MB | — | — |
+
+冷查询（同关键词、缓存冷、结果条数完全一致）：
+
+| 关键词(命中数) | 基线 roaring | CSR+PFor | CSR+1200MiB |
+| --- | --- | --- | --- |
+| 汇总 (70637) | 174 ms | 148 ms | 180 ms |
+| 台账 (71010) | 219 ms | 160 ms | 155 ms |
+| 供应商 (70760) | 280 ms | 142 ms | 167 ms |
+| 会议纪要 (70810) | 195 ms | 147 ms | 172 ms |
+| 报 (137002) | 554 ms | 317 ms | 324 ms |
+| 1 (353273) | 1,108 ms | 876 ms | 1,046 ms |
+| 0 (1000542) | 2,961 ms | 2,627 ms | — |
+
+`vm-mem.sh` 自带的 5 次首查（合同/报告/部/xlsx/XYZZNOMATCH）在各配置间波动在 130–460 ms，属噪声：这几条都被「7–14 万条结果的排序 + 序列化」主导，看不出索引差异。要看清索引本身，用 bench 的口径：1M 下 roaring 0.70/2.24/1.93/4.60/15.19 ms → CSR 0.34/0.62/0.79/1.85/5.09 ms（合同/报/xlsx/1/0），**倒排求交本身快 2–3 倍**。
+
+### 机制：为什么必须两件事一起做
+
+- bench（1M 拟真中文名）里倒排 `HeapAlloc` 从 **1,381 MB 降到 252 MB**，但只换 CSR 时进程 RSS 只从 2.83 GB 掉到 2.15 GB。差的 0.68 GB 是 Go 按 `GOGC=100` 留着的**构建期垃圾**：构建期 map 峰值 1,455 MB（`PEAK` 见 bench），冻结后虽然 `map` 被置空，堆目标仍按「活对象 × 2」算着。
+- 这正好解释了计划文档 P0-1 里那句「设成 1.2 G 是错的」：那是**对 roaring 基线（活对象 1.66 GB）说的**。roaring + `1800MiB` 的实测就是反例——RSS 只降到 2.20 GB，建库 38→64 s、查询慢 2 倍，纯粹换成 CPU。CSR 把活对象压到约 0.55 GB 后，1.2 GB 才落回「活对象 × 1.25~1.5」的健康区间。
+- 也就是说：**`GOMEMLIMIT` 不是压缩手段，CSR 才是；`GOMEMLIMIT` 只是把 CSR 省下来的那份垃圾真的还给 OS。**
+
+### 数据一致性验证
+
+- 1M 端到端：CSR 与基线在 5 个关键词上的 `total` 完全一致（70685 / 70532 / 72857 / 142930 / 0），`fileType=1`（仅目录）也一致（部：2000）。
+- 单测 `main/file_index_csr_test.go`：`TestCSRMatchesRoaring`（20000 个随机中文名，与 `roaring64` 参考实现逐 id 对拍，阶段＝初次构建 / 增删 200 / 删后加回 50，`PFOR=1` 与 `PFOR=0` 两遍）、`TestCSRGramList`、`TestCSRFirstBlock`、`TestCSRDirID` 全过。跑法：`GOOS=linux GOARCH=amd64 go test -c -o /tmp/main.test ./main` → scp 到 VM → `./main.test -test.run TestCSR -test.v`（Windows 本机编不了 `main` 包：`unix.Stat_t` 等 Linux 专有符号）。
+
+### 三个踩过的坑（都是"少/多几条"型静默错，不是崩溃）
+
+1. **CSR 的块不能跨 gram 共享**。id 是哈希顺序排的，gram A 的末值可能远大于 gram B 的首值；跨 gram 的块打包时出现"负差值"回绕成巨大值，整块解错（实测「合同」少 96 个 id）。修法：块按 gram 对齐，`blkStart[g]` 记录每 gram 的起始块号，末块允许不满。
+2. **驱动集要把 CSR 流和 overlay 归并去重**。同一 id 既在 CSR 又在 overlay.adds（删了又加回）时只出一次，否则结果重复（实测「合同」多 6 个）。
+3. **目录位在 id 的最高位**（`main/file_entity.go:70` `IsDirMask = 1 << 63`）。最初 `csrID` 直接判 `id > math.MaxUint32` 跳过，于是**2000 个目录名整批丢了**（「部」72857 → 70857，目录查询永远 0 条）。修法：低 31 位放真实 id、bit31 存目录位（`csrID`/`csrExpand`），`TestCSRDirID` 锁死这个回归。
+
+### 未做 / 待拍板
+
+- **`memLimit` 配置项没接**：现在只能用环境变量 `GOMEMLIMIT`。要不要做成 `go.yaml` 的 `memLimit`、默认给多少（1M→1.2G 是按「活对象×1.3」推的，得按实际库大小给），需要拍板后再改。
+- **`GOGC` 没调**：计划里提到 100→200，本轮没测；CSR 的构建期垃圾靠 `GOMEMLIMIT` 回收就够了。
+- **P0-2 查询期池化、P1 合表 / `TreeMap` 转 CSR 未做**：本轮目标是"纯内存下倒排这条主线能到哪"，其余仍按计划排队。
+- **`overlay` 压实（`csrCompactionThreshold=100000`）只留了常量和路径，没有压测**：长期运行的写放大还没验证。
+- **CSR 后端默认值未切换**：先留在 `SFS_NGRAM_STORE=csr` 开关后面，等 `memLimit` 和一轮长稳测试再议。
+
+## 2026-12-08 CPU/GC 实测：空闲零成本，代价全在查询期，封顶 1.2GB 几乎免费
+
+同一棵 1M 节点测试树、VM 4 核/8GB、`GODEBUG=gctrace=1`、缓存清空后的 **32 次冷查询**（8 关键词 × sortBy/sortOrder 四种组合，不含 1M 命中超宽查询），脚本 `/opt/sfs-run/cpu2.sh`。
+
+| 配置 | 查询合计 | 进程 CPU | 单请求 CPU | 最慢单次 | GC 次数 | GC 平均 P | 最大停顿 |
+|---|---|---|---|---|---|---|---|
+| roaring 基线 | 24,703ms | 29,260ms | 914ms | 14,844ms | 1 | 2% | 0.23ms |
+| CSR+PFor | 9,463ms | 10,070ms | 314ms | 853ms | 2 | 0% | 0.27ms |
+| CSR+`GOMEMLIMIT=1200MiB` | 9,703ms | 10,610ms | 331ms | 860ms | 6 | 1% | 0.38ms |
+| CSR+`GOMEMLIMIT=900MiB` | 11,007ms | 15,280ms | 477ms | 1,118ms | 43 | 6% | 2.70ms |
+
+- **空闲 20s：四组全部 CPU 0%、GC 0 次**。纯内存结构不分配、无后台任务，`GOMEMLIMIT` 不会带来周期 GC。
+- **GC 成本跟活对象成正比**：roaring 活堆 2,277MB、目标 3,358MB，一次并发标记要 1.3–3.2s（累计 2.6–6.6s CPU），期间 GC assist 抢走查询的 CPU，把单次 `xlsx`（14.3 万命中）排序查询拖到 8.6–14.8s；CSR 活堆 764–787MB、目标 1.5–2.3GB，同一次标记只要 36–483ms。
+- **封顶 1.2GB 在正常查询上几乎免费**（+5% CPU），因为活堆只有 764MB，1.2GB 的预算很宽松；代价出现在超宽查询上：1M 命中的 4 次排序查询把 GC 逼到 129 次、CPU 3.2×（132s vs 41.7s）。
+- **封顶 900MiB** 在正常查询上 +16% 墙钟、+52% 单请求 CPU，最大停顿仍只有 2.7ms（用户完全无感），但预算只剩 900−764=136MB。
+- 停顿始终不是问题（四组最大 2.7ms），问题在并发标记的 CPU 占用与 OOM 风险。roaring 基线在 1M 命中查询下曾被内核 OOM 杀掉（anon-rss 3,889,808kB），同一负载 CSR 无压力 —— 说明 1M 量级的风险点是**查询期瞬时内存**，不是索引常驻内存。
+- 结论：`GOMEMLIMIT` 应作为「防 OOM 保险」而不是「常态紧箍」，1.2–1.5GB 是合理档位；到 1M 节点后，真正需要优化的是结果集物化路径（排序/JSON 把全部命中拉进内存），而不是索引本身。
