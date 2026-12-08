@@ -16,9 +16,12 @@ package main
 // 出现过"，不保证连续和顺序，验证那一步不能省。
 
 import (
+	"cmp"
 	"database/sql"
 	"fmt"
 	"hash/fnv"
+	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -61,6 +64,8 @@ type ngramItem struct {
 var (
 	ngramDB   *sql.DB
 	ngramDBMu sync.Mutex
+	// ngramDBPath 当前库文件路径。重建时整份删掉重开，所以要记着它。
+	ngramDBPath string
 
 	// ngramQueue 运行期增量操作的攒批队列，由 ngramWriterLoop 单独消费。
 	ngramQueue     chan ngramOp
@@ -115,9 +120,44 @@ func ngramGrams(name string) []uint64 {
 // 用单连接：SQLite 同一时刻只允许一个写者，多连接只会把竞争从应用层挪到
 // busy_timeout 上。读也多不到哪去 —— 求交是短查询，串行足够。
 func ngramDBOpen(path string) error {
-	// cache_size 用负数表示 KB，-65536 即 64MB 页缓存。
+	if err := ngramDBOpenRaw(path, false); err != nil {
+		// 库文件是可重建产物：格式坏了就直接删掉重来，不让服务起不来。
+		logger.Warnw("倒排库打开失败，删除后重建", "路径", path, "error", err)
+		if err := ngramDBRemoveFiles(path); err != nil {
+			return err
+		}
+		if err := ngramDBOpenRaw(path, false); err != nil {
+			return err
+		}
+	}
+	// 运行期的增删改走攒批线程，「一个文件一次提交」会拖死事件循环。
+	startNgramWriter()
+	return nil
+}
+
+// ngramDBRemoveFiles 删除库文件及 WAL/SHM 附属文件。
+func ngramDBRemoveFiles(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("删除倒排库文件失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// ngramDBOpenRaw 建立连接并建表。buildMode 为真时把同步关掉（synchronous=OFF），
+// 页缓存放大到 128MB。日志模式仍用 WAL：实测在 VM 的虚拟磁盘上，
+// journal_mode=OFF 会让页写入变成对主库的随机写，100 万节点建库从 31 分钟
+// 涨到 48 分钟；WAL 的顺序追加反而更快。
+func ngramDBOpenRaw(path string, buildMode bool) error {
+	sync := "NORMAL"
+	cache := -65536
+	if buildMode {
+		sync = "OFF"
+		cache = -131072
+	}
 	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)"
+		"&_pragma=synchronous(" + sync + ")&_pragma=cache_size(" + fmt.Sprint(cache) + ")"
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return fmt.Errorf("打开倒排库失败: %w", err)
@@ -151,9 +191,56 @@ func ngramDBOpen(path string) error {
 		return fmt.Errorf("倒排库不可用: %w", err)
 	}
 
+	if buildMode {
+		// 建库期间独占文件，省掉每批提交的共享锁协商。
+		if _, err := db.Exec(`PRAGMA locking_mode = EXCLUSIVE`); err != nil {
+			db.Close()
+			return fmt.Errorf("设置独占模式失败: %w", err)
+		}
+	}
 	ngramDB = db
-	// 运行期的增删改走攒批线程，「一个文件一次提交」会拖死事件循环。
-	startNgramWriter()
+	ngramDBPath = path
+	return nil
+}
+
+// ngramDBCreateFresh 关掉当前连接、整份删掉库文件，再以建库模式重新打开。
+//
+// 不用 DELETE 清表：5240 万行清了文件还是 1 GB，中途被打断还留一个空壳；
+// 直接换文件是 O(1)，磁盘当场回收。库是纯派生数据，删了没有任何损失。
+func ngramDBCreateFresh() error {
+	stopNgramWriter()
+
+	ngramDBMu.Lock()
+	if ngramDB != nil {
+		_, _ = ngramDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = ngramDB.Close()
+		ngramDB = nil
+	}
+	ngramDBMu.Unlock()
+
+	path := ngramDBPath
+	if path == "" {
+		return fmt.Errorf("倒排库路径为空")
+	}
+	if err := ngramDBRemoveFiles(path); err != nil {
+		return err
+	}
+	return ngramDBOpenRaw(path, true)
+}
+
+// ngramDBFinishBuild 建库收尾：解除独占并把日志模式切回 WAL。
+func ngramDBFinishBuild() error {
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+	if ngramDB == nil {
+		return nil
+	}
+	if _, err := ngramDB.Exec(`PRAGMA locking_mode = NORMAL`); err != nil {
+		return err
+	}
+	if _, err := ngramDB.Exec(`PRAGMA journal_mode = WAL`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -161,6 +248,13 @@ func ngramDBOpen(path string) error {
 func ngramDBClose() {
 	// 先把攒批队列里还没落库的变更刷完，否则它们会随着进程退出一起丢掉。
 	stopNgramWriter()
+
+	// 关库前把当前节点集合的指纹写回 meta。
+	// 建库时的指纹是按当时的内存索引算的，运行期只要增删改过节点就对不上了；
+	// 不刷新的话，每次优雅重启都会白重建一遍（100 万节点要半小时）。
+	// 这里从 Nodes 现算，跟建库用的是同一个函数，不会漂移；
+	// 进程被 kill -9 时走不到这行，指纹仍旧过期，下次启动照样重建——这是有意的保守。
+	ngramDBSyncMeta()
 
 	ngramDBMu.Lock()
 	defer ngramDBMu.Unlock()
@@ -170,6 +264,22 @@ func ngramDBClose() {
 	_, _ = ngramDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_ = ngramDB.Close()
 	ngramDB = nil
+}
+
+// ngramDBSyncMeta 用当前内存索引重算节点数与指纹并写回 meta。
+func ngramDBSyncMeta() {
+	if ngramDB == nil {
+		return
+	}
+	mu.RLock()
+	nodeCount := len(Nodes)
+	mu.RUnlock()
+	fingerprint := ngramIndexFingerprint()
+	if err := ngramDBWriteMeta(nodeCount, fingerprint); err != nil {
+		logger.Errorw("更新倒排库指纹失败", "error", err)
+		return
+	}
+	logger.Infow("已写回倒排库指纹", "节点数", nodeCount)
 }
 
 // startNgramWriter 启动攒批写入线程。由 ngramDBOpen 调用，可重复调用。
@@ -320,12 +430,15 @@ func ngramIndexFingerprint() uint64 {
 // 返回 false 走全量重建。不做逐条校验：增量写入是跟随 Upsert/Remove 的。
 func ngramDBCheckReusable(nodeCount int, fingerprint uint64) bool {
 	if v := ngramDBMeta("version"); v != fmt.Sprint(ngramSQLiteVersion) {
+		logger.Warnw("倒排库格式版本不符，需要重建", "库内", v, "期望", ngramSQLiteVersion)
 		return false
 	}
 	if v := ngramDBMeta("nodes"); v != fmt.Sprint(nodeCount) {
+		logger.Warnw("倒排库节点数不符，需要重建", "库内", v, "当前", nodeCount)
 		return false
 	}
 	if v := ngramDBMeta("fingerprint"); v != fmt.Sprint(fingerprint) {
+		logger.Warnw("倒排库指纹不符，需要重建", "库内", v, "当前", fingerprint)
 		return false
 	}
 	var rows int64
@@ -335,32 +448,25 @@ func ngramDBCheckReusable(nodeCount int, fingerprint uint64) bool {
 	return rows > 0
 }
 
-// ngramDBReset 清空所有倒排数据并写回新的版本号、节点数与指纹。
-func ngramDBReset(nodeCount int, fingerprint uint64) error {
+// ngramDBWriteMeta 在建库完全结束后写入版本号、节点数与指纹。
+func ngramDBWriteMeta(nodeCount int, fingerprint uint64) error {
+	if ngramDB == nil {
+		return nil
+	}
 	tx, err := ngramDB.Begin()
 	if err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM postings`, `DELETE FROM gram_df`} {
-		if _, err := tx.Exec(q); err != nil {
+	pairs := [][2]string{
+		{"version", fmt.Sprint(ngramSQLiteVersion)},
+		{"nodes", fmt.Sprint(nodeCount)},
+		{"fingerprint", fmt.Sprint(fingerprint)},
+	}
+	for _, kv := range pairs {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`, kv[0], kv[1]); err != nil {
 			tx.Rollback()
 			return err
 		}
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('version', ?)`,
-		fmt.Sprint(ngramSQLiteVersion)); err != nil {
-		tx.Rollback()
-		return err
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('nodes', ?)`,
-		fmt.Sprint(nodeCount)); err != nil {
-		tx.Rollback()
-		return err
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('fingerprint', ?)`,
-		fmt.Sprint(fingerprint)); err != nil {
-		tx.Rollback()
-		return err
 	}
 	return tx.Commit()
 }
@@ -372,6 +478,11 @@ func ngramDBReset(nodeCount int, fingerprint uint64) error {
 func ngramDBAddBatch(items []ngramItem, maintainDF bool) error {
 	if ngramDB == nil || len(items) == 0 {
 		return nil
+	}
+	// 建库路径换成"摊平 + 排序 + 多行 VALUES"：B 树按 gram 顺序追加，
+	// 页填满即分裂，不用反复插入随机位置。
+	if !maintainDF {
+		return ngramDBAddBatchBuild(items)
 	}
 	ngramDBMu.Lock()
 	defer ngramDBMu.Unlock()
@@ -416,6 +527,59 @@ func ngramDBAddBatch(items []ngramItem, maintainDF bool) error {
 					return err
 				}
 			}
+		}
+	}
+	return tx.Commit()
+}
+
+// ngramDBAddBatchBuild 建库专用写入：先摊平全部 (gram,id)，按主键排序，
+// 再用多行 VALUES 一口气写。每个事务仍是 ngramSQLiteBatch 个节点。
+func ngramDBAddBatchBuild(items []ngramItem) error {
+	type pair struct{ gram, id int64 }
+	pairs := make([]pair, 0, len(items)*16)
+	for _, it := range items {
+		for _, g := range ngramGrams(it.name) {
+			pairs = append(pairs, pair{int64(g), int64(it.id)})
+		}
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].gram != pairs[j].gram {
+			return pairs[i].gram < pairs[j].gram
+		}
+		return pairs[i].id < pairs[j].id
+	})
+
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	const perStmt = 200
+	var sb strings.Builder
+	args := make([]any, 0, perStmt*2)
+	for i := 0; i < len(pairs); i += perStmt {
+		end := i + perStmt
+		if end > len(pairs) {
+			end = len(pairs)
+		}
+		sb.Reset()
+		sb.WriteString(`INSERT OR IGNORE INTO postings(gram, id) VALUES`)
+		args = args[:0]
+		for k := i; k < end; k++ {
+			if k > i {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?,?)")
+			args = append(args, pairs[k].gram, pairs[k].id)
+		}
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			tx.Rollback()
+			return err
 		}
 	}
 	return tx.Commit()
@@ -748,6 +912,104 @@ func ngramSQLiteMode() bool {
 //
 // 复用条件（版本一致 + 节点数一致 + 有数据）满足时直接跳过，这是相对内存版
 // 最大的好处：600 万节点重启不必再花几分钟重建。
+// gramPair 是建库期待写入 postings 的一行。
+// gram 用有符号 int64 存：SQLite 的 INTEGER 就是有符号 64 位，排序比较
+// 必须和 B 树的键比较顺序一致，才能得到"顺着主键往后追加"的效果。
+type gramPair struct {
+	gram int64
+	id   int64
+}
+
+// ngramBuildSorted 全局排序后一次性写入。
+//
+// 批内排序只能把随机写压缩在一个批次里（500 个节点约 2.6 万行），跨批次依旧
+// 是乱序，B 树每插一行都要跳到另一个页。实测 5.24M 行：乱序 11.9s、全局有序
+// 4.1s。代价是整份 (gram,id) 要摊在内存里，100 万节点约 0.8GB。
+func ngramBuildSorted(items []ngramItem) int {
+	pairs := make([]gramPair, 0, len(items)*52)
+	for _, it := range items {
+		for _, g := range ngramGrams(it.name) {
+			pairs = append(pairs, gramPair{gram: int64(g), id: int64(it.id)})
+		}
+	}
+
+	sortStart := time.Now()
+	slices.SortFunc(pairs, func(a, b gramPair) int {
+		if c := cmp.Compare(a.gram, b.gram); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	logger.Infow("倒排库排序完成", "行数", len(pairs), "耗时", time.Since(sortStart).String())
+
+	if err := ngramDBInsertSorted(pairs); err != nil {
+		logger.Errorw("写入倒排库失败", "error", err)
+		return -1
+	}
+	return len(items)
+}
+
+// ngramBuildBatched 是节点过多时的退路：按批生成、批内排序、逐批写入。
+// 慢，但内存占用恒定，不会因为一次摊平整份倒排把进程撑死。
+func ngramBuildBatched(items []ngramItem) int {
+	indexed := 0
+	for i := 0; i < len(items); i += ngramSQLiteBatch {
+		end := i + ngramSQLiteBatch
+		if end > len(items) {
+			end = len(items)
+		}
+		if err := ngramDBAddBatch(items[i:end], false); err != nil {
+			logger.Errorw("写入倒排库失败", "已写入", indexed, "error", err)
+			return -1
+		}
+		indexed += end - i
+	}
+	return indexed
+}
+
+// ngramDBInsertSorted 在一个事务里把已排好序的 (gram,id) 写进 postings。
+func ngramDBInsertSorted(pairs []gramPair) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	ngramDBMu.Lock()
+	defer ngramDBMu.Unlock()
+
+	tx, err := ngramDB.Begin()
+	if err != nil {
+		return err
+	}
+	const perStmt = 200
+	var sb strings.Builder
+	args := make([]any, 0, perStmt*2)
+	start := time.Now()
+	for i := 0; i < len(pairs); i += perStmt {
+		end := i + perStmt
+		if end > len(pairs) {
+			end = len(pairs)
+		}
+		sb.Reset()
+		sb.WriteString(`INSERT OR IGNORE INTO postings(gram, id) VALUES`)
+		args = args[:0]
+		for k := i; k < end; k++ {
+			if k > i {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?,?)")
+			args = append(args, pairs[k].gram, pairs[k].id)
+		}
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	logger.Infow("倒排库写入完成", "行数", len(pairs), "耗时", time.Since(start).String())
+	return nil
+}
+
 func buildNgramSQLiteIndex() {
 	if ngramDB == nil {
 		logger.Errorw("倒排库未初始化，/search 将返回空结果")
@@ -762,31 +1024,31 @@ func buildNgramSQLiteIndex() {
 
 	if ngramDBCheckReusable(nodeCount, fingerprint) {
 		rows, grams := ngramDBStats()
-		searchReady.Store(true)
-		logger.Infow("倒排库复用已有索引",
-			"节点数", nodeCount, "倒排行数", rows, "唯一gram", grams)
-		return
+		// 防御：指纹对得上但表是空的（老版本在建库中途被 kill -9 会留下这种库），
+		// 直接重建，不要"复用"一份空倒排。
+		if nodeCount > 0 && (rows == 0 || grams == 0) {
+			logger.Warnw("倒排库元数据完整但表为空，改为重建",
+				"节点数", nodeCount, "倒排行数", rows, "唯一gram", grams)
+		} else {
+			searchReady.Store(true)
+			logger.Infow("倒排库复用已有索引",
+				"节点数", nodeCount, "倒排行数", rows, "唯一gram", grams)
+			return
+		}
 	}
 
 	// 重建期间必须让 /search 返回"构建中"，否则查询会读到只写了一半的库。
 	searchReady.Store(false)
 
-	// 攒批线程同时也要停写，否则它和重建的 DELETE/INSERT 交错，df 会算重。
+	// 攒批线程同时也要停写，否则它和重建的写入交错，df 会算重。
 	ngramRebuilding.Store(true)
 	defer ngramRebuilding.Store(false)
 
-	// 构建期关掉同步：这个库是可重建的产物，掉电最多重建一次，
-	// 比每批都 fsync 拖成几十分钟划算。写完立刻恢复。
-	_, _ = ngramDB.Exec(`PRAGMA synchronous = OFF`)
-	_, _ = ngramDB.Exec(`PRAGMA cache_size = -131072`)
-	defer func() {
-		_, _ = ngramDB.Exec(`PRAGMA synchronous = NORMAL`)
-		_, _ = ngramDB.Exec(`PRAGMA cache_size = -65536`)
-	}()
-
 	start := time.Now()
-	if err := ngramDBReset(nodeCount, fingerprint); err != nil {
-		logger.Errorw("清空倒排库失败", "error", err)
+	// 整份删库重开：比 DELETE 干净（磁盘当场回收），也顺带把上次半途而废的
+	// 残库清掉。打开时按建库场景关掉 WAL 与共享锁，写完由 ngramDBFinishBuild 恢复。
+	if err := ngramDBCreateFresh(); err != nil {
+		logger.Errorw("重建倒排库失败", "error", err)
 		return
 	}
 
@@ -798,30 +1060,40 @@ func buildNgramSQLiteIndex() {
 	}
 	mu.RUnlock()
 
-	indexed := 0
-	batch := make([]ngramItem, 0, ngramSQLiteBatch)
+	// 先只把名字取出来（持锁时间短），gram 生成放到锁外做。
+	items := make([]ngramItem, 0, len(ids))
 	for i := 0; i < len(ids); i += ngramSQLiteBatch {
 		end := i + ngramSQLiteBatch
 		if end > len(ids) {
 			end = len(ids)
 		}
-		batch = batch[:0]
 		mu.RLock()
 		for _, id := range ids[i:end] {
 			if node, ok := Nodes[id]; ok {
-				batch = append(batch, ngramItem{
+				items = append(items, ngramItem{
 					id:   id,
 					name: Store.Get(node.NameOff, node.NameLen),
 				})
 			}
 		}
 		mu.RUnlock()
+	}
 
-		if err := ngramDBAddBatch(batch, false); err != nil {
-			logger.Errorw("写入倒排库失败", "已写入", indexed, "error", err)
-			return
-		}
-		indexed += len(batch)
+	// 全局排序后再写：批内排序只能把随机写压缩在一个批次之内，跨批次依旧是
+	// 乱序，B 树每插一行都要跳到另一个页。实测 5.24M 行乱序 11.9s、全局有序
+	// 4.1s，差 2.9 倍。代价是要一次把整份 (gram,id) 摊在内存里：每个节点
+	// 约 52 行、每行 16 字节，100 万节点约 0.8GB。节点再多就退回分批模式，
+	// 宁可慢一点也不要 OOM。
+	const buildSortMaxNodes = 2000000
+
+	var indexed int
+	if len(items) <= buildSortMaxNodes {
+		indexed = ngramBuildSorted(items)
+	} else {
+		indexed = ngramBuildBatched(items)
+	}
+	if indexed < 0 {
+		return
 	}
 
 	// postings 写完后一次性数出 df：建库时逐行维护要额外跑 53 次 upsert/节点，
@@ -833,11 +1105,28 @@ func buildNgramSQLiteIndex() {
 	}
 	logger.Infow("倒排库文档频率重建完成", "耗时", time.Since(dfStart).String())
 
+	// 建库结束，把日志模式与锁模式恢复成运行期配置。
+	if err := ngramDBFinishBuild(); err != nil {
+		logger.Errorw("恢复倒排库日志模式失败", "error", err)
+		return
+	}
+
+	// 元数据最后写：中途被 kill -9 的库没有指纹，下次启动必然重建，
+	// 不会出现"复用半成品倒排"的情况。
+	if err := ngramDBWriteMeta(indexed, fingerprint); err != nil {
+		logger.Errorw("写入倒排库元数据失败", "error", err)
+		return
+	}
+
 	searchReady.Store(true)
 	rows, grams := ngramDBStats()
 	logger.Infow("倒排库构建完成",
 		"节点数", indexed, "倒排行数", rows, "唯一gram", grams,
 		"耗时", time.Since(start).String())
+
+	// 重建期间攒批线程是停着的，这里要把它接回来，否则运行期的增删不再入库。
+	ngramRebuilding.Store(false)
+	startNgramWriter()
 }
 
 // ngramSQLiteIndexOne 单条增量写入，供 AddToIndex 分派。
