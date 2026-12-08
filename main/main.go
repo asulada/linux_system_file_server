@@ -541,6 +541,7 @@ func main() {
 	}
 	// 内部服务调用入口：另一个端口、同一路径、不校验 token
 	startInnerServer(selfConfig.InnerAddr)
+	startPprofDebug()
 
 	logger.Info("9102端口启动成功")
 	//服务器端口

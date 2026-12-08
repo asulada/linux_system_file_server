@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -531,6 +532,19 @@ func (f *FileSystemIndex) Start(roots []string, storagePath string) {
 	if applied := applyAllDeltas(storagePath); applied > 0 {
 		logger.Infow("已应用增量快照", "份数", applied)
 	}
+
+	// 2.5 加载完成后把空闲内存还给操作系统。
+	// 解码快照会临时分配远超常驻量的内存（读缓冲、map 扩容、按行解析），
+	// Go 默认把这些 span 留在堆里复用，RSS 会虚高一倍以上；在批量加载结束时
+	// 主动归还一次，代价是下次大批量分配要重新向内核要页。
+	var beforeFree runtime.MemStats
+	runtime.ReadMemStats(&beforeFree)
+	debug.FreeOSMemory()
+	var afterFree runtime.MemStats
+	runtime.ReadMemStats(&afterFree)
+	logger.Infow("快照加载完成，已回收空闲内存",
+		"sys前MB", beforeFree.Sys>>20, "sys后MB", afterFree.Sys>>20,
+		"heap前MB", beforeFree.HeapInuse>>20, "heap后MB", afterFree.HeapInuse>>20)
 
 	// 3. 重放 WAL。
 	// dirtyEnabled 在这里打开：重放产生的变更必须落盘，否则下次 checkpoint
