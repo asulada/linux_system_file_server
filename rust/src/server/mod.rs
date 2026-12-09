@@ -202,19 +202,20 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
         return serve_static(app, &path["/static/".len()..], w, keep);
     }
 
-    // 4) 首页
+    // 4) 首页：Go 返回 `static/index-go.html`（`main/main.go:509`）
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return serve_static(app, "index.html", w, keep);
+        let dir = Path::new(&app.cfg.static_dir);
+        let rel = if dir.join("index-go.html").is_file() {
+            "index-go.html"
+        } else {
+            "index.html"
+        };
+        return serve_static(app, rel, w, keep);
     }
 
-    // 5) 阶段 2/3 的路由先明确 404，避免前端拿到误导性的空结果
-    http::write_response(
-        w,
-        404,
-        "text/plain",
-        format!("not implemented yet: {method} {path}").as_bytes(),
-        keep,
-    )
+    // 5) 其他路由统一 404，Go 的形状是 `{"message":"Page not found"}`（`main/main.go:521`）
+    let body = r#"{"message":"Page not found"}"#;
+    http::write_response(w, 404, "application/json; charset=utf-8", body.as_bytes(), keep)
 }
 
 fn authorized(app: &App, req: &http::Request) -> bool {
