@@ -648,3 +648,14 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - 已修的三个对拍缺陷（都不是 Go 的怪癖，是我们的 bug）：① 删除只打墓碑而不从结果里过滤 → list 里仍出现已删节点，所有查询入口按 `alive` 过滤；② 新建/搬入目录的累计字节为 0（`push_node` 只写单节点）→ `roll_subtree_sizes(start)` 补卷算再 `ancestors_add`；③ 同一批里父目录先被删、子项又被单独对账到 → `remove_subtree` 重复扣字节，把祖先 size 压到 0 → 进入前先查 `alive`。
 - 空关键词语义（顺带修正）：引擎内部「无条件」语义是返回全部节点（给 bench/check 用），接口层必须短路成 `total=0`，否则 `/filess/search` 传 `key=[]` 会返回全库——Go 侧是 0。
 - 工具：`rust/gen_corpus.py`（确定性造语料）、`rust/watch_test.py`（10 步增量对拍）、`rust/restart_sfsd.sh`（远端重启脚本）。三段一起构成阶段 2 的回归入口。
+
+## 2026-12-09 阶段 3 完成：sfsd 的写路径（create/delete/deleteInvalid/exportInvalid/openUrl）+ 删除历史
+
+- 交付：`rust/src/server/history.rs`（内存待提交缓冲 + 后台线程每 100ms 刷盘，3s 静默或 2000 条即提交，语义对齐 `main/file_history.go:26-41`）、`rust/src/server/api_write.rs`（5 条写路由）、`index.rs` 的 `record_removal`/`reconcile_reasoned`/`remove_subtree` 记账、`watch.rs` 的删除原因三态登记（`deleted`/`moved_out`/`reconcile`）、`cache.rs` 的 `invalidate_by_new_file`、`mod.rs` 新增 4 条路由 + 03:00 按 `historyRetentionDays` 清理线程。
+- 对拍（`/opt/sfs-run/s3.sh` 串行跑 Go 9102 与 Rust 9102、各自独立 tmpfs 根、18 个用例文件、`s3cmp.py` 做语义归一后比对）：**18 个用例里 17 个语义完全一致**，唯一差异是 `list` 的 `scanned` 计数（Go 2 / Rust 1）——Go 的 `scanned` 把「已从索引删除、但仍残留在父节点 `TreeMap` 子表里的幽灵项」也算一次（`main/file_tree.go:135` 计数在 `Nodes[childID]` 存在性检查之前）；Rust 删除时就解链，只数存活项。属诊断计数器口径差异，保留 Rust 行为。
+- 夹具覆盖：删单文件（`reason=deleted`）、`rm -rf` 目录、`mv` 出监控区、`create` 5 个非法名（实际存 3 个）、空列表/纯符号、`exportInvalid`（附件头 + 文件名）、`list` 找 invalid id、`openUrl`、删不存在路径、`deleteInvalid` 不存在/存在、未来时间窗、相对路径、`limit=1` 游标、`start/end+reason` 过滤、非法 `reason=bogus`（Go 原样回显、结果 0）。
+- 对拍修掉的两个真 bug（都是 Rust 侧）：
+  1. **删除历史重复记账**：`Service::reconcile` 遍历 `first_child`/`next_sibling` 链时没查 `alive`，已删节点仍挂在链上，每轮对账再记一次历史（Go 3 行、Rust 6 行）。修法：`rust/src/server/index.rs:366` 加 `if e.store.alive[c as usize] && !seen.contains(n)`。
+  2. **缺挂载门禁**：Go 的 `isMountReady`（`main/file_watcher.go:41`：向上找 `/proc/mounts` 里最近的挂载点，退到 `/` 就算「盘没挂」）会让未挂载的 root **完全不进索引**；Rust 原实现会把未挂载的 root 当空目录扫，等于「自动挂载没起来 → 索引被清空」。修法：`serve()` 建库前 partition 出 `ready_roots`/`pending_roots`，加上 `spawn_mount_sampler`（周期 `mountCheckInterval`，默认 60s）发现挂上后 `adopt_root` + `watch::spawn_for(only)` 补挂 inotify。
+- Go 侧环境事实（复现对拍要用）：端口硬编码 `:9102`（`main/main.go:548`）；只读 **CWD 下的 `go.yaml`**（`:95`，无 `-c` 参数）；登录 `POST /filess/login` body 是 `{"name","pwd"}`，鉴权头是 **`token`**（`:140`，用 `x-token` 得到裸 401）；VM 的 go 1.24.4 追不上 `go.mod` 的 1.26 且 `GOTOOLCHAIN` 下载被墙，改 Windows `GOOS=linux CGO_ENABLED=0 GOFLAGS=-mod=vendor go build` 交叉编译（依赖 `ncruces/go-sqlite3` 是纯 Go wasm，无 cgo），scp 后必须 `chmod +x`。
+- 已知未验：重启后历史仍在（sqlite 落盘路径本身没有重启用例）；`moved_out` 用例两边都为 0 行（Go 同样没触发，`mv` 出监控区被当成 `deleted`）。

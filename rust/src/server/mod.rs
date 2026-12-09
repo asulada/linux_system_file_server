@@ -8,13 +8,16 @@
 //! 阶段 1 只挂 `login` / `search` / `static` / `/`，其余路由返回 404（阶段 2、3 补）。
 
 pub mod api;
+pub mod api_write;
 pub mod auth;
 pub mod cache;
+pub mod history;
 pub mod http;
 pub mod index;
 pub mod tree;
 pub mod watch;
 
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +30,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use index::Service;
+
+/// Go 的 `SkipConfig`：`/filess/openUrl` 原样回这一段。
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
+pub struct SkipConfig {
+    #[serde(default)]
+    pub replace: String,
+    #[serde(default)]
+    pub urls: HashMap<String, String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -45,6 +57,15 @@ pub struct Config {
     pub inner_addr: String,
     #[serde(default, rename = "historyEnabled")]
     pub history_enabled: bool,
+    /// 删除历史库路径（Go 的 `historyPath`，默认 `./deleted.db`）
+    #[serde(default = "default_history_path", rename = "historyPath")]
+    pub history_path: String,
+    /// 删除历史保留天数（Go 的 `historyRetentionDays`，默认 30）
+    #[serde(default = "default_retention", rename = "historyRetentionDays")]
+    pub history_retention_days: i64,
+    /// `/filess/openUrl` 原样返回的内容
+    #[serde(default)]
+    pub skip: SkipConfig,
     /// sfsd 自己的监听地址（go.yaml 里没有这一项，默认 0.0.0.0:19102）
     #[serde(default = "default_listen")]
     pub listen: String,
@@ -63,6 +84,14 @@ pub struct Config {
     /// 事件合并窗口（毫秒），默认 500
     #[serde(default = "default_debounce")]
     pub watch_debounce_ms: u64,
+    /// 挂载状态采样周期（秒），默认 60。对齐 Go 的 `mountCheckInterval`：
+    /// 未挂载的根不会进索引，挂上后再自动接上。
+    #[serde(default = "default_mount_check", rename = "mountCheckInterval")]
+    pub mount_check_interval: u64,
+}
+
+fn default_mount_check() -> u64 {
+    60
 }
 
 fn default_true() -> bool {
@@ -78,6 +107,12 @@ fn default_strict() -> bool {
 
 fn default_listen() -> String {
     "0.0.0.0:19102".to_string()
+}
+fn default_history_path() -> String {
+    "./deleted.db".to_string()
+}
+fn default_retention() -> i64 {
+    30
 }
 fn default_static() -> String {
     "main/static".to_string()
@@ -96,12 +131,16 @@ impl Default for Config {
             jwt_secret: String::new(),
             inner_addr: String::new(),
             history_enabled: false,
+            history_path: default_history_path(),
+            history_retention_days: default_retention(),
+            skip: SkipConfig::default(),
             listen: default_listen(),
             static_dir: default_static(),
             threads: default_threads(),
             strict_keywords: default_strict(),
             watch: default_true(),
             watch_debounce_ms: default_debounce(),
+            mount_check_interval: default_mount_check(),
         }
     }
 }
@@ -118,20 +157,129 @@ pub struct App {
     pub svc: Arc<Service>,
 }
 
+/// 读 `/proc/mounts`，返回所有挂载点（解码 `\040` 空格转义）。
+fn mounted_points() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let Ok(text) = std::fs::read_to_string("/proc/mounts") else {
+        return set;
+    };
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let _dev = it.next();
+        if let Some(mp) = it.next() {
+            set.insert(mp.replace("\\040", " "));
+        }
+    }
+    set
+}
+
+/// 根目录对应的盘是否已挂上（对齐 Go `main/file_watcher.go:41` 的 `isMountReady`）：
+/// 从 path 向上找最近的挂载点，退到 `/` 才算命中 → 说明这块盘根本没挂。
+/// 用于 systemd automount 场景：目录存在但内容不可见，此时索引它就是索引空目录。
+pub fn is_mount_ready(path: &str) -> bool {
+    let mounted = mounted_points();
+    let mut cur = clean(path);
+    loop {
+        if mounted.contains(&cur) {
+            return cur != "/";
+        }
+        if cur == "/" || cur == "." || cur.is_empty() {
+            return false;
+        }
+        match cur.rfind('/') {
+            Some(0) => cur = "/".to_string(),
+            Some(i) => cur.truncate(i),
+            None => return false,
+        }
+    }
+}
+
+/// 统一的路径清理（去掉重复 `/`、末尾 `/`，相对路径转绝对）。
+fn clean(p: &str) -> String {
+    tree::clean_path(p)
+}
+
+/// 挂载状态巡检：未挂上的根一旦挂上就 `adopt_root` 接进索引并补挂 inotify。
+/// 已挂载又掉了的根只打日志（Go 会冻结索引；Rust 这版不冻结，属已知差异）。
+fn spawn_mount_sampler(svc: Arc<Service>, pending: Vec<String>, interval: Duration, debounce: Duration) {
+    if pending.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("sfsd-mount".into())
+        .spawn(move || {
+            let mut pending = pending;
+            loop {
+                std::thread::sleep(interval);
+                let mut still = Vec::new();
+                for root in pending.drain(..) {
+                    if !is_mount_ready(&root) {
+                        still.push(root);
+                        continue;
+                    }
+                    let st = svc.adopt_root(&root);
+                    eprintln!(
+                        "[sfsd] 根目录已挂载，接上索引：{}（{} 节点、耗时 {:.2}s）",
+                        root,
+                        st.dirs,
+                        st.elapsed_ms / 1000.0
+                    );
+                    if let Err(e) = watch::spawn_for(Arc::clone(&svc), debounce, Some(vec![root.clone()])) {
+                        eprintln!("[sfsd] {root} 补挂 inotify 失败：{e}");
+                    }
+                }
+                pending = still;
+                if pending.is_empty() {
+                    return;
+                }
+            }
+        })
+        .ok();
+}
+
 /// 起服务：建索引 → 监听 → 固定数量工作线程。
 pub fn serve(cfg: Config) -> std::io::Result<()> {
     let t0 = std::time::Instant::now();
+
+    // 根目录里没挂上的（自动挂载未就绪）不扫：扫了就是「空目录 → 全删」，
+    // 会把索引清干净。对齐 Go 的 `isMountReady` / `pendingRoots`。
+    let (ready_roots, pending_roots): (Vec<String>, Vec<String>) =
+        cfg.roots.iter().cloned().partition(|r| is_mount_ready(r));
+    for r in &pending_roots {
+        eprintln!("[sfsd] 根目录未挂载，暂不索引（等挂上后自动接上）：{r}");
+    }
+    if ready_roots.is_empty() {
+        eprintln!("[sfsd] 没有已挂载的根目录：先起服务、空索引，盘挂上后自动接上");
+    }
+
     let mut svc = Service::build(
-        &cfg.roots,
+        &ready_roots,
         &cfg.exclude_suffix,
         Duration::from_secs(300), // 对齐 Go 的 CacheTTL = 5min
     )?;
     svc.strict = cfg.strict_keywords;
+    svc.retention_days = cfg.history_retention_days;
     let svc = Arc::new(svc);
+
+    // 删除历史：只有 historyEnabled=true 且 historyPath 非空才开（与 Go 一致）
+    if cfg.history_enabled && !cfg.history_path.trim().is_empty() {
+        let weak = Arc::downgrade(&svc);
+        let lookup: history::ParentLookup =
+            Arc::new(move |p: &str| weak.upgrade().map(|s| s.has_path(p)).unwrap_or(false));
+        match history::History::open(&cfg.history_path, ready_roots.clone(), lookup) {
+            Ok(Some(h)) => {
+                svc.attach_history(Arc::clone(&h));
+                eprintln!("[sfsd] 删除历史已启用：{}", cfg.history_path);
+                spawn_history_cleanup(h, cfg.history_retention_days);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[sfsd] 删除历史初始化失败（该功能关闭）：{e}"),
+        }
+    }
     eprintln!(
         "[sfsd] 索引就绪：{} 节点、{} 个根目录、耗时 {:.2}s、约 {}MB",
         svc.node_count(),
-        svc.roots.len(),
+        svc.roots_snapshot().len(),
         t0.elapsed().as_secs_f64(),
         svc.mem_mb()
     );
@@ -143,6 +291,13 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
         if let Err(e) = watch::spawn(Arc::clone(&svc), debounce) {
             eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
+        } else if !pending_roots.is_empty() {
+            spawn_mount_sampler(
+                Arc::clone(&svc),
+                pending_roots.clone(),
+                Duration::from_secs(cfg.mount_check_interval.max(1)),
+                debounce,
+            );
         }
     }
 
@@ -185,6 +340,32 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
 
 fn send(tx: &Sender<TcpStream>, s: TcpStream) -> Result<(), mpsc::SendError<TcpStream>> {
     tx.send(s)
+}
+
+/// 每天 03:00 清理超过保留天数的删除历史（Go 的 `cleanupHistory` + 定时任务）。
+fn spawn_history_cleanup(h: Arc<history::History>, days: i64) {
+    thread::Builder::new()
+        .name("sfsd-hist-clean".into())
+        .spawn(move || loop {
+            // 睡到下一个本地 03:00
+            let now = history::now_secs();
+            let text = history::format_unix_text(now);
+            let hh: i64 = text.get(11..13).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let mm: i64 = text.get(14..16).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let ss: i64 = text.get(17..19).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let elapsed_today = hh * 3600 + mm * 60 + ss;
+            let until = if elapsed_today < 3 * 3600 {
+                3 * 3600 - elapsed_today
+            } else {
+                86_400 - elapsed_today + 3 * 3600
+            };
+            thread::sleep(Duration::from_secs(until.max(1) as u64));
+            let n = h.cleanup(days);
+            if n > 0 {
+                eprintln!("[sfsd] 已清理 {n} 条超过 {days} 天的删除历史");
+            }
+        })
+        .ok();
 }
 
 fn handle_conn(app: &App, stream: TcpStream) -> std::io::Result<()> {
@@ -262,7 +443,62 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
         }
     }
 
-    // 4) 静态文件
+    // 4) 写路径（阶段 3）：create / delete / deleteInvalid / history
+    if method == "POST"
+        && matches!(
+            path,
+            "/filess/create" | "/filess/delete" | "/filess/deleteInvalid" | "/filess/history"
+        )
+    {
+        if !authorized(app, req) {
+            return http::write_unauthorized(w, keep);
+        }
+        let body = match req.json() {
+            Some(v) => v,
+            None => return write_bad_request(w, keep),
+        };
+        match path {
+            "/filess/history" => {
+                return match api_write::history_query(&app.svc, &body) {
+                    Ok(v) => write_json(w, &v, keep),
+                    Err(e) => write_json_status(
+                        w,
+                        e.status,
+                        &api::envelope(e.status as i64, &e.msg, None),
+                        keep,
+                    ),
+                }
+            }
+            _ => {
+                let (status, v) = match path {
+                    "/filess/create" => api_write::create(&app.svc, &body),
+                    "/filess/delete" => api_write::delete(&app.svc, &body),
+                    _ => api_write::delete_invalid(&app.svc, &body),
+                };
+                return write_json_status(w, status, &v, keep);
+            }
+        }
+    }
+
+    // 5) 导出无效名字：附件下载
+    if method == "POST" && path == "/filess/exportInvalid" {
+        if !authorized(app, req) {
+            return http::write_unauthorized(w, keep);
+        }
+        let (filename, bytes) = api_write::export_invalid(&app.svc);
+        return api_write::write_attachment(w, &filename, &bytes);
+    }
+
+    // 6) openUrl：原样回 `skip` 配置
+    if method == "GET" && path == "/filess/openUrl" {
+        if !authorized(app, req) {
+            return http::write_unauthorized(w, keep);
+        }
+        let skip = serde_json::to_value(&app.cfg.skip).unwrap_or(Value::Null);
+        return write_json(w, &api::envelope(200, "", Some(skip)), keep);
+    }
+
+    // 7) 静态文件
     if method == "GET" && path.starts_with("/static/") {
         return serve_static(app, &path["/static/".len()..], w, keep);
     }

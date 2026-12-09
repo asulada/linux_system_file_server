@@ -82,8 +82,14 @@ impl WatchSet {
     }
 }
 
-/// 启动监听线程。返回后立即开始收事件，不阻塞调用方。
+/// 启动监听线程（监听当前所有根目录）。
 pub fn spawn(svc: Arc<Service>, debounce: Duration) -> std::io::Result<()> {
+    spawn_for(svc, debounce, None)
+}
+
+/// `spawn` 的显式版本：`only = Some(roots)` 时只挂这些根（盘后挂载时补挂用，
+/// 避免把已经挂过的目录再 add 一遍导致事件翻倍）。
+pub fn spawn_for(svc: Arc<Service>, debounce: Duration, only: Option<Vec<String>>) -> std::io::Result<()> {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -93,12 +99,16 @@ pub fn spawn(svc: Arc<Service>, debounce: Duration) -> std::io::Result<()> {
         by_wd: HashMap::new(),
         by_path: HashSet::new(),
     };
+    let roots = match only {
+        Some(r) => r,
+        None => svc.roots_snapshot(),
+    };
     {
         let e = match svc.engine.read() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
-        for root in svc.roots.clone() {
+        for root in roots {
             if let Some(id) = super::tree::resolve(&e, &super::tree::clean_path(&root)) {
                 let mut stack = vec![id];
                 while let Some(cur) = stack.pop() {
@@ -127,6 +137,9 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
     let mut dirty: HashSet<String> = HashSet::new();
     let mut last_event = Instant::now();
     let mut pending_dir_move: HashMap<u32, String> = HashMap::new(); // cookie → 旧全路径
+    let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new(); // cookie → 全路径
+    // 删除原因：全路径 → `deleted` / `moved_out`（没登记的对账按 `reconcile` 记）
+    let mut reasons: HashMap<String, &'static str> = HashMap::new();
     let mut overflow = false;
 
     loop {
@@ -180,6 +193,16 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
                             }
                         }
                     }
+                    // 删除原因登记（对齐 Go 的 deleteReasonDeleted/deleteReasonMoved）：
+                    // IN_DELETE = 真删了；MOVED_FROM 在 100ms 内没配上 MOVED_TO = 搬出监控区
+                    if ev.mask & libc::IN_DELETE != 0 {
+                        reasons.insert(full.clone(), "deleted");
+                    }
+                    if ev.mask & libc::IN_MOVED_FROM != 0 {
+                        pending_moves.insert(ev.cookie, (full.clone(), Instant::now()));
+                    } else if ev.mask & libc::IN_MOVED_TO != 0 {
+                        pending_moves.remove(&ev.cookie);
+                    }
                 }
 
                 // 被监听的目录自己没了 / 被搬走：内核会自动摘掉监听，这里同步忘掉它，
@@ -202,12 +225,28 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
         if !dirty.is_empty() && last_event.elapsed() >= debounce {
             let stats = if overflow {
                 overflow = false;
-                let roots: Vec<String> = svc.roots.clone();
+                reasons.clear();
+                pending_moves.clear();
+                let roots: Vec<String> = svc.roots_snapshot();
                 svc.rebuild_all(&roots)
             } else {
+                // 等 100ms 还没配上 MOVED_TO 的 MOVED_FROM，判为「搬出监控区」
+                let now = Instant::now();
+                let stale: Vec<u32> = pending_moves
+                    .iter()
+                    .filter(|(_, (_, t))| now.duration_since(*t) >= Duration::from_millis(100))
+                    .map(|(c, _)| *c)
+                    .collect();
+                for c in stale {
+                    if let Some((p, _)) = pending_moves.remove(&c) {
+                        reasons.insert(p, "moved_out");
+                    }
+                }
                 let mut list: Vec<String> = dirty.iter().cloned().collect();
                 list.sort();
-                svc.reconcile(&list)
+                let r = svc.reconcile_reasoned(&list, &reasons);
+                reasons.clear();
+                r
             };
             dirty.clear();
             if stats.changed > 0 {

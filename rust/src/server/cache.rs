@@ -124,6 +124,32 @@ impl SearchCache {
         g.map.clear();
         g.by_id.clear();
     }
+
+    /// 写路径：新名字会让「它的子串」类关键词的缓存失效（对齐 Go 的
+    /// `InvalidateByNewFile`）。key 形如 `kw1|kw2|sortBy|sortOrder`。
+    pub fn invalidate_by_new_file(&self, name: &str) {
+        let name = name.to_lowercase();
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let stale: Vec<String> = g
+            .map
+            .keys()
+            .filter(|k| {
+                let mut it = k.split('|').rev();
+                it.next(); // sortOrder
+                it.next(); // sortBy
+                it.any(|kw| !kw.is_empty() && name.contains(kw))
+            })
+            .cloned()
+            .collect();
+        for k in stale {
+            if let Some(c) = g.map.remove(&k) {
+                index_remove(&mut g.by_id, &c, &k);
+            }
+        }
+    }
 }
 
 fn index_remove(by_id: &mut HashMap<u32, HashSet<String>>, c: &Cached, key: &str) {

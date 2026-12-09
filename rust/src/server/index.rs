@@ -9,21 +9,24 @@
 //! 所以这里显式以 `id` 作为二级键，保证我们自己的输出可复现；跨实现对拍
 //! 只能比「同键集合」，不能比逐条顺序。
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
 use crate::engine::{Engine, Query, SORT_BY_NAME, SORT_BY_SIZE, SORT_BY_TIME};
 use crate::node::NO_NODE;
 
 use super::cache::SearchCache;
+use super::history::{self, History, Row};
 use super::tree;
 
 pub struct Service {
     pub engine: RwLock<Engine>,
     pub cache: SearchCache,
-    pub roots: Vec<String>,
+    /// 当前已挂上来的根目录（磁盘后挂载时会追加，所以是 `Mutex`）
+    pub roots: Mutex<Vec<String>>,
     /// 排除后缀（建库与增量对账共用，例如 `.sfs-tmp`）
     pub exclude: Vec<String>,
     /// 搜索结果缓存 TTL（`rebuild_all` 重建 Service 时要带上）
@@ -32,6 +35,12 @@ pub struct Service {
     pub sort_dirty: std::sync::atomic::AtomicBool,
     /// 严格对齐 Go 的关键词规则（见 `keyword_is_strict`）
     pub strict: bool,
+    /// 删除历史（`historyPath` 为空时是 `None`，对应 Go 的「功能关闭」）
+    pub history: Mutex<Option<std::sync::Arc<History>>>,
+    /// 运行时注入的无效名字节点（Go 的 `FileNode.Invalid`），只活在内存里
+    pub invalid: Mutex<HashSet<u32>>,
+    /// 删除历史保留天数（`historyRetentionDays`，默认 30）
+    pub retention_days: i64,
 }
 
 /// 一次增量对账的结果（打日志用）
@@ -82,12 +91,67 @@ impl Service {
         Ok(Self {
             engine: RwLock::new(engine),
             cache: SearchCache::new(cache_ttl),
-            roots: roots.to_vec(),
+            roots: Mutex::new(roots.to_vec()),
             exclude: exclude_suffix.to_vec(),
             ttl: cache_ttl,
             sort_dirty: std::sync::atomic::AtomicBool::new(false),
             strict: true,
+            history: Mutex::new(None),
+            invalid: Mutex::new(HashSet::new()),
+            retention_days: 30,
         })
+    }
+
+    /// 挂上删除历史（`serve` 在 `Service` 变成 `Arc` 之后调，因为过滤需要回查父目录）。
+    pub fn attach_history(&self, h: std::sync::Arc<History>) {
+        let mut g = match self.history.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *g = Some(h);
+    }
+
+    pub fn history(&self) -> Option<std::sync::Arc<History>> {
+        let g = match self.history.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.clone()
+    }
+
+    /// 路径是否还在索引里（删除历史 flush 时过滤用，等价 Go 的 `GetIdByPath(dir) != 0`）。
+    pub fn has_path(&self, path: &str) -> bool {
+        let e = match self.engine.read() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        tree::resolve(&e, &tree::clean_path(path)).is_some()
+    }
+
+    /// 记一条删除历史（调用方已释放/不必持有写锁语义，这里只取需要的字段）。
+    pub fn record_removal(&self, e: &Engine, id: u32, reason: &'static str) {
+        let h = match self.history() {
+            Some(h) => h,
+            None => return,
+        };
+        let path = Service::path_of(e, id);
+        let parent = match path.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(i) => path[..i].to_string(),
+            None => ".".to_string(),
+        };
+        let mtime = e.store.mtime[id as usize];
+        h.record(Row {
+            path,
+            name: e.name_of(id).to_string(),
+            parent,
+            is_dir: e.store.is_dir[id as usize],
+            size: e.store.size[id as usize] as i64,
+            mod_time: mtime,
+            mod_time_ns: mtime.saturating_mul(1_000_000_000),
+            deleted_at: history::now_secs(),
+            reason,
+        });
     }
 
     pub fn node_count(&self) -> usize {
@@ -171,6 +235,16 @@ impl Service {
     ///
     /// 只在监听线程里调用（同一时刻只有一个写者），不阻塞读查询以外的操作。
     pub fn reconcile(&self, dirs: &[String]) -> ReconcileStats {
+        self.reconcile_reasoned(dirs, &HashMap::new())
+    }
+
+    /// 带「删除原因」的增量对账。`reasons` 的键是**被删节点的全路径**，值取
+    /// `deleted` / `moved_out`；没登记的按 `reconcile` 记（对账发现磁盘上没了）。
+    pub fn reconcile_reasoned(
+        &self,
+        dirs: &[String],
+        reasons: &HashMap<String, &'static str>,
+    ) -> ReconcileStats {
         let begin = std::time::Instant::now();
         let mut st = ReconcileStats {
             dirs: dirs.len(),
@@ -190,6 +264,10 @@ impl Service {
             if !e.store.is_dir[dir_id as usize] {
                 continue;
             }
+
+            let reason_for = |full: &str| -> &'static str {
+                reasons.get(full).copied().unwrap_or("reconcile")
+            };
 
             let rd = std::fs::read_dir(&p);
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -269,6 +347,7 @@ impl Service {
                 }
                 Err(_) => {
                     // 目录已经消失（或无权读）：整棵当删除
+                    self.record_removal(&e, dir_id, reason_for(&p));
                     e.remove_subtree(dir_id);
                     st.removed += 1;
                     st.changed += 1;
@@ -283,7 +362,8 @@ impl Service {
                 let mut c = e.store.first_child[dir_id as usize];
                 while c != NO_NODE {
                     let n = e.name_of(c);
-                    if !seen.contains(n) {
+                    // 已经删掉的节点还挂在链表上（只是 alive=false），别重复当「消失了」记历史
+                    if e.store.alive[c as usize] && !seen.contains(n) {
                         gone_names.push(n.to_string());
                         stale.push(c);
                     }
@@ -292,6 +372,8 @@ impl Service {
             }
             let _ = gone_names;
             for id in stale {
+                let full = Service::path_of(&e, id);
+                self.record_removal(&e, id, reason_for(&full));
                 e.remove_subtree(id);
                 st.removed += 1;
                 st.changed += 1;
@@ -308,6 +390,23 @@ impl Service {
         }
         st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
         st
+    }
+
+    /// 当前根目录列表的快照。
+    pub fn roots_snapshot(&self) -> Vec<String> {
+        match self.roots.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// 新挂上来的根目录：拼进根列表后全量重建，语义等同 Go 的「盘挂回来后接上索引」。
+    pub fn adopt_root(&self, root: &str) -> ReconcileStats {
+        let mut all = self.roots_snapshot();
+        if !all.iter().any(|r| r == root) {
+            all.push(root.to_string());
+        }
+        self.rebuild_all(&all)
     }
 
     /// 全量重建（内核事件队列溢出时用），语义等同 Go 的 rescan。
@@ -330,6 +429,10 @@ impl Service {
                 Err(p) => p.into_inner(),
             };
             *e = new_engine;
+        }
+        match self.roots.lock() {
+            Ok(mut g) => *g = roots.to_vec(),
+            Err(p) => *p.into_inner() = roots.to_vec(),
         }
         self.cache.clear_all();
         st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;

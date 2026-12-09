@@ -94,6 +94,28 @@ bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
 
 契约细节、契约偏差、阶段划分见 `docs/rust服务层设计.md`。
 
+### HTTP 服务 `sfsd`（阶段 3：写路径 + 删除历史）
+
+```yaml
+historyEnabled: true
+historyPath: ./deleted.db
+historyRetentionDays: 30
+mountCheckInterval: 60   # 挂载状态采样周期（秒）
+```
+
+新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
+
+**挂载门禁（对齐 Go `isMountReady`）**：根目录对应的盘没挂上时**不索引**（否则目录存在但内容不可见，等于把索引清空）。周期巡检发现挂上后自动接进索引并补挂 inotify。这是 systemd automount 场景的必备行为，缺失会让「盘没起来 → 索引空」变成静默事故。
+
+对拍（Go 9102 与 Rust 9102 串行、各自独立 tmpfs 根、18 个用例）：
+
+```bash
+bash /opt/sfs-run/s3.sh          # 跑两边全部用例，落 go/ 与 rs/ 两套输出
+python3 /opt/sfs-run/s3cmp.py    # 语义归一后比对（忽略 elapsedMs/时间戳/根路径前缀）
+```
+
+结果：**17/18 语义一致**，唯一差异是 `list` 的 `scanned`（Go 把「已删除但仍残留在父节点子表里的幽灵项」也算一次，Rust 只数存活项）。夹具覆盖删单文件、`rm -rf`、`mv` 出区、非法名 create、exportInvalid、deleteInvalid 存在/不存在、相对路径、时间窗过滤、`reason=bogus`、`limit=1` 游标翻页。
+
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 
 | 指标 | 现在（两遍扫描 + 零分配 + 标记数组） | Go CSR | Go roaring |
@@ -119,9 +141,9 @@ bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
 - **8 并发吞吐**：Go CSR 36.0 次/秒、roaring 直接打死整机。目标线 ≥60 次/秒。
 - **峰值 RSS**：注意本实现的峰值包含「生成阶段」的临时对象；对拍时以「建库后 RSS」为准，峰值另记。
 
-## 尚未实现（阶段 3 及以后）
+## 尚未实现
 
-- 写路径接口（`/filess/create`、`upload`、`mkdir`、`rename`、`delete`、`recycle`）与历史表三态、回收站、SQLite 持久化
+- 上传/回收站相关（`/filess/upload`、`mkdir`、`rename`、`recycle`）——Go 侧对应能力尚未接入服务层
 - 持久化（mmap + rkyv 快照、`sfs-migrate` 读 Go 快照）
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化

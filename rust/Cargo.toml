@@ -25,6 +25,7 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3
