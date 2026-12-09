@@ -617,3 +617,12 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - **实测（1M 节点，同一台 VM）**：32 次冷查询 **25ms → 8ms**（均值 0ms、最慢 4ms）；8 并发 **5400.6 → 7206.0 次/秒**（Go CSR 9600 的 75%）；建库 9.9s、建库后 RSS 382MB、查询后 421MB（每线程 +4MB 标记数组）。
 - 正确性：`check` 四关键词仍全等（部 70451 / 合同 70097 / xlsx 141677 / 2021 299，假阳性 0、漏掉 0）。
 - 遗留：取页仍是扫满 100 万条预排数组（每次约 185µs），与命中数无关；要再压就得给三份预排数组各配一张 `rank[id]` 反查表（3×4MB），候选集小（<4 万）时直接按 rank 取 top-K，可把 `2021` 这类查询的取页从 185µs 降到 10µs 内。
+
+## 2026-12-09 决定：服务层整体换成 Rust（sfsd），分三阶段交付
+
+- 决策：索引层保持 `rust/` 现有实现不变，新增 `sfsd` 二进制承接 Go `main` 的 12 条 `/filess/*` 路由 + `/static/*` + `/`，对外契约逐字段一致（HTTP 恒 200 + `{status,message,data}` 封套、`token` 头 HS256、无结果时 `offset=0,total=0` 的怪癖都照抄）。设计文档：`docs/rust服务层设计.md`。
+- 为什么不是「只换索引层」：用户要求服务层一起换；这也是唯一能彻底摆脱 Go 侧 `GOMEMLIMIT`/GC 与 `searchCache` 失效逻辑割裂问题的路径。
+- 分三阶段，每阶段可独立跑、可回退：① HTTP + login + search（含 5 分钟缓存与写时失效）+ 静态文件，跑 19102 与 Go 的 9102 并排对拍；② list/digest/changed/history 读 + inotify watcher + 快照格式双向兼容；③ create/delete/deleteInvalid/exportInvalid/openUrl + `deleted_items` 写路径（含 `moved_out`/`reconcile` 三态 reason 与 3 秒静默批提交）。
+- 技术选择：不引 axum/tokio，std `TcpListener` + 现有 `pool.rs` 线程池；阶段 1 只加 `serde/serde_json/sha2/hmac/base64/serde_yaml`，阶段 2 加 `libc`，阶段 3 加 `rusqlite(bundled)`。
+- 最大的正确性风险在阶段 3：历史表语义（`main/file_history.go:26-27` 三态 reason、`:41 histFlushSilence = 3s`、`:369` 退出 flush）与 `main/file_watcher.go:1086 remove()` 的 `record` 开关耦合，属「无文档的状态机」。约束：**对拍夹具先绿，阶段 3 才开工**。
+- 口径更正（顺带记录）：`docs/DECISIONS.md` 里 `Go CSR（bench_tmp）… 8 并发吞吐 9600/s` 那一行不可复现——`bench_tmp/` 无并发代码；Go 服务端 1M 实测是 36.0 次/秒（`/opt/sfs-run/conc-csr.log`），其 9600/s 含 `CacheTTL = 5 * time.Minute` 命中路径（`main/file_index.go:22`、`:505`）。今后对比一律注明「冷查询/缓存命中」。
