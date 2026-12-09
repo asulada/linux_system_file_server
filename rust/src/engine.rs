@@ -4,7 +4,8 @@
 //! - `Search`（`main/file_index.go:540` 附近）的 allIDs + sortResults → 这里保留
 //!   升序候选切片 `Scratch::buf` + `SortIndexes` 扫描取页；
 //! - 候选集**不物化成位图**：`Total` 就是 `buf.len()`；`file_type` 过滤时遍历
-//!   `dirs`（约 1 万条）在 `buf` 里二分；取页时对扫到的 id 二分判断是否命中。
+//!   `dirs`（约 1 万条）在 `buf` 里二分；取页时把 `buf` 灌进带 epoch 的 `mark`
+//!   数组（每线程 4MB，不清零），扫预排数组时一次数组读判定。
 //!   （2026-12-09 实测：141k 命中时把 id 推进 RoaringBitmap 要 12.7ms，比求交还贵。）
 //!
 //! 内存归属（M3）：查询路径上的所有中间缓冲都放在**线程本地** `Scratch` 里，
@@ -14,7 +15,7 @@
 
 use std::cell::RefCell;
 
-use crate::ngram::{intersect_sorted, GramScratch, NgramIndex};
+use crate::ngram::{gram_hash, intersect_sorted, GramScratch, NgramIndex};
 use crate::node::{NodeStore, NO_NODE};
 use crate::pool::NamePool;
 use crate::sortidx::SortIndexes;
@@ -130,6 +131,9 @@ pub struct Scratch {
     ids: Vec<u32>,
     /// 子树位图（只有带 root 的查询才用）
     sub: RoaringBitmap,
+    /// 候选集成员标记：`mark[id] == epoch` 即命中（epoch 自增，不清零）
+    mark: Vec<u32>,
+    epoch: u32,
 }
 
 impl Scratch {
@@ -141,6 +145,8 @@ impl Scratch {
             buf2: Vec::new(),
             ids: Vec::new(),
             sub: RoaringBitmap::new(),
+            mark: Vec::new(),
+            epoch: 0,
         }
     }
 }
@@ -250,7 +256,21 @@ impl Engine {
         }
 
         // 用最少的那条倒排当驱动集
+        // 关键词本身就是一条 gram（无分隔符、长度 ≤ MaxGram）时，它的倒排**就是精确集**，
+        // 不必再跟 `2`/`0`/`1` 这些 df 上十万的子 gram 求交（那要扫几十万条无关 id）。
         let t_lookup = timing::span(&timing::LOOKUP);
+        let lowered = std::str::from_utf8(gram.lowered()).unwrap_or("");
+        if self.ngram.keyword_is_gram(lowered) {
+            let h = gram_hash(gram.lowered());
+            if self.ngram.count_hash(h) == 0 {
+                out.clear();
+                return false;
+            }
+            self.ngram.fill_hash(out, h);
+            out.retain(|&id| self.store.alive[id as usize]);
+            return !out.is_empty();
+        }
+
         let mut best = 0usize;
         let mut best_n = u32::MAX;
         for (i, &h) in hs.iter().enumerate() {
@@ -272,19 +292,9 @@ impl Engine {
         }
         drop(t_lookup);
         let _t_verify = timing::span(&timing::VERIFY);
-        // 与 Go 语义一致：忽略大小写（Go 是 `strings.ToLower(fileName)` 后 contains）。
-        //
-        // 但先看关键词本身是不是一条 gram（无分隔符且字符数 ≤ MaxGram）：是的话
-        // 「含该 gram」⇔「含该子串」，倒排求交的结果**就是精确集**，不必再逐条扫名字。
-        let lowered = std::str::from_utf8(gram.lowered()).unwrap_or("");
-        if self.ngram.keyword_is_gram(lowered) {
-            out.retain(|&id| self.store.alive[id as usize]);
-            return !out.is_empty();
-        }
-        //
-        // 长关键词才需要校验。不逐条 `to_lowercase()`（141k 次分配 + 141k 次
-        // Unicode 大小写映射，实测 29ms 查询里绝大部分花在这），改成按字节扫、
-        // 只折叠 ASCII，零分配。
+        // 走到这里的都是「不是单条 gram」的长关键词，只能求交后再校验。
+        // 不逐条 `to_lowercase()`（141k 次分配 + Unicode 大小写映射，实测占了大头），
+        // 改成按字节扫、只折叠 ASCII，零分配。
         let needle = gram.lowered();
         out.retain(|&id| {
             self.store.alive[id as usize] && contains_ci(self.name_of(id).as_bytes(), needle)
@@ -301,6 +311,7 @@ impl Engine {
             buf2,
             ids,
             sub,
+            ..
         } = sc;
 
         if q.keywords.is_empty() {
@@ -399,6 +410,24 @@ impl Engine {
         };
         let t_page = timing::span(&timing::PAGE);
 
+        // 候选集灌进成员标记数组（每线程 4MB，epoch 自增所以不用清零）：
+        // 100 万条预排数组的每条判定从「对候选二分 8 次比较」变成「一次数组读」。
+        // 「2021」这种只有 299 命中的查询，取页原先要付 800 万次比较（1.6ms）。
+        let n_all = self.store.len();
+        if sc.mark.len() < n_all {
+            sc.mark.resize(n_all, 0);
+        }
+        sc.epoch = sc.epoch.wrapping_add(1);
+        if sc.epoch == 0 {
+            sc.mark.fill(0);
+            sc.epoch = 1;
+        }
+        let epoch = sc.epoch;
+        for i in 0..sc.buf.len() {
+            let id = sc.buf[i] as usize;
+            sc.mark[id] = epoch;
+        }
+
         let order: &Vec<u32> = match q.sort_by {
             SORT_BY_NAME => &self.sort.by_name,
             SORT_BY_SIZE => &self.sort.by_size,
@@ -416,7 +445,7 @@ impl Engine {
             if !self.store.alive[id as usize] {
                 continue;
             }
-            if sc.buf.binary_search(&id).is_err() {
+            if sc.mark[id as usize] != epoch {
                 continue;
             }
             match q.file_type {
