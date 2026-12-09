@@ -286,6 +286,14 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
 
     let listener = TcpListener::bind(&cfg.listen)?;
     eprintln!("[sfsd] 监听 {}", cfg.listen);
+    // 静态目录找不到时不会报错、只会 404（Go 用 embed.FS 编译进去，没这个问题），
+    // 所以启动时显式提示一次，省得前端排查「为什么页面空白」。
+    if !Path::new(&cfg.static_dir).join("index.html").is_file() {
+        eprintln!(
+            "[sfsd] 警告：静态目录 {} 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir",
+            cfg.static_dir
+        );
+    }
 
     if cfg.watch {
         let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));

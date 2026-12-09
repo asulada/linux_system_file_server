@@ -659,3 +659,14 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
   2. **缺挂载门禁**：Go 的 `isMountReady`（`main/file_watcher.go:41`：向上找 `/proc/mounts` 里最近的挂载点，退到 `/` 就算「盘没挂」）会让未挂载的 root **完全不进索引**；Rust 原实现会把未挂载的 root 当空目录扫，等于「自动挂载没起来 → 索引被清空」。修法：`serve()` 建库前 partition 出 `ready_roots`/`pending_roots`，加上 `spawn_mount_sampler`（周期 `mountCheckInterval`，默认 60s）发现挂上后 `adopt_root` + `watch::spawn_for(only)` 补挂 inotify。
 - Go 侧环境事实（复现对拍要用）：端口硬编码 `:9102`（`main/main.go:548`）；只读 **CWD 下的 `go.yaml`**（`:95`，无 `-c` 参数）；登录 `POST /filess/login` body 是 `{"name","pwd"}`，鉴权头是 **`token`**（`:140`，用 `x-token` 得到裸 401）；VM 的 go 1.24.4 追不上 `go.mod` 的 1.26 且 `GOTOOLCHAIN` 下载被墙，改 Windows `GOOS=linux CGO_ENABLED=0 GOFLAGS=-mod=vendor go build` 交叉编译（依赖 `ncruces/go-sqlite3` 是纯 Go wasm，无 cgo），scp 后必须 `chmod +x`。
 - 已验证：删除历史跨重启保留（`sfsd` 重启后 `/filess/history` 仍能查到 `a.txt`）；挂载门禁端到端可用（未挂载根→`0 个根目录`，挂上后 2s 内（`mountCheckInterval`）自动接上并补挂 inotify）。未验：`moved_out` 用例两边都为 0 行（Go 同样没触发，`mv` 出监控区被当成 `deleted`）。
+
+## 2026-12-09 阶段 3 收尾：端到端冒烟（`rust/smoke.py`，30 条断言全绿）
+
+- 背景：阶段 3 之前只有「与 Go 逐用例对拍」，没有「真实数据上把所有路由走一遍」。冒烟补上这一层：一台 tmpfs 根（5 个文件 / 3 个目录）+ 一份最小 `go.yaml`，起 `sfsd` 后按真实客户端顺序打：login → search（4 组）→ list（3 组）→ digest → changed → create → exportInvalid → 删前搜 → delete（落盘 + 索引 + 历史）→ history（含游标）→ deleteInvalid（成功 / 不存在 404）→ openUrl → 首页 → 静态文件 → 无 token 401 → 未索引路径 404。VM 上 **30/30 PASS**。
+- **排查中发现的两个真 bug（`invalid` 与静态目录）**：
+  1. `list`/`search` 的 `invalid` 恒 `false`：`rust/src/server/api.rs` 两处硬编码 `false`，阶段 3 已有 `svc.invalid` 集合却没用上。修法：`index.rs` 新增 `invalid_snapshot()`，两个入口各取一次快照后 `inv.contains(&id)`。
+  2. 静态目录不存在时静默 404：Go 用 `embed.FS` 把前端编进二进制（`main/main.go:469` 起 `/static/*filepath` 从 embed 读，配置里没有 `staticDir`），Rust 从磁盘读 `static_dir`。修法：`mod.rs` 启动时检查 `static_dir/index.html` 存在，缺失则明确警告「/ 与 /static/* 会 404；请改 yaml 的 static_dir」。**部署时 yaml 的 `static_dir` 必须指到真实前端目录**（仓库里是 `main/static`，拷到 VM 后指过去即可）。
+- **一条排查教训（自己造的假 bug）**：冒烟第一轮 `history` 返回空，我先判成「3 秒静默刷盘 vs 4 秒 sleep 的时序竞态」——实际是我批量 `sed` 时把 history 的 `items` 一并替换成了 `results`。两个入口的 data 字段本来就**不同名**：`/filess/search` 是 `results`（`main/file_search.go:28`），`/filess/history` 是 `items`（`main/file_history.go` 的 `HistoryRes`）。改成轮询等落盘（最多 10s、0.5s 一次）后一次通过；轮询仍然保留，因为刷盘确实是异步的。
+- 冒烟同时把「不传参数的怪癖」固定成断言：`/filess/search` 不传 `limit`（=0）时 Go 走 `paginate` 的 `limit <= 0` 分支（`main/file_index.go:605`），回 `total=0, offset=真实总数, results=[]`；Rust 逐字复刻。
+- 交付：`rust/smoke.py`（`python3 smoke.py <base> <root>`）。回归入口现在是三段：`s3.sh`+`s3cmp.py`（写路径语义对拍）、`gen_corpus.py`+`cmp_api.py`（读路径集合对拍）、`smoke.py`（端到端冒烟）。
+

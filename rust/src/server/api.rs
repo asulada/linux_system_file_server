@@ -81,6 +81,7 @@ pub fn search(svc: &Service, body: &Value) -> Value {
         Ok(e) => e,
         Err(p) => p.into_inner(),
     };
+    let inv = svc.invalid_snapshot();
     let mut results = Vec::with_capacity(page.ids.len());
     for &id in &page.ids {
         if id == 0 {
@@ -94,8 +95,7 @@ pub fn search(svc: &Service, body: &Value) -> Value {
             "path": Service::path_of(&e, id),
             "modTime": e.store.mtime[i],
             "isDir": e.store.is_dir[i],
-            // 阶段 1 没有 invalid 标记（Go 的 Invalid 由删除审计维护，阶段 3 才有）
-            "invalid": false,
+            "invalid": inv.contains(&id),
         }));
     }
     drop(e);
@@ -155,6 +155,7 @@ pub fn list(svc: &Service, body: &Value) -> Result<Value, QueryError> {
         gi(body, "limit", 0),
     )?;
     let mut items = Vec::with_capacity(out.items.len());
+    let inv = svc.invalid_snapshot();
     for it in &out.items {
         items.push(json!({
             "id": it.id,
@@ -164,8 +165,7 @@ pub fn list(svc: &Service, body: &Value) -> Result<Value, QueryError> {
             "modTime": it.mtime,
             "modTimeText": tree::format_unix_text(it.mtime),
             "isDir": it.is_dir,
-            // 虚拟节点（/filess/create 造出来的名字）由阶段 3 的写路径维护
-            "invalid": false,
+            "invalid": inv.contains(&it.id),
         }));
     }
     Ok(ok(

@@ -392,6 +392,14 @@ impl Service {
         st
     }
 
+    /// 当前「无效名称」节点集合的快照（`list`/`search` 回 `invalid` 标记用）。
+    pub fn invalid_snapshot(&self) -> HashSet<u32> {
+        match self.invalid.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
     /// 当前根目录列表的快照。
     pub fn roots_snapshot(&self) -> Vec<String> {
         match self.roots.lock() {

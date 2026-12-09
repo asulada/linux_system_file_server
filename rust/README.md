@@ -116,6 +116,14 @@ python3 /opt/sfs-run/s3cmp.py    # 语义归一后比对（忽略 elapsedMs/时�
 
 结果：**17/18 语义一致**，唯一差异是 `list` 的 `scanned`（Go 把「已删除但仍残留在父节点子表里的幽灵项」也算一次，Rust 只数存活项）。夹具覆盖删单文件、`rm -rf`、`mv` 出区、非法名 create、exportInvalid、deleteInvalid 存在/不存在、相对路径、时间窗过滤、`reason=bogus`、`limit=1` 游标翻页。
 
+**端到端冒烟**（真实数据把所有路由走一遍，30 条断言）：
+
+```bash
+python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
+```
+
+它自己起不了服务，需要先准备好一份根目录和 `go.yaml`（`roots` 指到根、`static_dir` 指到真实前端目录——Go 用 `embed.FS` 把前端编进二进制，Rust 从磁盘读，指错就会 `/` 与 `/static/*` 全 404，启动日志会警告）。VM 上 30/30 PASS。三个容易踩的契约：`/filess/search` 的 data 字段是 `results`、`/filess/history` 是 `items`（两个入口不同名）；`search` 不传 `limit` 时返回 `total=0, offset=真实总数, results=[]`（Go 的 `limit<=0` 分支，已逐字复刻）；`create` 只登记无效名，不落盘。
+
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 
 | 指标 | 现在（两遍扫描 + 零分配 + 标记数组） | Go CSR | Go roaring |
