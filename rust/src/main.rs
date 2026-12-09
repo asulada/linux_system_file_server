@@ -7,12 +7,7 @@
 // M1 是只读对拍程序：增量/删除等接口保留在库里但基准程序不调用。
 #![allow(dead_code)]
 
-mod bench;
-mod engine;
-mod gen;
-mod ngram;
-mod node;
-mod pool;mod sortidx;
+use sfs_index::{bench, engine, gen};
 
 use std::env;
 

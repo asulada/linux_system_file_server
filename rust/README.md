@@ -25,12 +25,13 @@
 5. **没有查询缓存**（Go 侧有 `searchCache`，压测前会清）。Rust 侧每次查询都是冷查询，数字只会更保守。
 6. **没有 `compact()` 重编号**：id 单调递增、删除只置 `alive=false`，与 Go 的 `lastID` 语义一致，但 Go 在失效超 10% 时会重排（本实现未实现）。
 7. **`Total` 走位图基数**，`file_type` 用 `hit ∩ dirs` 算，与 Go 现状里「遍历 100 万次 `Nodes[id].IsDir`」不同——这是本实现有意做的优化，也是要对拍验证的收益点之一。
+8. **服务层 `sfsd` 的关键词严格模式**（阶段 1，2026-12-09）：Go 的 CSR 查询把关键词当**一个整 gram** 去 hash 二分，不切块、不做子串校验、也不转小写（`main/file_index_csr.go:481`），所以 `Q2023`、`XLSX`、任何 >10 字的词在 Go 侧恒为 0 结果。`sfsd` 默认（`strict_keywords=true`）复刻这条以获得逐字节一致；`--loose` 关掉它，换成「小写 + 子串」，能多命中但与 Go 不再一致。索引侧 `sfs-index bench/check` 一直是宽松语义，不受影响。
 
 ## 构建与运行
 
 ```bash
 cd rust
-cargo build --release
+cargo build --release   # 产出两个二进制：sfs-index（bench/check）、sfsd（HTTP 服务）
 
 # 建库 + 32 冷查询 + 8 并发（与 Go 压测脚本同口径）
 ./target/release/sfs-index bench --nodes 1000000 --conc 8 --rounds 25
@@ -48,6 +49,30 @@ cargo build --release
 # 总量正确性自检：暴力扫描 vs 索引
 ./target/release/sfs-index check --nodes 1000000 --kw 部
 ```
+
+### HTTP 服务 `sfsd`（阶段 1：login / search / 静态文件）
+
+```bash
+# 与 Go 版并存：Go 占 9102，sfsd 默认 19102，同一份 go.yaml
+./target/release/sfsd -c go.yaml -l 0.0.0.0:19102 -r /data/A -r /data/B
+
+# 关键词改成「小写 + 子串」的宽松语义（能多命中，但与 Go 输出不再逐字节一致）
+./target/release/sfsd -c go.yaml --loose
+```
+
+参数：`-c/--config`（默认 `go.yaml`，只读 `roots/account/password/jwtSecret/excludeSuffix` 等）、
+`-l/--listen`（默认 `0.0.0.0:19102`）、`-r/--root`（可重复，覆盖配置里的 roots）、
+`-t/--threads`（默认 8）、`--loose`（关掉严格关键词模式）、`-h/--help`。
+
+对拍工具（硬编码 `127.0.0.1:9102` / `19102` 与 `/tmp/cmp`，按需改）：
+
+```bash
+python3 tools/mkdata.py     # 造 2 万节点样本到 /tmp/cmp/root
+python3 tools/cmp_api.py    # 117 组请求比集合与 total + 分页拼接 + 空页 + 无 token
+python3 tools/lat.py        # 冷/热查询与深翻页延迟对比
+```
+
+契约细节、契约偏差、阶段划分见 `docs/rust服务层设计.md`。
 
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 

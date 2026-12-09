@@ -2,10 +2,28 @@
 name = "sfs-index"
 version = "0.1.0"
 edition = "2021"
-description = "system_file_server 索引/搜索核心的 Rust 实现（M1 只读对拍）"
+description = "system_file_server 索引/搜索 + 服务层（sfsd）的 Rust 实现"
+
+[lib]
+name = "sfs_index"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sfs-index"
+path = "src/main.rs"
+
+[[bin]]
+name = "sfsd"
+path = "src/bin/sfsd.rs"
 
 [dependencies]
 roaring = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

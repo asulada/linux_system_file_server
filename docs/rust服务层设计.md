@@ -99,13 +99,16 @@ FileType  int // 0:全部 1:仅文件夹 2:仅文件
 
 | 文件 | 职责 |
 |---|---|
-| `rust/src/bin/sfsd.rs` | 进程入口：配置 → 建索引 → 起 listener |
-| `rust/src/server/mod.rs` | 线程池接连接、读请求行/头/体、按路由分发 |
-| `rust/src/server/http.rs` | 最小 HTTP/1.1：`Content-Length`、`keep-alive`、请求体上限、错误页 |
-| `rust/src/server/router.rs` | 方法 + 路径匹配（含 `/static/*` 前缀）、`token` 头校验 |
-| `rust/src/server/auth.rs` | HS256 签发/校验（`sha2` + `hmac` + `base64`） |
-| `rust/src/server/cache.rs` | `SearchResultCache`（`RwLock<HashMap<String, Cached>> + HashMap<u64, HashSet<String>>`） |
-| `rust/src/server/api_search.rs` | 反序列化 `SearchReq` → `Engine::search_with` → 组装 `SearchRes` |
+| `rust/src/bin/sfsd.rs` | 进程入口：读配置 → 走 `server::serve`；`-c/-l/-r/-t/--loose` |
+| `rust/src/server/mod.rs` | `Config`、`serve()`（建索引 → 监听 → N 工作线程）、`route()` 分发、静态文件 |
+| `rust/src/server/http.rs` | 最小 HTTP/1.1：请求行/头/体解析、`Content-Length`、`keep-alive`、8MB 体上限、裸 401 |
+| `rust/src/server/auth.rs` | HS256 签发/校验（`sha2` + `hmac` + `base64`），与 Go 共用 `jwtSecret` |
+| `rust/src/server/cache.rs` | `SearchCache`（`RwLock<HashMap<key, Arc<Cached>>>` + `by_id` 反查），key 与 Go 逐字节一致 |
+| `rust/src/server/index.rs` | `Service`：建树、`path_of`、候选集 → 目录/文件两段排序 → Go 同构分页 |
+| `rust/src/server/api.rs` | `login` / `search` 的请求解析与响应组装（含 Go 的两个怪癖） |
+
+（原计划的 `router.rs`、`api_search.rs` 合并进了 `mod.rs`、`api.rs`；`index.rs` 是计划外新增的，
+因为 Go 的「目录段在前、文件段在后」分页必须单独实现，`Engine::search` 的混合排序搬不过来。）
 
 **要点**
 - 索引是 `Arc<RwLock<Engine>>`：读路径拿读锁 + 线程本地 `Scratch`（`engine.rs` 已有）；写路径（阶段 2 的 watcher）拿写锁并 `cache.clear_for(id)`。
@@ -121,6 +124,38 @@ FileType  int // 0:全部 1:仅文件夹 2:仅文件
 2. 固定 200 条请求（40 关键词 × 5 组 offset/limit/fileType）两边响应 JSON 逐字段相等。
 3. 缓存：同一请求连发 2 次，第 2 次 P99 < 1ms；改一个文件名后同请求结果变化（证明失效生效）。
 4. 单查询延迟不高于 Go 版同口径。
+
+### 3.1 对拍结果（2026-12-09，2 万节点样本）
+
+样本：`/tmp/cmp/root`，40 个目录 × 2 层、20 000 个文件（中文名 + `Q20xx_` 前缀 + 6 种后缀），
+Go 与 Rust 各起一份、同一 `go.yaml`，跑 13 组关键词 × 3 种 `fileType` × 3 组排序/分页 = 117 组请求：
+
+- **结果集合（按 path 排序后比较）：117 组全部一致，total 全部一致。**
+- 交叉验签：Go 签的 token 在 Rust 返回 200，Rust 签的在 Go 返回 200。
+- 分页拼接：`limit=7` 逐页取到底，拼出的 784 条与一次性全量取回完全一致、无重复。
+- 空页怪癖：`offset=999999` 两边都是 `total=0, offset=4757`（= 真实总数）。
+- 无 token：两边都是裸 `401`。
+- 延迟（20 000 节点，HTTP 往返含在内）：冷查询 200 次 Go 均值 1.33ms / Rust 0.96ms；
+  热查询（命中缓存）Go 1.16ms / Rust 0.93ms；深翻页 `offset=4000` 两边都 < 2.3ms。
+
+### 3.2 契约偏差（已实现或已知）
+
+对拍前先读了 Go 的查询路径，发现三条**只有读了源码才知道**的规则，全部实现在 `keyword_is_strict`：
+
+1. **关键词当成「一个 gram」整词查**。`main/file_index_csr.go:481` 是 `h := hashGram(kw)` 直接二分，
+   不切块、不做子串校验；建库时却按 `splitRegexp = [^\p{L}\p{Nd}]+` 切块后取 1..10 字 gram。
+   后果：跨切块的关键词（如 `Q2023`、`2023_`）在 Go 侧**永远 0 结果**，>10 字的关键词也是 0。
+2. **查询不转小写**（建库转）。所以 `XLSX`/`D35` 在 Go 侧 0 结果，`xlsx`/`d35` 正常。
+3. 多关键词里任何一个是「查不到的整词」，整次查询返回空（`main/file_index_csr.go:500` 直接 `return nil`）。
+
+`strict_keywords`（默认 `true`）复刻上述行为；`sfsd --loose` 换成「小写 + 子串」语义，
+能多命中（`Q2023`、`XLSX`、长关键词），代价是与 Go 的输出不再逐字节相同——**只在确定不切回 Go 时开**。
+
+另外两处 Stage 1 无法闭合、需等阶段 2/3：
+
+- 响应里的 `invalid` 恒为 `false`：Go 的 `Invalid` 标记由删除审计维护（阶段 3）。
+- 根目录多一个节点：Rust 给每个 `roots` 建 1 个根节点（Go 直接以扫描起点为根），
+  所以 `node_count` 比 Go 多 `len(roots)`；搜索结果里不会出现该节点（它的名字是绝对路径，不会命中关键词）。
 
 ## 4. 阶段 2：list / digest / changed / history(读) + watcher
 
@@ -177,7 +212,8 @@ FileType  int // 0:全部 1:仅文件夹 2:仅文件
 阶段 3: 全链路 diff 通过后，nginx 把 /filess/* 切到 19102，Go 保留 2 周做回滚点
 ```
 
-- 对拍脚本：`tools/diff_api.sh`（同一请求体打两个端口，`jq -S` 归一化后 `diff`）。
+- 对拍脚本：`rust/tools/cmp_api.py`（同一请求体打两个端口，按 path 排序后比集合与 total，
+  顺带跑分页拼接、空页怪癖、无 token 三条边界；造数脚本见同目录 `mkdata.py`）。
 - 每阶段结束把结论追加到 `docs/DECISIONS.md`（含实测数字）。
 
 ## 7. 风险与回退

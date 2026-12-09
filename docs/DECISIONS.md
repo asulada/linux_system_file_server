@@ -626,3 +626,13 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - 技术选择：不引 axum/tokio，std `TcpListener` + 现有 `pool.rs` 线程池；阶段 1 只加 `serde/serde_json/sha2/hmac/base64/serde_yaml`，阶段 2 加 `libc`，阶段 3 加 `rusqlite(bundled)`。
 - 最大的正确性风险在阶段 3：历史表语义（`main/file_history.go:26-27` 三态 reason、`:41 histFlushSilence = 3s`、`:369` 退出 flush）与 `main/file_watcher.go:1086 remove()` 的 `record` 开关耦合，属「无文档的状态机」。约束：**对拍夹具先绿，阶段 3 才开工**。
 - 口径更正（顺带记录）：`docs/DECISIONS.md` 里 `Go CSR（bench_tmp）… 8 并发吞吐 9600/s` 那一行不可复现——`bench_tmp/` 无并发代码；Go 服务端 1M 实测是 36.0 次/秒（`/opt/sfs-run/conc-csr.log`），其 9600/s 含 `CacheTTL = 5 * time.Minute` 命中路径（`main/file_index.go:22`、`:505`）。今后对比一律注明「冷查询/缓存命中」。
+
+## 2026-12-09 阶段 1 完成：sfsd 的 login/search/静态文件与 Go 对拍 117 组零差异
+
+- 交付：`rust/src/server/{mod,http,auth,cache,index,api}.rs` + `rust/src/bin/sfsd.rs`，`sfsd` 监听 19102 与 Go 的 9102 并排运行；`/filess/login`（HS256，与 Go 共用 `jwtSecret`）、`/filess/search`（含 5 分钟结果缓存）、`/static/*`、`/` 可用，其余路由明确回 `404 not implemented yet`。
+- 对拍（2 万节点样本 `/tmp/cmp/root`：40 目录 × 2 层、20000 文件，两边同一 `go.yaml`）：13 组关键词 × 3 种 `fileType` × 3 组排序 = **117 组请求，按 path 排序后的结果集合与 total 全部相同**；交叉验签双向 200；`limit=7` 逐页拼到底 = 全量（784 条，无重复）；空页两边都是 `total=0, offset=4757`；无 token 两边都是裸 401。
+- 延迟（同一台 VM，HTTP 往返含在内）：冷查询 200 次 Go **1.33ms** / Rust **0.96ms**；热查询（命中缓存）Go 1.16ms / Rust 0.93ms；`offset=4000` 深翻页两边 < 2.3ms。
+- **对拍暴露的三条 Go 查询规则**（读源码确认，`main/file_index_csr.go:481`）：① 关键词被当成**一个整 gram** 去 hash 二分，不切块也不做子串校验，而建库时按 `splitRegexp = [^\p{L}\p{Nd}]+` 切块取 1..10 字 gram —— 于是跨切块（`Q2023`、`2023_`）和 >10 字的关键词在 Go 侧**恒为 0 结果**；② 查询不转小写（建库转），`XLSX`/`D35` 恒 0；③ 多关键词里任一查不到即整次返回空。
+- 决策：`strict_keywords` 默认 `true`，在 `rust/src/server/index.rs:keyword_is_strict` 复刻上述三条，换取「同输入同输出」；`sfsd --loose` 切到「小写 + 子串」语义（能多命中，如 `Q2023`、`XLSX`），只在确定不切回 Go 时开。
+- 阶段 1 未闭合项（留给阶段 2/3）：响应 `invalid` 恒 `false`（Go 的 Invalid 由删除审计维护）；Rust 给每个 root 多建 1 个根节点，`node_count` 比 Go 多 `len(roots)`；Go 的 `sort.Slice` 不稳定，跨实现只比同键集合不比逐条顺序。
+- 工具：`rust/tools/{mkdata,cmp_api,lat}.py`（造数、集合对拍、延迟对拍）。
