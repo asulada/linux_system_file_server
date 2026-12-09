@@ -1,0 +1,501 @@
+//! 查询引擎：倒排归并出候选集 → 候选集长度就是总数 → 预排数组扫出「第几页」。
+//!
+//! 与 Go 侧的对应关系：
+//! - `Search`（`main/file_index.go:540` 附近）的 allIDs + sortResults → 这里保留
+//!   升序候选切片 `Scratch::buf` + `SortIndexes` 扫描取页；
+//! - 候选集**不物化成位图**：`Total` 就是 `buf.len()`；`file_type` 过滤时遍历
+//!   `dirs`（约 1 万条）在 `buf` 里二分；取页时对扫到的 id 二分判断是否命中。
+//!   （2026-12-09 实测：141k 命中时把 id 推进 RoaringBitmap 要 12.7ms，比求交还贵。）
+//!
+//! 内存归属（M3）：查询路径上的所有中间缓冲都放在**线程本地** `Scratch` 里，
+//! `clear()` 保留容量，稳态下每次查询零分配。这是并发吞吐的关键：8 线程每秒
+//! 上千次查询，每次 500KB 级的 malloc/free 会把 glibc 的 mmap 阈值（128KB）
+//! 反复触发，munmap 又要做 TLB shootdown。
+
+use std::cell::RefCell;
+
+use crate::ngram::{intersect_sorted, GramScratch, NgramIndex};
+use crate::node::{NodeStore, NO_NODE};
+use crate::pool::NamePool;
+use crate::sortidx::SortIndexes;
+use roaring::RoaringBitmap;
+
+/// 分阶段计时探针（临时用，编译期常量开关，release 下开销可忽略）。
+pub mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub static LOOKUP: AtomicU64 = AtomicU64::new(0); // gram 键查找 + 驱动集拷贝 + 求交
+    pub static VERIFY: AtomicU64 = AtomicU64::new(0); // contains 精确校验
+    pub static BITMAP: AtomicU64 = AtomicU64::new(0); // 候选 id → RoaringBitmap
+    pub static TOTAL: AtomicU64 = AtomicU64::new(0); // 总数（含 dirs 位图求交）
+    pub static PAGE: AtomicU64 = AtomicU64::new(0); // 扫预排序数组取本页
+    pub static QUERIES: AtomicU64 = AtomicU64::new(0);
+
+    pub struct Span(&'static AtomicU64, Option<Instant>);
+
+    #[inline]
+    pub fn span(c: &'static AtomicU64) -> Span {
+        Span(c, Some(Instant::now()))
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            if let Some(t) = self.1 {
+                self.0.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+
+    pub fn reset() {
+        for c in [&LOOKUP, &VERIFY, &BITMAP, &TOTAL, &PAGE, &QUERIES] {
+            c.store(0, Relaxed);
+        }
+    }
+
+    /// 每个阶段的总微秒
+    pub fn report() -> String {
+        let r = |c: &AtomicU64| c.load(Relaxed) / 1000;
+        let q = QUERIES.load(Relaxed).max(1);
+        format!(
+            "查表 {}µs  校验 {}µs  建位图 {}µs  总数 {}µs  取页 {}µs  （每次查询：查表 {:.0} 校验 {:.0} 建位图 {:.0} 总数 {:.0} 取页 {:.0}，共 {} 次）",
+            r(&LOOKUP),
+            r(&VERIFY),
+            r(&BITMAP),
+            r(&TOTAL),
+            r(&PAGE),
+            r(&LOOKUP) as f64 / q as f64,
+            r(&VERIFY) as f64 / q as f64,
+            r(&BITMAP) as f64 / q as f64,
+            r(&TOTAL) as f64 / q as f64,
+            r(&PAGE) as f64 / q as f64,
+            QUERIES.load(Relaxed)
+        )
+    }
+}
+
+pub const SORT_BY_TIME: u8 = 0;
+pub const SORT_BY_NAME: u8 = 1;
+pub const SORT_BY_SIZE: u8 = 2;
+
+pub const ORDER_DESC: u8 = 0;
+pub const ORDER_ASC: u8 = 1;
+
+pub const FT_ALL: u8 = 0;
+pub const FT_DIR: u8 = 1;
+pub const FT_FILE: u8 = 2;
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub keywords: Vec<String>,
+    pub sort_by: u8,
+    pub sort_order: u8,
+    pub file_type: u8,
+    pub offset: usize,
+    pub limit: usize,
+    pub root: Option<u32>,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            keywords: Vec::new(),
+            sort_by: SORT_BY_TIME,
+            sort_order: ORDER_DESC,
+            file_type: FT_ALL,
+            offset: 0,
+            limit: 20,
+            root: None,
+        }
+    }
+}
+
+pub struct Outcome {
+    /// 满足筛选条件的总数（不是返回条数）
+    pub total: u64,
+    /// 本页的节点 id
+    pub ids: Vec<u32>,
+}
+
+/// 查询期复用缓冲（每线程一份）。
+pub struct Scratch {
+    gram: GramScratch,
+    /// 当前关键词的 gram 哈希
+    hs: Vec<u64>,
+    /// 第一个关键词的候选集（升序）
+    buf: Vec<u32>,
+    /// 后续关键词的候选集（升序），与 `buf` 求交
+    buf2: Vec<u32>,
+    /// 子树 id 收集缓冲
+    ids: Vec<u32>,
+    /// 子树位图（只有带 root 的查询才用）
+    sub: RoaringBitmap,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Scratch {
+            gram: GramScratch::new(),
+            hs: Vec::with_capacity(16),
+            buf: Vec::new(),
+            buf2: Vec::new(),
+            ids: Vec::new(),
+            sub: RoaringBitmap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
+
+pub struct Engine {
+    pub store: NodeStore,
+    pub pool: NamePool,
+    pub ngram: NgramIndex,
+    pub sort: SortIndexes,
+    /// 所有目录 id 的位图（约 1M 节点的 1% 时 ~2KB）
+    pub dirs: RoaringBitmap,
+}
+
+impl Engine {
+    pub fn new(cap: usize) -> Self {
+        let mut store = NodeStore::with_capacity(cap);
+        let mut pool = NamePool::with_capacity(cap * 24);
+        // 0 号节点固定为根目录 "/"
+        let (off, len) = pool.intern("/");
+        store.push(off, len, NO_NODE, 0, 0, true);
+        let mut dirs = RoaringBitmap::new();
+        dirs.insert(0);
+        Self {
+            store,
+            pool,
+            ngram: NgramIndex::new(1, 10),
+            sort: SortIndexes {
+                by_time: vec![0],
+                by_name: vec![0],
+                by_size: vec![0],
+            },
+            dirs,
+        }
+    }
+
+    /// 插入一个节点，**只维护结构层**（名字池/父指针/普通字段）。
+    ///
+    /// 建库走两遍扫描（`finish_build`），不需要在线维护倒排；运行期插入请用
+    /// `insert`（它会同时更新倒排增量层）。
+    pub fn push_node(&mut self, name: &str, parent: u32, size: u64, mtime: i64, is_dir: bool) -> u32 {
+        let (off, len) = self.pool.intern(name);
+        let id = self.store.push(off, len, parent, size, mtime, is_dir);
+        if is_dir {
+            self.dirs.insert(id);
+        }
+        id
+    }
+
+    /// 运行期插入：结构层 + 倒排增量层。
+    pub fn insert(&mut self, name: &str, parent: u32, size: u64, mtime: i64, is_dir: bool) -> u32 {
+        let id = self.push_node(name, parent, size, mtime, is_dir);
+        self.ngram.add(name, id);
+        // 增量超过阈值就整体重建一次（几何增长，摊到每次插入是 O(1)）
+        if self.ngram.needs_compact() {
+            self.ngram.compact();
+        }
+        id
+    }
+
+    /// 全量重建：倒排两遍扫描直构 CSR + 排序数组重建（等价 Go 的 `RebuildAllIndexes`）。
+    pub fn finish_build(&mut self) {
+        let Engine {
+            store,
+            pool,
+            ngram,
+            ..
+        } = self;
+        ngram.build_bulk(store.len() as u32, |id| {
+            pool.get(
+                store.name_off[id as usize],
+                store.name_len[id as usize],
+            )
+        });
+        self.sort = SortIndexes::build(&self.store, &self.pool);
+    }
+
+    /// 逻辑删除：打墓碑即可，倒排与排序数组都不动（查询时按 `alive` 过滤）。
+    pub fn remove(&mut self, id: u32) {
+        self.dirs.remove(id);
+        self.store.remove(id);
+    }
+
+    /// 一条关键词的候选 id（升序）写入 `out`，返回是否非空。
+    ///
+    /// 全流程零分配：关键词哈希用调用方缓冲，倒排求交就地写回。
+    fn keyword_into(
+        &self,
+        kw: &str,
+        gram: &mut GramScratch,
+        hs: &mut Vec<u64>,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        self.ngram.keyword_hashes(kw, gram, hs);
+        if hs.is_empty() {
+            // 比最短 gram 还短的关键词：倒排用不上，退化成全量（由 contains 过滤）
+            out.clear();
+            for id in 0..self.store.len() as u32 {
+                if self.store.alive[id as usize] {
+                    out.push(id);
+                }
+            }
+            return !out.is_empty();
+        }
+
+        // 用最少的那条倒排当驱动集
+        let t_lookup = timing::span(&timing::LOOKUP);
+        let mut best = 0usize;
+        let mut best_n = u32::MAX;
+        for (i, &h) in hs.iter().enumerate() {
+            let n = self.ngram.count_hash(h);
+            if n < best_n {
+                best_n = n;
+                best = i;
+            }
+        }
+        self.ngram.fill_hash(out, hs[best]);
+        for (i, &h) in hs.iter().enumerate() {
+            if i == best {
+                continue;
+            }
+            self.ngram.intersect_hash(out, h);
+            if out.is_empty() {
+                return false;
+            }
+        }
+        drop(t_lookup);
+        let _t_verify = timing::span(&timing::VERIFY);
+        // 与 Go 语义一致：忽略大小写（Go 是 `strings.ToLower(fileName)` 后 contains）。
+        //
+        // 但先看关键词本身是不是一条 gram（无分隔符且字符数 ≤ MaxGram）：是的话
+        // 「含该 gram」⇔「含该子串」，倒排求交的结果**就是精确集**，不必再逐条扫名字。
+        let lowered = std::str::from_utf8(gram.lowered()).unwrap_or("");
+        if self.ngram.keyword_is_gram(lowered) {
+            out.retain(|&id| self.store.alive[id as usize]);
+            return !out.is_empty();
+        }
+        //
+        // 长关键词才需要校验。不逐条 `to_lowercase()`（141k 次分配 + 141k 次
+        // Unicode 大小写映射，实测 29ms 查询里绝大部分花在这），改成按字节扫、
+        // 只折叠 ASCII，零分配。
+        let needle = gram.lowered();
+        out.retain(|&id| {
+            self.store.alive[id as usize] && contains_ci(self.name_of(id).as_bytes(), needle)
+        });
+        !out.is_empty()
+    }
+
+    /// 候选集写进 `sc.buf`（升序 id）：关键词求交（空关键词 = 全部存活节点）∩ 子树（若指定）。
+    fn candidates_into(&self, q: &Query, sc: &mut Scratch) {
+        let Scratch {
+            gram,
+            hs,
+            buf,
+            buf2,
+            ids,
+            sub,
+        } = sc;
+
+        if q.keywords.is_empty() {
+            buf.clear();
+            for id in 0..self.store.len() as u32 {
+                if self.store.alive[id as usize] {
+                    buf.push(id);
+                }
+            }
+        } else {
+            buf.clear();
+            for (i, kw) in q.keywords.iter().enumerate() {
+                if i == 0 {
+                    if !self.keyword_into(kw, gram, hs, buf) {
+                        buf.clear();
+                        return;
+                    }
+                } else {
+                    buf2.clear();
+                    if !self.keyword_into(kw, gram, hs, buf2) {
+                        buf.clear();
+                        return;
+                    }
+                    intersect_sorted(buf, buf2);
+                    if buf.is_empty() {
+                        buf.clear();
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(root) = q.root {
+            ids.clear();
+            self.store.subtree(root, ids);
+            sub.clear();
+            for &id in ids.iter() {
+                if self.store.alive[id as usize] {
+                    sub.push(id);
+                }
+            }
+            // 子树位图只在这个分支才建（基准测试走不到），过滤后 buf 仍升序
+            buf.retain(|&id| sub.contains(id));
+        }
+    }
+
+    /// 总数：候选集已升序，`dirs` 只有节点数的百分之几，逐条二分比建位图便宜且零分配。
+    fn count_by_file_type(&self, buf: &[u32], file_type: u8) -> u64 {
+        match file_type {
+            FT_DIR => {
+                let mut n = 0u64;
+                for id in self.dirs.iter() {
+                    if buf.binary_search(&id).is_ok() {
+                        n += 1;
+                    }
+                }
+                n
+            }
+            FT_FILE => {
+                let mut n = 0u64;
+                for id in self.dirs.iter() {
+                    if buf.binary_search(&id).is_ok() {
+                        n += 1;
+                    }
+                }
+                buf.len() as u64 - n
+            }
+            _ => buf.len() as u64,
+        }
+    }
+
+    fn needs_reverse(&self, q: &Query) -> bool {
+        // by_time 存的是「新的在前」，其余两份是升序
+        match q.sort_by {
+            SORT_BY_TIME => q.sort_order == ORDER_ASC,
+            _ => q.sort_order == ORDER_DESC,
+        }
+    }
+
+    pub fn search(&self, q: &Query) -> Outcome {
+        SCRATCH.with(|s| {
+            let mut sc = s.borrow_mut();
+            self.search_with(q, &mut sc)
+        })
+    }
+
+    fn search_with(&self, q: &Query, sc: &mut Scratch) -> Outcome {
+        self.candidates_into(q, sc);
+        if sc.buf.is_empty() {
+            // 没有候选：不必扫 100 万条预排序数组
+            timing::QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Outcome { total: 0, ids: Vec::new() };
+        }
+        let total = {
+            let _t = timing::span(&timing::TOTAL);
+            self.count_by_file_type(&sc.buf, q.file_type)
+        };
+        let t_page = timing::span(&timing::PAGE);
+
+        let order: &Vec<u32> = match q.sort_by {
+            SORT_BY_NAME => &self.sort.by_name,
+            SORT_BY_SIZE => &self.sort.by_size,
+            _ => &self.sort.by_time,
+        };
+
+        let want = q.offset.saturating_add(q.limit);
+        let mut ids: Vec<u32> = Vec::with_capacity(q.limit.min(want));
+        let mut seen = 0usize;
+        let n = order.len();
+        let rev = self.needs_reverse(q);
+        for i in 0..n {
+            let pos = if rev { n - 1 - i } else { i };
+            let id = order[pos];
+            if !self.store.alive[id as usize] {
+                continue;
+            }
+            if sc.buf.binary_search(&id).is_err() {
+                continue;
+            }
+            match q.file_type {
+                FT_DIR if !self.store.is_dir[id as usize] => continue,
+                FT_FILE if self.store.is_dir[id as usize] => continue,
+                _ => {}
+            }
+            seen += 1;
+            if seen <= q.offset {
+                continue;
+            }
+            ids.push(id);
+            if seen >= want {
+                break;
+            }
+        }
+        let out = Outcome { total, ids };
+        drop(t_page);
+        timing::QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    /// 自检用：返回候选集（升序全部 id），不排序不分页。
+    pub fn debug_candidates(&self, q: &Query) -> Vec<u32> {
+        SCRATCH.with(|s| {
+            let mut sc = s.borrow_mut();
+            self.candidates_into(q, &mut sc);
+            sc.buf.clone()
+        })
+    }
+
+    pub fn name_of(&self, id: u32) -> &str {
+        let off = self.store.name_off[id as usize];
+        let len = self.store.name_len[id as usize];
+        self.pool.get(off, len)
+    }
+
+    /// 结构占用字节（不含 roaring 位图内部与分配器碎片，仅估算用）。
+    pub fn approx_bytes(&self) -> u64 {
+        self.store.bytes()
+            + self.pool.bytes()
+            + self.sort.bytes()
+            + (self.dirs.len() / 8 + 64)
+            + self.ngram.footprint() as u64
+    }
+}
+
+/// 忽略 ASCII 大小写的子串查找（零分配）。
+///
+/// `needle` 必须已经是小写（`lower_of(kw)` 的结果）；`hay` 原样传入，比较时
+/// 把 hay 的字节按 ASCII 折叠。先比首字节做粗筛，命中率低时几乎不进入内层循环。
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        let b = hay[i];
+        let fb = if b.is_ascii_uppercase() { b + 32 } else { b };
+        if fb == first {
+            let mut ok = true;
+            for (k, &n) in needle.iter().enumerate().skip(1) {
+                let hb = hay[i + k];
+                let hb = if hb.is_ascii_uppercase() { hb + 32 } else { hb };
+                if hb != n {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}

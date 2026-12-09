@@ -488,3 +488,123 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - **封顶 900MiB** 在正常查询上 +16% 墙钟、+52% 单请求 CPU，最大停顿仍只有 2.7ms（用户完全无感），但预算只剩 900−764=136MB。
 - 停顿始终不是问题（四组最大 2.7ms），问题在并发标记的 CPU 占用与 OOM 风险。roaring 基线在 1M 命中查询下曾被内核 OOM 杀掉（anon-rss 3,889,808kB），同一负载 CSR 无压力 —— 说明 1M 量级的风险点是**查询期瞬时内存**，不是索引常驻内存。
 - 结论：`GOMEMLIMIT` 应作为「防 OOM 保险」而不是「常态紧箍」，1.2–1.5GB 是合理档位；到 1M 节点后，真正需要优化的是结果集物化路径（排序/JSON 把全部命中拉进内存），而不是索引本身。
+
+## 2026-12-08 并发压测：4 核能吃满，roaring 在并发下直接打死整机
+
+8 并发 × 25 次 = 200 次查询（8 关键词 × 四种排序组合轮转），脚本 `/opt/sfs-run/conc.sh`；占用率 = 进程 CPU ÷ 墙钟，折合 4 核百分比。
+
+| 配置 | 墙钟 | 进程 CPU | 占用率 | 吞吐 | avg | p50 | p95 | max | GC 次数 | 最大停顿 | HWM |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| CSR+PFor | 5,554ms | 15,710ms | **283%（2.83 核）** | **36.0 次/秒** | 174ms | 4ms | 1,300ms | 2,346ms | 3 | 1.68ms | 2.54GB |
+| CSR+`GOMEMLIMIT=1200MiB` | 5,656ms | 16,380ms | 290% | 35.4 次/秒 | 176ms | 5ms | 1,366ms | 2,524ms | 6 | 11.40ms | 1.45GB |
+| CSR+`GOMEMLIMIT=900MiB` | 8,233ms | 24,880ms | 302% | 24.3 次/秒 | 262ms | 7ms | 2,123ms | 4,463ms | 47 | 7.09ms | 1.34GB |
+| roaring 基线 | — | — | — | **无法完成：整机失联** | — | — | — | — | — | — | — |
+
+- **roaring 组把测试机打到失联**：ping 通但 sshd 无法完成 banner 交换，等待 6 分钟无恢复，只能 `vmrun -T ws reset` 硬重启。与前面 40 次串行查询时被 OOM 杀掉（anon-rss 3,889,808kB）是同一个病：1M 量级下 roaring 版的并发能力实际为 0。
+- **CSR 在 8 并发下用掉 2.83 核、36 次/秒**，还没打满 4 核，瓶颈在单请求的串行段而非 CPU 总量。p50 只有 4ms 是 `searchCache` 命中，冷查询落在 p95≈1.3s。
+- **1.2GB 封顶在并发下依然几乎免费**：吞吐 35.4 vs 36.0（−2%）、CPU +4%、最大停顿 11.4ms（vs 1.68ms，仍在 12ms 级）。
+- **900MiB 掉得明显**：吞吐 −32%、CPU +58%、GC 47 次占 8%、p95 翻到 2.1s。活堆 764MB 时 900MB 的预算只剩 136MB，并发一挤就进 GC 抖动。
+- 结论不变但更硬：`GOMEMLIMIT` 取 1.2–1.5GB；roaring 后端不要上 1M 节点的生产环境（并发即崩），CSR 才是这条量级的可行选项。
+
+## 2026-12-08 Rust 重写设计：先只批 M0–M1，理由是部署形态而不是速度
+
+用户提出「用 Rust 重写项目怎么设计」，产出 `docs/rust重写设计.md`（模块映射、SoA/CSR/预排数组数据结构、croaring 选型、四阶段迁移、验收线、风险）。
+
+- **结论**：重写的正当理由只有三条——要跑进 512MB–1GB 容器（Go 的 CSR 稳态已 1.45GB，压到 900MiB 换来 GC 43 次、单请求 CPU +52%）、要编译期拦住「顺手写 map」的回归、要单机 500 万–1000 万节点。**「快 2 倍」不是理由**：最贵的 `sortResults`（`main/file_index.go:666`）2.6s 是 4000 万次 map 查造成的，留在 Go 里也能修。
+- **目标线**（1M 节点，对齐本轮实测）：RSS ≤750MB、建库 ≤10s、32 次冷查询 ≤3,000ms（现状 9,463ms）、最慢单次 ≤300ms（现状 853ms）、8 并发 ≥60 次/秒（现状 36.0）、p95 ≤700ms（现状 1,300ms）。
+- **关键选型**：节点 SoA（id=u32 下标，目录位从 `1<<63` 搬到 flags）、目录树 CSR（替代 `map[uint64]map[uint64]struct{}`，每关系 48B→4B）、倒排起步用 `croaring`（行为最接近已实测的 CSR+PFor）、排序走「预排数组 + 位图过滤」、HTTP 用 axum、SQLite 用 rusqlite bundled、监听用 notify。
+- **迁移**：M0 `sfs-migrate` 读 Go 快照 → M1 只读端点 + 双跑逐字节对比 → M2 写入与持久化 → M3 写端点与历史 → M4 灰度（nginx 切上游即回退）。**只批准 M0–M1（3–4 周）**，用产出的基准决定是否投 M2。
+- **未决**：对外 id 的稳定性（数组下标在 `compact()` 后会变，需 `stable_id` 映射或沿用现分配器）必须在 M1 前定案，否则改前端；`gram 表 vs postings` 各占多少内存要先用 Go 快照量出来才能定倒排选型。
+- 文档同时写明：无论是否重写，Go 侧都该做 `sortResults` 预排数组化与 `Nodes`/`TreeMap` 换 SoA+CSR——做完之后重写的收益上限会从 2× 掉到 1.2×，这恰好让「重写理由」变得干净（只剩部署形态与治理）。
+- **补充（设计细节易错点）**：「预排数组 + 位图过滤 + 凑够就停」拿不到 `Total`——`len(out)` 只有 20 条。必须改用 `hit.GetCardinality()`（O(1)）取总数；目录/文件拆分也不能遍历：目录 id 的 `IsDirMask=1<<63` 使高 16 位恒为 `0x8000`，roaring64 按高 16 位分桶，故目录集合天然是单独一桶，取该桶基数即可（现状 `main/file_index.go:574-583` 那 100 万次 map 查是纯浪费）。Rust 侧用 u32 id 时改为单维护一张 `dirs` 位图，语义等价。过滤叠加（`fileType=仅文件夹` 且目录占 1%）会把扫描放大到 2000 个元素，解法是给目录单独一份预排数组。
+- **勘误（基数不是严格 O(1)）**：`GetCardinality()` 实为遍历容器求和（`roaring.go:1010-1016`）；`arrayContainer` 是 `len(content)`、`bitmapContainer` 是维护好的 `cardinality` 字段（都是 O(1)），但 `runContainer16` 源码注释 `// have to compute it`、现场求和各段长度（O(run 数)）。对 1M 位图容器数最多 2 个（目录 id 高 32 位恒 `0x80000000`、文件恒 `0`，roaring64 按高 32 位分容器），故实测等价常数。目录数改用 `hit.AndCardinality(dirs)`（`roaring64.go:551`，无分配）——roaring64 **没有**按 key 取单个容器的公开 API，原「取该桶基数」的说法在实现上走不通。id 若为哈希值（`PathHashIdMap`）则容器数可达上万，该常数性失效。
+
+## 2026-12-09 新建 `feature/rust-index`：只做 M1 索引核心 + 对拍基准
+
+用户指令：新建分支用 Rust 实现。分支从 `feature/sqlite-mem-compact` 拉出，代码在 `rust/`（crate 名 `sfs-index`）。
+
+- **范围 = 设计文档的 M1**：只取代「建库 + 搜索」主线，**不含** HTTP/auth/SQLite/notify。理由：M1 的产出（内存/建库/查询/并发四组数字）正是「要不要投 M2」的唯一判据；全网关端口的移植在收益未验证前是纯浪费。
+- **已落地结构**（7 个模块，`rust/src/`）：`node.rs` SoA（id=u32 下标，`alive` 墓碑、`first_child/next_sibling` 邻接）= 取代 `map[uint64]*FileNode`+`TreeMap`；`pool.rs` 名字池（off/len）= 取代 `NameBytes`；`ngram.rs` gram→roaring 倒排（驱动集取最小基数求交）= 取代 `ngram_sqlite.go` 倒排；`sortidx.rs` 三份预排数组（`by_time` 降序、`by_name`/`by_size` 升序，增量插入用 `partition_point`+`Vec::insert` 保留 O(n) 真实成本）= 取代 `TimeIdx/NameIdx/SizeIdx`；`engine.rs` `search`= 位图算总数 + 预排数组扫出本页 = 取代 `Search`+`sortResults`；`gen.rs` 同分布合成树；`bench.rs` 同口径压测。
+- **改掉的两处 Go 现状**：① `Total` 走位图基数，不再物化全部结果；② `file_type` 用 `hit ∩ dirs` 算，不再遍历 100 万次 `Nodes[id].IsDir`（`main/file_index.go:574-583`）。这两条就是设计文档里「留在 Go 也能做」的部分，Rust 只是顺手做对。
+- **偏离设计文档的选型**：倒排用纯 Rust 的 `roaring` crate 而非 `croaring`。理由是 `croaring` 需要 C 工具链（`cc`/`make`）才能编，先拿可比数字；容器策略有差异（croaring 更爱 run 容器），需要精确对齐时换依赖重跑。
+- **id 语义**：u32 下标 + `alive` 墓碑，删除不回收、不复用，对齐 Go `lastID` 单调递增；**未实现** `compact()` 重排（Go 在失效 >10% 时触发）。对外 id 稳定性问题（设计文档 §4.6）仍未定案。
+- **子树筛选**：`Engine::candidates` 现在是真遍历子树收集 id 再建位图（O(子树)）；设计文档里的「DFS 先序 id + `Rank(hi)-Rank(lo-1)`」未做——因为改 id 分配顺序会破坏与 Go 的 id 对拍。
+- **未验证**：本机（Windows）与测试机都没有 Rust 工具链，代码**尚未编译**。下一步需在 VM 装 rustup + 编译 + 跑 `bench --nodes 1000000`，再与 Go 的 CSR/ roaring 两组数字并表。
+- 对拍口径、已知差异（本 crate 当前按**字节**取 2..=8 gram，而 Go 是 `MinGram=1/MaxGram=10` + `ToLower` + 按 `[^\p{L}\p{Nd}]+` 分块后按 **rune** 取窗口；无查询缓存；root 不入倒排）写在 `rust/README.md`，改代码时同步更新该文件的「差异」清单。
+
+## 2026-12-09 Rust 索引第一版实测：结构层赢 4.3×，倒排层被「每 gram 一个堆对象」拖死
+
+工具链装好后第一轮实测（VM Debian 13 / 4 核 / 7.9G，合成树 1M 节点 = 11111 目录 + 988889 文件）：
+
+- 第一版（`gram → RoaringBitmap`）：建库 `54.7s`、RSS `1944MB`（结构 70MB + 倒排 1874MB）；32 次冷查询合计 `24ms`；8×25 并发 `3463 次/秒`。
+- 对照 Go：CSR `13.2s / 1454MB`（倒排 ~1156MB）、roaring `26.9s / 2150MB`（倒排 ~1852MB）。**倒排层 Rust 与 Go roaring 几乎相同（1874 vs 1852），差异只在结构层（70 vs 298MB）**。
+- 归因：`1874MB ÷ 4.4M gram ≈ 425 字节/gram`，而内容只有 ~40 字节。4.4M 个 gram 就是 4.4M 次独立小分配（每个 bitmap 一个对象 + `HashMap` 的 `Box<[u8]>` key 各一次），分配器元数据与对齐吃掉一个数量级。**这不是语言差异，是「每 gram 一个对象」的代价。**
+- 结构层对照：`--gram-max 0`（只建结构）实测 `1.3s / 70MB`，对 Go 结构层 298MB = **4.3×**，与「结构体数组、无对象头、无 GC」的预期一致。
+
+据此重写 `rust/src/ngram.rs` 为「**CSR 基线 + 只追加增量层**」：`keys`（gram 字节拼池）+ `ent`（每 gram 16B：偏移/长度/起点/个数）+ `postings`（全部 id 拼池，每 gram 一段升序）；增量是 `HashMap<gram, Vec<u32>>`，阈值 = `max(5 万, 基线规模)` 触发整体重建（翻倍式，重建次数 O(log N)）；查询两段归并求交；删除靠结构层 `alive` 墓碑过滤，倒排只增不删。
+
+- 第二版实测：建库 `44.7s`、RSS `927MB`（倒排逻辑占用 585MB / 109M 条 posting）、查询 `4–5ms`（含 `contains` 精确校验）、并发 `432–505 次/秒`、峰值 `1831MB`。
+- 仍然慢的原因（已定位，未做完）：`109M` 条 posting 全部先落进 `HashMap<Box<[u8]>, Vec<u32>>` 再整体重建，重建时每次都要对 4.4M 个 key 排序 + 全量复制；RSS 与逻辑占用差 340MB 是 glibc 碎片（释放后不还给 OS）。**正解是 Go CSR 那套：两遍扫描（先计数、前缀和、再按游标填充），完全不要中间的 per-gram `Vec`**——预计建库降到个位数秒、峰值降到 ~600MB。
+- 口径警告：本表**不能与 Go 直接比**——合成树的 gram 分布不同（同关键词 `xlsx`：Rust 82639 vs Go 143k），且 Rust 的 `Total` 走 `contains` 精确校验。要可比必须让 Rust 读 Go 导出的同一棵树的二进制快照（未做）。
+
+## 2026-12-09 语义对齐后的 Rust 实测：内存 1.04GB（比 Go CSR 低 28%），建库/查询仍慢
+
+按「把两边切分语义统一」的要求，把 `rust/src` 的 gram 切分、大小写、词表全部对齐 Go 之后重测（同一台 VM，合成树 1M 节点 = 11111 目录 + 988889 文件）。
+
+**对齐做了什么**
+- gram 切分：`main/file_index.go:36-52` 是 `MinGram=1`、`MaxGram=10`，先 `ToLower`、按 `[^\p{L}\p{Nd}]+` 分块、块内按 **rune** 取窗口。Rust 原来是「整条字节流 × 2..=8 字节窗口」，跨 `.`/`_`/数字边界产生大量废 gram。现改为 `rust/src/ngram.rs` 的 `gram_ranges()`（分块 + 字符窗口）+ `add()` 里栈上 ASCII 折叠。
+- 大小写：Go 是 `strings.ToLower(fileName)` 后 contains；Rust 改成 `lower_of()` / `contains_ci()` 零分配字节级折叠。
+- 词表/扩展名/命名：`rust/src/gen.rs` 与 `bench_master/main.go:91-108` 完全一致（48 词 × 2..=5 个词直接拼接 + `_%05d` + 7 种扩展名），两边分布相同（RNG 不同、抽样不同）。
+
+**实测（1M 节点，全部同一棵树规模）**
+
+| 版本 | 建库 | 稳态 RSS | 峰值 | gram 数 | 倒排条目 | 查询均值/最慢 | 8 并发吞吐 |
+|---|---|---|---|---|---|---|---|
+| Go roaring（main） | 22.6s | 2150MB | – | – | ~1.58 亿 | 0.58ms | 1844/s |
+| Go CSR（bench_tmp） | 13.2s | 1454MB | – | – | 158M | 0.62/0.9ms | 9600/s |
+| Rust 旧（字节 2..8） | 44.7s | 927MB | 1831MB | 4.42M | 109M | 4–5ms | 432–505/s |
+| Rust 新（字符 1..10、对齐） | **21s** | **1040MB** | 1629MB | 5.30M | 60.0M | **2ms / 5ms** | 1035/s |
+
+**结论**
+- 内存：Rust 1040MB 是三者最低，比 Go CSR 低 28%、比 roaring 低 52%。这是「结构体数组 + 无 GC + 无对象头」的真实收益，和第一版结构层 70MB vs 298MB 的 4.3× 同源。
+- 建库：Rust 21s vs Go CSR 13.2s（慢 60%）。差距来自 6000 万次哈希表插入 + 530 万次键分配 + 末尾一次整体折叠（峰值 1.63GB）；Go 用两遍扫描（计数 → 前缀和 → 游标填充），没有哈希表也没有折叠。
+- 查询：Rust 2ms vs Go 0.6ms（慢 3×）。已做的两个优化各砍一半：① 关键词本身是一条 gram 时（`ngram.rs:keyword_is_gram`）跳过 contains 校验（141k 候选 × 名字扫描 ≈ 3ms）；② 校验从 `to_lowercase().contains()` 改成零分配字节扫描（29ms → 13ms）。剩下的是每次查询 5.3M 元素二分 + 驱动集 `Vec` 分配 + 转 RoaringBitmap。
+- 并发：1035/s vs Go 9600/s。瓶颈在每次查询分配百 KB 级临时 `Vec`，8 线程下 glibc malloc 争用。
+- 关键词总量现在可对：`xlsx` 141677（期望 988889/7=141270）、`合同` 70097、`报告` 70149，与 Go 同分布树的抽样差异 <1%。
+
+**下一步（按收益排序）**：① 倒排改两遍扫描，去掉 delta 哈希表与折叠 → 建库进个位数秒、峰值降到 ~700MB；② 查询免中间 `Vec`（直接对 RoaringBitmap 求交、复用缓冲）→ 追平 0.6ms 档；③ 二进制快照对拍（Go 导出 `SFSIDX01`，Rust `--tree` 读入）→ 逐关键词 `total` 全等，把「分布相同」升级成「同一棵树」。
+
+## 2026-12-09 两遍扫描 + 查询零分配落地：Rust 建库 9.3s / 内存 391MB / 并发 1650 次每秒
+
+按「都做下」做完上一轮列的两项优化（分支 `feature/rust-index`）。
+
+**改动**
+1. `rust/src/ngram.rs`：键从 `Box<[u8]>` 换成 64 位 FxHash（`gram_hash()`），表项从 32B 的 `{off,len,start,count}` 压成 8B 的 `Ent{start,count}`；`build_bulk()` 走两遍扫描——第一遍只数（`FxMap<u64,u32>`），第二遍排序键 + 前缀和 + `vec![0u32; total]` + 游标回填，同名字内重复 gram 用「与前一条相同则跳过」去重；`compact()`、`delta`、`rebuild()` 全部删除。
+2. `rust/src/engine.rs`：新增线程本地 `Scratch`（`thread_local! RefCell`），查询全程复用 `Vec` 缓冲；`fill_bitmap` 用 `clear()+push()`（RoaringBitmap 容量复用，不重新分配）；`keyword_into()` 把中间 id 集合直接写进 `out`，不再返回 `Vec`；`file_type` 计数改成「遍历 dirs 位图 + `hit.contains()`」，避免遍历 100 万节点。
+3. `rust/src/gen.rs`：建库期 `insert()` 换成只维护结构层的 `push_node()`。
+
+**实测（1M 节点，同一台 VM）**
+
+| 指标 | 上一版 Rust | 现在 | Go CSR（参照） |
+|---|---|---|---|
+| 建库 | 21.0s | **9.28s** | 13.2s |
+| 建库后 RSS | 1040MB | **391MB** | 1454MB |
+| 峰值 RSS | 1629MB | **536MB** | – |
+| 32 次冷查询 | 77ms | **75ms**（均值 2ms、最慢 10ms） | 9463ms（含中文 toLower 开销） |
+| 8 并发吞吐 | 1035/s | **1650/s** | 9600/s |
+
+- 内存比设计文档推算的 473MB 还低：哈希键 42MB（5.3M×8B）+ 表项 42MB（5.3M×8B）+ 倒排 240MB（5996 万×4B）= 324MB，加结构层 67MB 结构与 `alive`/`type`/`size` 共 403MB，实测 391MB（分配器按 4KB 页计把零头舍掉了）。
+- **查询总量用暴力扫描逐项验过**：新增 `sfs-index check` 子命令，对全部存活名字做 `to_lowercase().contains()` 暴力计数，与索引 `total` 比：`部` 70451=70451、`合同` 70097=70097、`xlsx` 141677=141677、`2021` 299=299，全等。两遍扫描的去重逻辑没丢条目。
+- 修了一个真 bug：`keyword_hashes` 复用 `GramScratch.ranges` 却没 `clear()`，上一关键词的窗口区间残留在下一关键词上，`xlsx`(4 字节) 之后查 `合同`(6 字节) 直接 panic `range end index 6 out of range for slice of length 4`。
+- 剩余差距：查询 2ms vs Go 0.6ms，主要差在 5.3M 元素二分（每次 8 条 gram）+ 驱动集取 id（比 Go 的「16B 表项 + 字节池」多一次跳转）；并发 1650 vs 9600，差在每次查询仍要过一次 `Vec` 拷贝和三个临时位图构造。
+
+---
+
+## 2026-12-09 查询路径去掉中间位图 + 修重复 gram 计数：Rust 8.8s / 384MB / 5401 次每秒
+
+- 背景：分阶段探针（`rust/src/engine.rs` 的 `pub mod timing`）显示 141,677 命中的 `xlsx` 查询里，查表 5150µs、**建位图 12734µs**、取页 30µs——最大开销是把候选 id 逐条 `push` 进 RoaringBitmap，而这步只为算 `Total` 和目录过滤。
+- 改法：`Scratch` 删掉 `hit` 位图（保留 `sub` 仅 root 过滤用）；`count_by_file_type` 改成遍历 `self.dirs` 在升序候选里 `binary_search`；`search_with` 加空候选短路，取页成员判断 改 `binary_search` 判否；root 过滤改 `buf.retain(|&id| sub.contains(id))`。
+- 顺带修掉一个真 bug（`check` 子命令暴露的）：`build_bulk` 第一遍按「出现次数」计数，第二遍却用「与前一次写入相同 id 就跳过」去重（如 `合同合同` 这种同名重复 gram），块尾留下未写的 0 槽，导致 `部` 的候选 72545 vs 暴力 70451（假阳性 2094 全是 id=0、漏掉 174）。修法：第二遍改用 `last[gram]=id` 数组判重（O(1)），第三遍按 `cursor-start` 压掉块尾空槽并改 `ent.count`，`postings.truncate` 后 `shrink_to_fit`；增量 `add` 也改成先把同名字的 hash `sort+dedup` 再入 delta。
+- **实测（1M 节点、同一台 VM）**：建库 **8.82s**、建库后 RSS **384MB**、峰值 557MB、倒排 **5777 万**条（去重后少 218 万）、32 次冷查询 **25ms**（均值 0ms、最慢 4ms）、8 并发 **5400.6 次/秒**、查询后 RSS 388MB。
+- **正确性**：`sfs-index check` 暴力扫描 vs 索引 `total` 全等 —— 部 70451、合同 70097、xlsx 141677、2021 299，假阳性 0、漏掉 0。
+- 结论：Go CSR 的查询之所以快，是因为它压根不建位图、纯归并比较；现在这条路径与它同构，差距只剩「5.3M 键二分」与「16B 表项一次跳转」。

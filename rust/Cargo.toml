@@ -1,0 +1,14 @@
+[package]
+name = "sfs-index"
+version = "0.1.0"
+edition = "2021"
+description = "system_file_server 索引/搜索核心的 Rust 实现（M1 只读对拍）"
+
+[dependencies]
+roaring = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

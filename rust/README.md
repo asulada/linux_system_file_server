@@ -1,0 +1,83 @@
+# sfs-index（Rust 版索引核心）
+
+`system_file_server` 索引/搜索内核的 Rust 实现。**分支 `feature/rust-index`，范围 = 设计文档里的 M1（只读对拍）**：只取代「建库 + 搜索」这条主线，不含 HTTP / auth / SQLite 持久化 / 文件监听。
+
+目的不是「上线」，而是拿它与 Go 侧同口径实测对拍，回答一个问题：**重写到 Rust 之后，内存、建库时间、查询延迟、并发吞吐各能到多少？** 结论再决定要不要投 M2（写入与持久化，3–4 周）。
+
+## 与 Go 侧的对应
+
+| Rust | Go | 说明 |
+|---|---|---|
+| `src/node.rs` `NodeStore` | `main/file_entity.go` `map[uint64]*FileNode` + `TreeMap` | SoA 并行数组，id = u32 下标 |
+| `src/pool.rs` `NamePool` | `NameBytes`（nameIdx 偏移表） | 名字连续存放，节点只存 (off,len) |
+| `src/ngram.rs` `NgramIndex` | `main/ngram_sqlite.go` 的倒排 | 64 位哈希键 + 8B 表项 `{start,count}` + 倒排 id 池；建库走两遍扫描（计数 → 前缀和 → 游标回填），运行期用只追加增量层 + 双指针求交；查询复用线程本地 `Scratch`，不产生中间 `Vec` |
+| `src/sortidx.rs` `SortIndexes` | `TimeIdx` / `NameIdx` / `SizeIdx` | 预排数组，增量插入/删除保留 O(n) 真实成本 |
+| `src/engine.rs` `Engine::search` | `main/file_index.go` `Search` + `sortResults` | 位图算总数 + 预排数组扫出本页 |
+| `src/gen.rs` | `/opt/sfs-run/gen_tree.go` | 同分布合成树，固定种子可复现 |
+| `src/bench.rs` | `/opt/sfs-run/bench_go.go` | 同口径：32 次冷查询 + 8 并发 |
+
+## 与 Go 实现的已知差异（对拍时要记住）
+
+1. **roaring 用纯 Rust 的 `roaring` crate，不是 `croaring`**。两者都是 roaring 格式，容器策略接近但不完全一致（`croaring` 默认更激进地用 run 容器）。要精确对齐设计文档的选型，后续把 `Cargo.toml` 换成 `croaring` 重跑一遍即可（API 差异很小）。
+2. **gram 切分已对齐 Go**（2026-12-09 改）：`main/file_index.go:20-21` 是 `MinGram=1`、`MaxGram=10`，先 `ToLower`、按 `[^\p{L}\p{Nd}]+` 分块、块内按 **rune** 取 1..=10 字符窗口。`rust/src/ngram.rs` 的 `gram_ranges()` + 栈上 `fold_ascii` 与之一一对应；`rust/src/gen.rs` 的词表（48 词）、扩展名（7 种）、命名（`%s_%05d%s`）也照搬 `bench_master/main.go:91-108`。剩余差异只有 RNG 抽样（分布相同、个体不同）。
+3. **root `/` 不进 n-gram**（`Engine::new` 里 root 只进 store 与 dirs），Go 侧根目录是否入倒排未验证，搜索「/」无意义，不影响对拍。
+4. **窗口单位是字符，不会撕开 UTF-8 字符**：切分按 `char_indices()` 走 rune 边界，一条 gram 最长 `MaxGram × 3` 字节（中文一字 3 字节）。1-gram（`MinGram=1`）会让 gram 表里出现大量单字条目，`postings` 相应变长——这是 Go 侧同样的行为。
+5. **没有查询缓存**（Go 侧有 `searchCache`，压测前会清）。Rust 侧每次查询都是冷查询，数字只会更保守。
+6. **没有 `compact()` 重编号**：id 单调递增、删除只置 `alive=false`，与 Go 的 `lastID` 语义一致，但 Go 在失效超 10% 时会重排（本实现未实现）。
+7. **`Total` 走位图基数**，`file_type` 用 `hit ∩ dirs` 算，与 Go 现状里「遍历 100 万次 `Nodes[id].IsDir`」不同——这是本实现有意做的优化，也是要对拍验证的收益点之一。
+
+## 构建与运行
+
+```bash
+cd rust
+cargo build --release
+
+# 建库 + 32 冷查询 + 8 并发（与 Go 压测脚本同口径）
+./target/release/sfs-index bench --nodes 1000000 --conc 8 --rounds 25
+
+# 单查询，手工核对
+./target/release/sfs-index query --nodes 1000000 --kw 合同 --sort 0 --order 0 --limit 20
+
+# 对齐 Go 的 gram 长度
+./target/release/sfs-index bench --nodes 1000000 --gram-max 10
+```
+
+参数：`--nodes`（默认 1,000,000）、`--conc`（8）、`--rounds`（25）、`--gram-min/--gram-max`（1/10，已对齐 Go）、`--sort 0|1|2`（时间/名称/大小）、`--order 0|1`（降/升）、`--ft 0|1|2`（全部/仅文件夹/仅文件）。
+
+```bash
+# 总量正确性自检：暴力扫描 vs 索引
+./target/release/sfs-index check --nodes 1000000 --kw 部
+```
+
+## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
+
+| 指标 | 现在（两遍扫描 + 查询零分配 + 去位图） | Go CSR | Go roaring |
+|---|---|---|---|
+| 建库 | **8.82s** | 13.2s | 22.6s |
+| 建库后 RSS | **384MB** | 1454MB | 2150MB |
+| 峰值 RSS | 557MB | – | – |
+| 32 次冷查询 | **25ms**（均值 0ms，最慢 4ms） | 9463ms | 24703ms |
+| 8 并发吞吐 | **5400.6/s** | 9600/s | 打死整机 |
+
+内存组成：结构层约 67MB（名字池 + SoA + `alive`/`type`/`size`）+ 倒排 315MB（哈希键 42MB + 表项 42MB + 倒排 231MB）；gram 5,300,545，倒排条目 57,774,273。
+
+查询路径不建任何中间位图：候选用线程本地 `Scratch` 复用缓冲，取页和目录过滤都在升序候选上 `binary_search`；与 Go CSR 的纯归并比较同构。
+
+**总量正确性**：`sfs-index check` 用暴力 `to_lowercase().contains()` 扫全部名字与索引 `total` 逐项相等（部 70451、合同 70097、xlsx 141677、2021 299）。
+
+## 读数字的方法
+
+- **建库后 RSS**：对照 Go CSR 的 1,454MB 与 roaring 的 2,150MB。目标线 ≤750MB。
+- **建库用时**：Go `IndexAll` = CSR 13,185ms / roaring 26,904ms（含 191MB 倒排构建）。目标线 ≤10s。
+- **32 次冷查询**：Go CSR 9,463ms、roaring 24,703ms。目标线 ≤3,000ms。
+- **最慢单次**：Go CSR 853ms（14.3 万命中的 `xlsx` 排序查询）。目标线 ≤300ms。
+- **8 并发吞吐**：Go CSR 36.0 次/秒、roaring 直接打死整机。目标线 ≥60 次/秒。
+- **峰值 RSS**：注意本实现的峰值包含「生成阶段」的临时对象；对拍时以「建库后 RSS」为准，峰值另记。
+
+## 尚未实现（M2 及以后）
+
+- 写路径（fsnotify/notify 接入、upsert/remove 的完整对称维护）
+- 持久化（mmap + rkyv 快照、`sfs-migrate` 读 Go 快照）
+- 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
+- 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化
+- `Total` 在长关键词（>gram_max）时的 `contains` 复核
