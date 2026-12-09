@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::auth;
 use super::index::Service;
+use super::tree::{self, QueryError};
 
 /// 统一封套：`{status, message, data?}`。
 pub fn envelope(status: i64, message: &str, data: Option<Value>) -> Value {
@@ -67,6 +68,13 @@ pub fn search(svc: &Service, body: &Value) -> Value {
     let offset = g("offset", 0).max(0) as usize;
     let limit = g("limit", 0).max(0) as usize;
 
+    // 空关键词：Go 侧倒排查不到任何 gram，返回 0 条（`main/file_index_csr.go:481` 查空即空）。
+    // 这里必须显式短路——引擎的 `candidates_into` 对空条件返回的是**全部节点**，
+    // 那是给基准/内部用的语义，不能漏到接口上。
+    if keys.is_empty() {
+        return ok("", Some(json!({ "results": [], "offset": 0, "total": 0 })));
+    }
+
     let page = svc.search(&keys, sort_by, sort_order, file_type, offset, limit);
 
     let e = match svc.engine.read() {
@@ -108,4 +116,159 @@ pub fn search(svc: &Service, body: &Value) -> Value {
             "total": out_total,
         })),
     )
+}
+
+// ---------------------------------------------------------------- 阶段 2
+
+fn g<'a>(body: &'a Value, k: &str) -> Option<&'a Value> {
+    body.get(k).filter(|v| !v.is_null())
+}
+
+fn gi(body: &Value, k: &str, d: i64) -> i64 {
+    body.get(k).and_then(|v| v.as_i64()).unwrap_or(d)
+}
+
+fn gb(body: &Value, k: &str) -> Option<bool> {
+    body.get(k).and_then(|v| v.as_bool())
+}
+
+fn lock<'a>(svc: &'a Service) -> std::sync::RwLockReadGuard<'a, crate::engine::Engine> {
+    match svc.engine.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// `/filess/list`：`main/file_tree.go` 的 `ListDir`。
+pub fn list(svc: &Service, body: &Value) -> Result<Value, QueryError> {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let e = lock(svc);
+    let out = tree::list_dir(
+        &e,
+        path,
+        gb(body, "recursive"),
+        gb(body, "onlyDirs").unwrap_or(false),
+        gb(body, "onlyFiles").unwrap_or(false),
+        gi(body, "sortBy", 0),
+        gi(body, "sortOrder", 0),
+        gi(body, "offset", 0),
+        gi(body, "limit", 0),
+    )?;
+    let mut items = Vec::with_capacity(out.items.len());
+    for it in &out.items {
+        items.push(json!({
+            "id": it.id,
+            "name": it.name,
+            "path": it.path,
+            "size": it.size,
+            "modTime": it.mtime,
+            "modTimeText": tree::format_unix_text(it.mtime),
+            "isDir": it.is_dir,
+            // 虚拟节点（/filess/create 造出来的名字）由阶段 3 的写路径维护
+            "invalid": false,
+        }));
+    }
+    Ok(ok(
+        "",
+        Some(json!({
+            "path": out.path,
+            "isDir": out.is_dir,
+            "recursive": out.recursive,
+            "count": out.count,
+            "offset": out.offset,
+            "limit": out.limit,
+            "returned": out.items.len(),
+            "hasMore": out.offset + out.items.len() < out.count,
+            "truncated": out.truncated,
+            "scanned": out.scanned,
+            "elapsedMs": out.elapsed_ms,
+            "items": items,
+        })),
+    ))
+}
+
+/// `/filess/digest`：`main/file_tree.go` 的 `DigestDir`。
+pub fn digest(svc: &Service, body: &Value) -> Result<Value, QueryError> {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let e = lock(svc);
+    let out = tree::digest_dir(&e, path, gb(body, "recursive"), gb(body, "includeDirs"))?;
+    Ok(ok(
+        "",
+        Some(json!({
+            "path": out.path,
+            "hash": out.hash,
+            "structHash": out.struct_hash,
+            "recursive": out.recursive,
+            "includeDirs": out.include_dirs,
+            "count": out.count,
+            "fileCount": out.file_count,
+            "dirCount": out.dir_count,
+            "totalSize": out.total_size,
+            "latestModTime": out.latest_mod_time,
+            "latestText": if out.latest_mod_time > 0 {
+                tree::format_unix_text(out.latest_mod_time)
+            } else {
+                String::new()
+            },
+            "scanned": out.scanned,
+            "elapsedMs": out.elapsed_ms,
+        })),
+    ))
+}
+
+/// `/filess/changed`：`main/file_change.go` 的 `QueryChange`。
+pub fn changed(svc: &Service, body: &Value) -> Result<Value, QueryError> {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let e = lock(svc);
+    let out = tree::query_change(
+        &e,
+        path,
+        g(body, "start"),
+        g(body, "end"),
+        gb(body, "recursive"),
+        gb(body, "includeDirs").unwrap_or(false),
+        gi(body, "limit", 0),
+        gi(body, "beforeModTime", 0),
+        body.get("beforeId").and_then(|v| v.as_u64()).unwrap_or(0),
+    )?;
+    let mut files = Vec::with_capacity(out.files.len());
+    for (id, name, p, size, mt, is_dir) in &out.files {
+        files.push(json!({
+            "id": id,
+            "name": name,
+            "path": p,
+            "size": size,
+            "modTime": mt,
+            "modTimeText": tree::format_unix_text(*mt),
+            "isDir": is_dir,
+        }));
+    }
+    Ok(ok(
+        "",
+        Some(json!({
+            "path": out.path,
+            "start": out.start,
+            "startSet": out.start_set,
+            "startText": if out.start_set { tree::format_unix_text(out.start) } else { String::new() },
+            "end": out.end,
+            "endSet": out.end_set,
+            "endText": tree::format_unix_text(out.end),
+            "changed": out.changed,
+            "count": out.count,
+            "returned": files.len(),
+            "truncated": out.truncated,
+            "hasMore": out.has_more,
+            "nextModTime": out.next_mod_time,
+            "nextId": out.next_id,
+            "latestModTime": out.latest_mod_time,
+            "latestText": if out.latest_mod_time > 0 {
+                tree::format_unix_text(out.latest_mod_time)
+            } else {
+                String::new()
+            },
+            "scanned": out.scanned,
+            "elapsedMs": out.elapsed_ms,
+            "files": files,
+        })),
+    ))
 }

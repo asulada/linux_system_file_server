@@ -162,6 +162,8 @@ pub struct Engine {
     pub sort: SortIndexes,
     /// 所有目录 id 的位图（约 1M 节点的 1% 时 ~2KB）
     pub dirs: RoaringBitmap,
+    /// 目录累计大小是否已经卷算过（`finish_build` 幂等用）
+    pub sizes_rolled: bool,
 }
 
 impl Engine {
@@ -183,6 +185,7 @@ impl Engine {
                 by_size: vec![0],
             },
             dirs,
+            sizes_rolled: false,
         }
     }
 
@@ -212,6 +215,24 @@ impl Engine {
 
     /// 全量重建：倒排两遍扫描直构 CSR + 排序数组重建（等价 Go 的 `RebuildAllIndexes`）。
     pub fn finish_build(&mut self) {
+        // 目录大小 = 子树累计字节（Go 侧由 `UpsertParentSize` 增量维护）。
+        // 倒序一遍即可：子节点 id 一定大于父节点 id，轮到某个目录时它已经吸收完子孙。
+        if !self.sizes_rolled {
+            let NodeStore {
+                size,
+                parent,
+                ..
+            } = &mut self.store;
+            for id in (1..size.len()).rev() {
+                let p = parent[id];
+                if p != NO_NODE {
+                    let v = size[id];
+                    size[p as usize] += v;
+                }
+            }
+            self.sizes_rolled = true;
+        }
+
         let Engine {
             store,
             pool,
@@ -231,6 +252,86 @@ impl Engine {
     pub fn remove(&mut self, id: u32) {
         self.dirs.remove(id);
         self.store.remove(id);
+    }
+
+    /// 结构变过（增量增删）后重排三份排序数组。1M 条约 140ms，只在需要时调。
+    pub fn rebuild_sort_arrays(&mut self) {
+        self.sort = SortIndexes::build(&self.store, &self.pool);
+    }
+
+    /// 把 `start` 之后新插入的那棵子树的目录大小卷算出来（子节点 id 一定大于父节点）。
+    /// 增量插入时用：`push_node` 只看单个节点，目录的累计字节得事后补。
+    pub fn roll_subtree_sizes(&mut self, start: u32) {
+        let n = self.store.len();
+        for id in (start as usize..n).rev() {
+            let p = self.store.parent[id];
+            if p != NO_NODE && p >= start {
+                let v = self.store.size[id];
+                self.store.size[p as usize] += v;
+            }
+        }
+    }
+
+    /// 按名字找直系子节点（走 `first_child`/`next_sibling` 链表，不建 path→id 表）。
+    pub fn find_child(&self, parent: u32, name: &str) -> Option<u32> {
+        let mut c = self.store.first_child[parent as usize];
+        while c != NO_NODE {
+            if self.store.alive[c as usize] && self.name_of(c) == name {
+                return Some(c);
+            }
+            c = self.store.next_sibling[c as usize];
+        }
+        None
+    }
+
+    /// 把字节增量加到 `id` 的所有祖先目录上（目录大小 = 子树累计）。
+    pub fn ancestors_add(&mut self, id: u32, delta: i64) {
+        let mut cur = self.store.parent[id as usize];
+        while cur != NO_NODE {
+            let v = self.store.size[cur as usize] as i64 + delta;
+            self.store.size[cur as usize] = v.max(0) as u64;
+            cur = self.store.parent[cur as usize];
+        }
+    }
+
+    /// 更新一个已存在节点的 size/mtime（结构不变）。目录的 size 是累计值，
+    /// 只由子孙的变化带着走，这里不直接改写。
+    pub fn touch(&mut self, id: u32, size: u64, mtime: i64) {
+        if !self.store.is_dir[id as usize] {
+            let old = self.store.size[id as usize];
+            self.store.size[id as usize] = size;
+            if size != old {
+                self.ancestors_add(id, size as i64 - old as i64);
+            }
+        }
+        self.store.mtime[id as usize] = mtime;
+    }
+
+    /// 删除整棵子树：逐个打墓碑，并把子树字节数从祖先里扣掉。返回删掉的节点数。
+    pub fn remove_subtree(&mut self, id: u32) -> usize {
+        let mut stack = vec![id];
+        let mut total_bytes = 0i64;
+        let mut n = 0usize;
+        while let Some(cur) = stack.pop() {
+            // 已经被删过的（同一批里父目录先被删、子项又被单独对账到）不再重复扣字节
+            if !self.store.alive[cur as usize] {
+                continue;
+            }
+            n += 1;
+            if !self.store.is_dir[cur as usize] {
+                total_bytes += self.store.size[cur as usize] as i64;
+            }
+            let mut c = self.store.first_child[cur as usize];
+            while c != NO_NODE {
+                stack.push(c);
+                c = self.store.next_sibling[c as usize];
+            }
+            self.remove(cur);
+        }
+        if total_bytes != 0 {
+            self.ancestors_add(id, -total_bytes);
+        }
+        n
     }
 
     /// 一条关键词的候选 id（升序）写入 `out`，返回是否非空。

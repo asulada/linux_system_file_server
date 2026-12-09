@@ -72,6 +72,26 @@ python3 tools/cmp_api.py    # 117 组请求比集合与 total + 分页拼接 + �
 python3 tools/lat.py        # 冷/热查询与深翻页延迟对比
 ```
 
+### HTTP 服务 `sfsd`（阶段 2：list / digest / changed / 增量监听）
+
+```bash
+# 默认就带 inotify 增量（500ms 防抖），关掉：--no-watch
+./target/release/sfsd -c go.yaml -l 0.0.0.0:19102 --no-watch
+```
+
+新增路由 `/filess/list`、`/filess/digest`、`/filess/changed`，请求体与响应字段逐一对齐 Go（`main/file_tree.go` 的 `ListDir`/`DigestDir`、`main/file_change.go` 的 `QueryChange`）。游标字段 Go 侧是 `offset + 末条下标` 的裸整数，这里照样透传，不做游标化改造。
+
+增量不是「逐事件改一个节点」，而是**按目录对账**：inotify 只用来标记脏目录，防抖窗口到期后对每个脏目录 `read_dir` 一次，与索引里的直系子项比一遍。理由与实测见 `docs/DECISIONS.md` 的「2026-12-09 阶段 2」条目——一句话：事件本身不携带目录最终状态，逐事件维护在「删整棵树」「目录搬家」上必然要靠猜。
+
+对拍工具（硬编码 `127.0.0.1:9102` / `19102` 与 `/tmp/cmp`）：
+
+```bash
+python3 gen_corpus.py       # 重建确定性语料（10883 节点，mtime 逐条唯一）
+python3 cmp2.py             # list/digest/changed 全矩阵 + 游标翻页（与 Go 比）
+python3 watch_test.py       # 10 步真实文件操作后比 list 集合
+bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
+```
+
 契约细节、契约偏差、阶段划分见 `docs/rust服务层设计.md`。
 
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
@@ -99,9 +119,9 @@ python3 tools/lat.py        # 冷/热查询与深翻页延迟对比
 - **8 并发吞吐**：Go CSR 36.0 次/秒、roaring 直接打死整机。目标线 ≥60 次/秒。
 - **峰值 RSS**：注意本实现的峰值包含「生成阶段」的临时对象；对拍时以「建库后 RSS」为准，峰值另记。
 
-## 尚未实现（M2 及以后）
+## 尚未实现（阶段 3 及以后）
 
-- 写路径（fsnotify/notify 接入、upsert/remove 的完整对称维护）
+- 写路径接口（`/filess/create`、`upload`、`mkdir`、`rename`、`delete`、`recycle`）与历史表三态、回收站、SQLite 持久化
 - 持久化（mmap + rkyv 快照、`sfs-migrate` 读 Go 快照）
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化

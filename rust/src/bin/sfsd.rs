@@ -60,11 +60,17 @@ fn main() {
         }
     }
 
+    // 配置文件不存在时按默认值走（Go 的 LoadConfig 也是「文件不存在就用默认」），
+    // 只有显式 `-c` 指定了路径却读不出来才算错。
     let mut cfg = match Config::load(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
-            exit(1);
+            if std::path::Path::new(&cfg_path).exists() {
+                eprintln!("{e}");
+                exit(1);
+            }
+            eprintln!("[sfsd] 未找到 {cfg_path}，使用默认配置");
+            Config { ..Default::default() }
         }
     };
     if let Some(l) = listen {

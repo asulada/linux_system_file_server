@@ -18,13 +18,31 @@ use crate::engine::{Engine, Query, SORT_BY_NAME, SORT_BY_SIZE, SORT_BY_TIME};
 use crate::node::NO_NODE;
 
 use super::cache::SearchCache;
+use super::tree;
 
 pub struct Service {
     pub engine: RwLock<Engine>,
     pub cache: SearchCache,
     pub roots: Vec<String>,
+    /// 排除后缀（建库与增量对账共用，例如 `.sfs-tmp`）
+    pub exclude: Vec<String>,
+    /// 搜索结果缓存 TTL（`rebuild_all` 重建 Service 时要带上）
+    pub ttl: std::time::Duration,
+    /// 结构变过、排序数组待重排（下次 `search` 前补；`list` 走即时比较器，不受影响）
+    pub sort_dirty: std::sync::atomic::AtomicBool,
     /// 严格对齐 Go 的关键词规则（见 `keyword_is_strict`）
     pub strict: bool,
+}
+
+/// 一次增量对账的结果（打日志用）
+#[derive(Default)]
+pub struct ReconcileStats {
+    pub dirs: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub touched: usize,
+    pub changed: usize,
+    pub elapsed_ms: f64,
 }
 
 /// Go 侧能命中的关键词形态：非空、1..=10 个字符、全部是字母或十进制数字、
@@ -65,6 +83,9 @@ impl Service {
             engine: RwLock::new(engine),
             cache: SearchCache::new(cache_ttl),
             roots: roots.to_vec(),
+            exclude: exclude_suffix.to_vec(),
+            ttl: cache_ttl,
+            sort_dirty: std::sync::atomic::AtomicBool::new(false),
             strict: true,
         })
     }
@@ -122,6 +143,8 @@ impl Service {
         offset: usize,
         limit: usize,
     ) -> SearchPage {
+        // 结构变过（增量建/删）→ 先把排序数组重排一遍，否则按名称/大小/时间键会读到旧序
+        self.ensure_sorted();
         // Go 的 CSR 查询把整个关键词当成**一个 gram** 去 hash 二分（`main/file_index_csr.go:481`），
         // 所以：含非字母数字、含大写 ASCII、超过 10 个字的关键词在 Go 侧必然 0 结果。
         // 严格模式下复刻这个行为，保证同输入同输出；`--loose` 关掉它换「子串+小写」语义。
@@ -141,6 +164,191 @@ impl Service {
         };
         let (total, page) = paginate(&cached.dirs, &cached.files, file_type, offset, limit);
         SearchPage { ids: page, total }
+    }
+
+    /// 增量对账：把 `dirs` 里的每个目录，与磁盘上的直系子项比一遍——缺的补、多的删、
+    /// size/mtime 变了的改。见 `watch.rs` 顶部的设计说明。
+    ///
+    /// 只在监听线程里调用（同一时刻只有一个写者），不阻塞读查询以外的操作。
+    pub fn reconcile(&self, dirs: &[String]) -> ReconcileStats {
+        let begin = std::time::Instant::now();
+        let mut st = ReconcileStats {
+            dirs: dirs.len(),
+            ..Default::default()
+        };
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        for d in dirs {
+            let p = tree::clean_path(d);
+            let dir_id = match tree::resolve(&e, &p) {
+                Some(id) => id,
+                // 目录本身不在索引里：它的父目录也在脏列表里，会在那一轮补上
+                None => continue,
+            };
+            if !e.store.is_dir[dir_id as usize] {
+                continue;
+            }
+
+            let rd = std::fs::read_dir(&p);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            match rd {
+                Ok(rd) => {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if self.exclude.iter().any(|s| name.ends_with(s.as_str())) {
+                            continue;
+                        }
+                        let full = if p.ends_with('/') {
+                            format!("{p}{name}")
+                        } else {
+                            format!("{p}/{name}")
+                        };
+                        let meta = match std::fs::metadata(&full) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        let is_dir = meta.is_dir();
+                        let size = if is_dir { 0 } else { meta.len() };
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|x| x.as_secs() as i64)
+                            .unwrap_or(0);
+                        seen.insert(name.clone());
+
+                        match e.find_child(dir_id, &name) {
+                            None => {
+                                let id = e.insert(&name, dir_id, size, mtime, is_dir);
+                                if is_dir {
+                                    // 搬进来/新建的目录可能自带内容，立刻补扫
+                                    let _ = walk(&mut e, Path::new(&full), id, &self.exclude);
+                                    e.roll_subtree_sizes(id);
+                                    let bytes = e.store.size[id as usize] as i64;
+                                    if bytes > 0 {
+                                        e.ancestors_add(id, bytes);
+                                    }
+                                } else if size > 0 {
+                                    e.ancestors_add(id, size as i64);
+                                }
+                                st.added += 1;
+                                st.changed += 1;
+                            }
+                            Some(c) => {
+                                if e.store.is_dir[c as usize] != is_dir {
+                                    // 文件↔目录互换：整棵删掉再按新的插
+                                    e.remove_subtree(c);
+                                    let id = e.insert(&name, dir_id, size, mtime, is_dir);
+                                    if is_dir {
+                                        let _ = walk(&mut e, Path::new(&full), id, &self.exclude);
+                                        e.roll_subtree_sizes(id);
+                                        let bytes = e.store.size[id as usize] as i64;
+                                        if bytes > 0 {
+                                            e.ancestors_add(id, bytes);
+                                        }
+                                    } else if size > 0 {
+                                        e.ancestors_add(id, size as i64);
+                                    }
+                                    st.added += 1;
+                                    st.removed += 1;
+                                    st.changed += 1;
+                                } else {
+                                    let changed = e.store.mtime[c as usize] != mtime
+                                        || (!is_dir && e.store.size[c as usize] != size);
+                                    if changed {
+                                        e.touch(c, size, mtime);
+                                        st.touched += 1;
+                                        st.changed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 目录已经消失（或无权读）：整棵当删除
+                    e.remove_subtree(dir_id);
+                    st.removed += 1;
+                    st.changed += 1;
+                    continue;
+                }
+            }
+
+            // 索引里有、磁盘上没有的 → 整棵删
+            let mut stale: Vec<u32> = Vec::new();
+            let mut gone_names: Vec<String> = Vec::new();
+            {
+                let mut c = e.store.first_child[dir_id as usize];
+                while c != NO_NODE {
+                    let n = e.name_of(c);
+                    if !seen.contains(n) {
+                        gone_names.push(n.to_string());
+                        stale.push(c);
+                    }
+                    c = e.store.next_sibling[c as usize];
+                }
+            }
+            let _ = gone_names;
+            for id in stale {
+                e.remove_subtree(id);
+                st.removed += 1;
+                st.changed += 1;
+            }
+        }
+
+        if st.changed > 0 {
+            e.rebuild_sort_arrays();
+            drop(e);
+            // 任何结构/属性变化都会让缓存的 id 列表过期：直接清空最省事（重建很便宜）
+            self.cache.clear_all();
+            self.sort_dirty
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
+        st
+    }
+
+    /// 全量重建（内核事件队列溢出时用），语义等同 Go 的 rescan。
+    pub fn rebuild_all(&self, roots: &[String]) -> ReconcileStats {
+        let begin = std::time::Instant::now();
+        let mut st = ReconcileStats::default();
+        let fresh = match Service::build(roots, &self.exclude, self.ttl) {
+            Ok(s) => s,
+            Err(_) => return st,
+        };
+        let new_engine = match fresh.engine.into_inner() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        st.dirs = new_engine.store.len();
+        st.changed = 1;
+        {
+            let mut e = match self.engine.write() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            *e = new_engine;
+        }
+        self.cache.clear_all();
+        st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
+        st
+    }
+
+    /// 结构变过就把三份排序数组重排；没变就什么都不做（`swap` 保证只干一次）。
+    fn ensure_sorted(&self) {
+        if !self
+            .sort_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        e.rebuild_sort_arrays();
     }
 
     /// 未命中缓存：取候选集 → 分目录/文件两段 → 各自按排序键排（二级键 id）。
@@ -163,6 +371,10 @@ impl Service {
         let mut files = Vec::new();
         for &id in &cand {
             if id == 0 {
+                continue;
+            }
+            // 增量删除只打墓碑，倒排里还留着死 id：查询入口统一按 alive 过滤
+            if !e.store.alive[id as usize] {
                 continue;
             }
             if e.store.is_dir[id as usize] {
@@ -232,16 +444,22 @@ fn walk(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String])
         Ok(rd) => rd,
         Err(_) => return Ok(()), // 权限不足 / 竞态删除：跳过，不影响建库
     };
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => continue,
+    // 按名字字节序排序后再插入：Go 的 `filepath.Walk` 就是字典序遍历，
+    // id 顺序一致了，`sort.Slice` 里「同名同键按 id 兜底」的平局顺序才会一致。
+    let mut ents: Vec<(Vec<u8>, std::path::PathBuf)> = rd
+        .flatten()
+        .map(|ent| (ent.file_name().to_string_lossy().as_bytes().to_vec(), ent.path()))
+        .collect();
+    ents.sort();
+    for (name_bytes, path) in ents {
+        let name = match std::str::from_utf8(&name_bytes) {
+            Ok(n) => n,
+            Err(_) => continue, // 非 UTF-8 文件名：Go 那边也是逐字节处理，这里跳过
         };
         if exclude_suffix.iter().any(|s| name.ends_with(s.as_str())) {
             continue;
         }
-        let meta = match ent.metadata() {
+        let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
         };
@@ -255,8 +473,26 @@ fn walk(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String])
         let size = if is_dir { 0 } else { meta.len() };
         let id = engine.push_node(name, parent, size, mtime, is_dir);
         if is_dir {
-            walk(engine, &ent.path(), id, exclude_suffix)?;
+            walk(engine, &path, id, exclude_suffix)?;
         }
     }
     Ok(())
+}
+
+/// 子树里所有**文件**字节之和（目录节点的 size 是累计值，不重复计）。
+#[allow(dead_code)]
+fn subtree_bytes(e: &Engine, id: u32) -> i64 {
+    let mut stack = vec![id];
+    let mut n = 0i64;
+    while let Some(cur) = stack.pop() {
+        if !e.store.is_dir[cur as usize] {
+            n += e.store.size[cur as usize] as i64;
+        }
+        let mut c = e.store.first_child[cur as usize];
+        while c != NO_NODE {
+            stack.push(c);
+            c = e.store.next_sibling[c as usize];
+        }
+    }
+    n
 }

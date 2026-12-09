@@ -636,3 +636,15 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - 决策：`strict_keywords` 默认 `true`，在 `rust/src/server/index.rs:keyword_is_strict` 复刻上述三条，换取「同输入同输出」；`sfsd --loose` 切到「小写 + 子串」语义（能多命中，如 `Q2023`、`XLSX`），只在确定不切回 Go 时开。
 - 阶段 1 未闭合项（留给阶段 2/3）：响应 `invalid` 恒 `false`（Go 的 Invalid 由删除审计维护）；Rust 给每个 root 多建 1 个根节点，`node_count` 比 Go 多 `len(roots)`；Go 的 `sort.Slice` 不稳定，跨实现只比同键集合不比逐条顺序。
 - 工具：`rust/tools/{mkdata,cmp_api,lat}.py`（造数、集合对拍、延迟对拍）。
+
+## 2026-12-09 阶段 2 完成：sfsd 的 list/digest/changed + inotify 增量对账
+
+- 交付：`rust/src/server/tree.rs`（ListDir/DigestDir/QueryChange + 游标），`api.rs` 三组接口，`rust/src/server/watch.rs`（inotify 线程 + 500ms 防抖 + 按目录对账），`sfsd` 新增 `--no-watch`；配置新增 `watch`/`watchDebounceMs`。
+- 设计取舍：**不做 Go 那种逐事件插一个/删一个**，改为「脏目录 read_dir 与索引直系子项比一遍」，缺的补、多的删、size/mtime 变了的改。理由：inotify 事件本身不携带「目录当前状态」，逐事件维护在删目录树、搬目录这类场景必须靠猜；一次 readdir 拿到真相，代码与状态机都短。代价是每次对账要 readdir 整个脏目录（1M 语料单目录 260 条，可忽略）。
+- 对拍（同一份 `/tmp/cmp/root`：40 目录 × 260 文件 + 40 子目录 = 10883 节点，mtime 逐条唯一）：
+  - 静态矩阵（list 3 路径 × recursive 三态 × onlyDirs/onlyFiles 四态 × 3 排序 × 2 方向 × offset2/limit5，加边界与游标翻页、digest 9 组、changed 9 组时间 × recursive × includeDirs）→ **仅 1 处差异**：`sortBy=1,sortOrder=0,onlyDirs,recursive` 时 8 个同名 `子目录N` 的页内顺序。两边集合完全相同、Go 自身三次运行也一致，说明平局由各自内部 id / 不稳定排序决定，跨实现不可比。
+  - 增量 10 步（新建/改大小/重命名/跨目录搬移/新建嵌套目录/删文件/删整棵目录树/目录改名/搜索侧新建/30 个突发写与删）→ **0 失败**，每步 3s 后按集合比对 list，两边 count 与条目完全一致。
+- **增量后不要再拿 Go 当基准**（实测）：Go 在增量场景会与磁盘脱节——`/tmp/cmp/root` 的 40 个目录字节数在删改后比磁盘少 26527；目录被删后重建，Go 仍按旧类型/旧排序数组返回（`子目录0` 被排到 146 位，按名的正确位置是第 2）。Rust 侧全部跟随磁盘真实状态（`os.walk` 逐目录核对 size/isDir 全对）。结论：**增量对拍一律以磁盘为基准**，Go 只用于「静态快照」的语义对照。
+- 已修的三个对拍缺陷（都不是 Go 的怪癖，是我们的 bug）：① 删除只打墓碑而不从结果里过滤 → list 里仍出现已删节点，所有查询入口按 `alive` 过滤；② 新建/搬入目录的累计字节为 0（`push_node` 只写单节点）→ `roll_subtree_sizes(start)` 补卷算再 `ancestors_add`；③ 同一批里父目录先被删、子项又被单独对账到 → `remove_subtree` 重复扣字节，把祖先 size 压到 0 → 进入前先查 `alive`。
+- 空关键词语义（顺带修正）：引擎内部「无条件」语义是返回全部节点（给 bench/check 用），接口层必须短路成 `total=0`，否则 `/filess/search` 传 `key=[]` 会返回全库——Go 侧是 0。
+- 工具：`rust/gen_corpus.py`（确定性造语料）、`rust/watch_test.py`（10 步增量对拍）、`rust/restart_sfsd.sh`（远端重启脚本）。三段一起构成阶段 2 的回归入口。

@@ -12,6 +12,8 @@ pub mod auth;
 pub mod cache;
 pub mod http;
 pub mod index;
+pub mod tree;
+pub mod watch;
 
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
@@ -22,10 +24,12 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use index::Service;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Config {
     #[serde(default)]
     pub roots: Vec<String>,
@@ -53,6 +57,19 @@ pub struct Config {
     /// false 时用「小写 + 子串」的宽松语义（命中更多）。
     #[serde(default = "default_strict")]
     pub strict_keywords: bool,
+    /// 是否开 inotify 增量监听（默认开；只读场景或文件系统不支持时可关）
+    #[serde(default = "default_true")]
+    pub watch: bool,
+    /// 事件合并窗口（毫秒），默认 500
+    #[serde(default = "default_debounce")]
+    pub watch_debounce_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_debounce() -> u64 {
+    500
 }
 
 fn default_strict() -> bool {
@@ -67,6 +84,26 @@ fn default_static() -> String {
 }
 fn default_threads() -> usize {
     8
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            exclude_suffix: Vec::new(),
+            account: String::new(),
+            password: String::new(),
+            jwt_secret: String::new(),
+            inner_addr: String::new(),
+            history_enabled: false,
+            listen: default_listen(),
+            static_dir: default_static(),
+            threads: default_threads(),
+            strict_keywords: default_strict(),
+            watch: default_true(),
+            watch_debounce_ms: default_debounce(),
+        }
+    }
 }
 
 impl Config {
@@ -101,6 +138,13 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
 
     let listener = TcpListener::bind(&cfg.listen)?;
     eprintln!("[sfsd] 监听 {}", cfg.listen);
+
+    if cfg.watch {
+        let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
+        if let Err(e) = watch::spawn(Arc::clone(&svc), debounce) {
+            eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
+        }
+    }
 
     let app = Arc::new(App { cfg, svc });
     let (tx, rx) = mpsc::channel::<TcpStream>();
@@ -197,12 +241,33 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
         return write_json(w, &out, keep);
     }
 
-    // 3) 静态文件
+    // 3) 目录查询：list / digest / changed（阶段 2）
+    for (route_path, handler) in [
+        ("/filess/list", api::list as fn(&Service, &Value) -> Result<Value, tree::QueryError>),
+        ("/filess/digest", api::digest),
+        ("/filess/changed", api::changed),
+    ] {
+        if method == "POST" && path == route_path {
+            if !authorized(app, req) {
+                return http::write_unauthorized(w, keep);
+            }
+            let body = match req.json() {
+                Some(v) => v,
+                None => return write_bad_request(w, keep),
+            };
+            return match handler(&app.svc, &body) {
+                Ok(v) => write_json(w, &v, keep),
+                Err(e) => write_json_status(w, e.status, &api::envelope(e.status as i64, &e.msg, None), keep),
+            };
+        }
+    }
+
+    // 4) 静态文件
     if method == "GET" && path.starts_with("/static/") {
         return serve_static(app, &path["/static/".len()..], w, keep);
     }
 
-    // 4) 首页：Go 返回 `static/index-go.html`（`main/main.go:509`）
+    // 5) 首页：Go 返回 `static/index-go.html`（`main/main.go:509`）
     if method == "GET" && (path == "/" || path == "/index.html") {
         let dir = Path::new(&app.cfg.static_dir);
         let rel = if dir.join("index-go.html").is_file() {
@@ -228,6 +293,26 @@ fn authorized(app: &App, req: &http::Request) -> bool {
 fn write_json(w: &mut TcpStream, v: &serde_json::Value, keep: bool) -> std::io::Result<()> {
     let body = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
     http::write_response(w, 200, "application/json; charset=utf-8", &body, keep)
+}
+
+fn write_json_status(
+    w: &mut TcpStream,
+    status: u16,
+    v: &serde_json::Value,
+    keep: bool,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+    http::write_response(w, status, "application/json; charset=utf-8", &body, keep)
+}
+
+fn write_bad_request(w: &mut TcpStream, keep: bool) -> std::io::Result<()> {
+    http::write_response(
+        w,
+        400,
+        "application/json",
+        api::bad_request("invalid json").to_string().as_bytes(),
+        keep,
+    )
 }
 
 /// 静态文件：拒绝 `..`，只允许配置目录下的普通文件。
