@@ -416,6 +416,40 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         }
     }
 
+    // 重建线程：inotify 溢出时监听线程只置标志，重扫盘的活在这里做。
+    // 放在监听线程里做的话，14.6s@1M 期间事件继续堆、下轮又溢出，永远追不上。
+    {
+        let weak = Arc::downgrade(&svc);
+        let spawned = std::thread::Builder::new()
+            .name("rebuild".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let s = match weak.upgrade() {
+                    Some(s) => s,
+                    None => return,
+                };
+                if !s.take_rebuild_request() {
+                    continue;
+                }
+                eprintln!("[sfsd] 开始全量重建（事件溢出兜底）");
+                match s.rebuild_blocking() {
+                    Some(ms) => {
+                        // 重建期间监听线程暂停对账，脏目录留着；这里补一轮
+                        let roots = s.roots_snapshot();
+                        let st = s.reconcile_reasoned(&roots, &std::collections::HashMap::new());
+                        eprintln!(
+                            "[sfsd] 全量重建完成：{:.0}ms，补一轮对账：{} 个目录、增 {} 删 {} 改 {}、{:.0}ms",
+                            ms, st.dirs, st.added, st.removed, st.touched, st.elapsed_ms
+                        );
+                    }
+                    None => eprintln!("[sfsd] 全量重建失败"),
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("[sfsd] 重建线程启动失败，inotify 溢出的兜底会退回监听线程同步执行");
+        }
+    }
+
     // 删除历史：只有 historyEnabled=true 且 historyPath 非空才开（与 Go 一致）
     if cfg.history_enabled && !cfg.history_path.trim().is_empty() {
         let weak = Arc::downgrade(&svc);

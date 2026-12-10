@@ -223,12 +223,21 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
         }
 
         if !dirty.is_empty() && last_event.elapsed() >= debounce {
-            let stats = if overflow {
+            if overflow {
+                // 队列溢出：**当场不重建**。14.6s@1M 的重扫如果跑在这条线程上，
+                // 期间事件继续堆、下一轮又溢出，等于永久追不上。置个标志就走，
+                // 由 `mod.rs` 的 rebuild 线程执行；脏目录清掉（全量重建会覆盖）。
                 overflow = false;
                 reasons.clear();
                 pending_moves.clear();
-                let roots: Vec<String> = svc.roots_snapshot();
-                svc.rebuild_all(&roots)
+                dirty.clear();
+                eprintln!(
+                    "[sfsd] inotify 队列溢出，已请求全量重建（后台线程执行，事件继续收）"
+                );
+                svc.request_rebuild();
+            } else if svc.is_rebuilding() {
+                // 重建中：引擎马上要被整份替换，这会儿对账白做；
+                // 脏目录**留着**，重建完下一轮再补（reconcile 是幂等的）
             } else {
                 // 等 100ms 还没配上 MOVED_TO 的 MOVED_FROM，判为「搬出监控区」
                 let now = Instant::now();
@@ -244,18 +253,17 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
                 }
                 let mut list: Vec<String> = dirty.iter().cloned().collect();
                 list.sort();
-                let r = svc.reconcile_reasoned(&list, &reasons);
+                let stats = svc.reconcile_reasoned(&list, &reasons);
                 reasons.clear();
-                r
-            };
-            dirty.clear();
-            if stats.changed > 0 {
-                eprintln!(
-                    "[sfsd] 增量更新：{} 个目录、新增 {}、删除 {}、修改 {}、耗时 {:.1}ms",
-                    stats.dirs, stats.added, stats.removed, stats.touched, stats.elapsed_ms
-                );
-                // 墓碑回收不在这条路径上同步做（1M 规模要拿写锁 200–400ms，会把查询全堵住）：
-                // `reconcile_reasoned` 自己记了写时间，回收交给 `mod.rs` 的独立线程。
+                dirty.clear();
+                if stats.changed > 0 {
+                    eprintln!(
+                        "[sfsd] 增量更新：{} 个目录、新增 {}、删除 {}、修改 {}、耗时 {:.1}ms",
+                        stats.dirs, stats.added, stats.removed, stats.touched, stats.elapsed_ms
+                    );
+                    // 墓碑回收不在这条路径上同步做（1M 规模要拿写锁 200–400ms，会把查询全堵住）：
+                    // `reconcile_reasoned` 自己记了写时间，回收交给 `mod.rs` 的独立线程。
+                }
             }
         }
 

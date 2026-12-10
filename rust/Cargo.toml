@@ -20,6 +20,10 @@ path = "src/bin/sfsd.rs"
 name = "sfs_migrate"
 path = "src/bin/sfs_migrate.rs"
 
+[[bin]]
+name = "sfs_compactbench"
+path = "src/bin/sfs_compactbench.rs"
+
 [dependencies]
 roaring = "0.10"
 serde = { version = "1", features = ["derive"] }

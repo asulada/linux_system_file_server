@@ -67,6 +67,11 @@ pub struct Service {
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
     pub last_compact_ms: AtomicU64,
+    /// 有人要求全量重建（inotify 队列溢出 / 挂上新盘）：置位后由独立线程执行，
+    /// 监听线程不再当场做那 14.6s@1M 的重扫。
+    pub rebuild_pending: std::sync::atomic::AtomicBool,
+    /// 正在全量重建：期间监听线程先不对账（脏目录留着，重建完再补一轮）
+    pub rebuilding: std::sync::atomic::AtomicBool,
     /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
     pub persist: Persist,
 }
@@ -323,6 +328,8 @@ impl Service {
             compact_ratio: 0.2,
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
+            rebuild_pending: std::sync::atomic::AtomicBool::new(false),
+            rebuilding: std::sync::atomic::AtomicBool::new(false),
             persist: Persist::default(),
         }
     }
@@ -670,10 +677,44 @@ impl Service {
             return None;
         }
         let old = live + dead;
-        let _map = {
-            let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
-            e.compact()
+        // 锁外准备：这 496ms@1M 只持**读**锁，查询照常跑（代价是内存峰值翻倍）
+        let t_plan = std::time::Instant::now();
+        let plan = {
+            let e = match self.engine.read() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            e.compact_plan()
         };
+        if plan.dead == 0 {
+            return None;
+        }
+        let plan_gen = plan.gen;
+        let t_apply = std::time::Instant::now();
+        let plan_ms = t_plan.elapsed().as_millis();
+        let mut fell_back = false;
+        {
+            let mut e = match self.engine.write() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            // 计划生成后有写入 → 计划过期，非它不可地退回原地回收（这一次会卡）
+            if e.gen == plan_gen {
+                e.compact_apply(plan);
+            } else {
+                fell_back = true;
+                eprintln!("[sfsd] 回收计划作废（期间有写入），退回锁内回收");
+                e.compact();
+            }
+        }
+        // 锁外准备是「查询不阻塞」的那一段，锁内只换指针；两个数分开记，
+        // 免得把锁外的时间也算成停顿。
+        eprintln!(
+            "[sfsd] 回收分段：锁外准备 {}ms、锁内应用 {}ms{}",
+            plan_ms,
+            t_apply.elapsed().as_millis(),
+            if fell_back { "（退回锁内）" } else { "" }
+        );
         // 无效集合存的是 stable id，重排下标不影响它——不需要重映射。
         self.cache.clear_all();
         self.sort_dirty
@@ -685,6 +726,33 @@ impl Service {
     /// 记一次写操作（建/删/改、对账）。回收线程靠它判断「现在是不是写高峰」。
     pub fn touch_write(&self) {
         self.last_write_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// 请求一次全量重建。**只置位，不执行**：真正重扫盘的活由 `mod.rs` 的后台线程干，
+    /// 监听线程置完位立刻回去读事件（否则 14.6s@1M 内 inotify 队列会继续堆）。
+    pub fn request_rebuild(&self) {
+        if !self.is_rebuilding() {
+            self.rebuild_pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 取走重建请求（有则清位）。后台线程用。
+    pub fn take_rebuild_request(&self) -> bool {
+        self.rebuild_pending.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn is_rebuilding(&self) -> bool {
+        self.rebuilding.load(Ordering::Relaxed)
+    }
+
+    /// 后台线程执行一次全量重建：期间置 `rebuilding`，监听线程据此暂停对账。
+    pub fn rebuild_blocking(&self) -> Option<f64> {
+        self.rebuilding.store(true, Ordering::Relaxed);
+        let roots = self.roots_snapshot();
+        let st = self.rebuild_all(&roots);
+        self.rebuilding.store(false, Ordering::Relaxed);
+        self.touch_write();
+        Some(st.elapsed_ms)
     }
 
     /// 后台线程用的回收判据：**只在写空窗里动手**。

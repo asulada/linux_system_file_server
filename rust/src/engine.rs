@@ -169,6 +169,26 @@ pub struct Engine {
     /// 重放/建库期间关日志：否则会把「加载」当成「变更」，日志自我繁殖
     /// （对应 Go 的 `dirtyEnabled` / `replaying` 两个开关）。
     log_suspended: bool,
+    /// 结构层改动计数：`compact_plan` 记下它，`compact_apply` 前比对，
+    /// 期间有人写过就说明计划已过期（否则会把新写入静默丢掉）。
+    pub gen: u64,
+}
+
+/// 墓碑回收的「锁外产物」：新结构 + 新倒排 + `map[旧id] = 新id`（墓碑为 `NO_NODE`）。
+///
+/// 拆成 `compact_plan`（只读借用，锁外跑 496ms@1M）+ `compact_apply`（写锁内只换指针）
+/// 两步，是为了让回收不再把查询堵半秒；代价是准备期间新旧两份同时在内存里。
+pub struct CompactPlan {
+    pub map: Vec<u32>,
+    pub store: NodeStore,
+    pub pool: NamePool,
+    pub sort: SortIndexes,
+    pub dirs: RoaringBitmap,
+    pub ngram: NgramIndex,
+    /// 墓碑数量（0 表示没有可回收的，调用方直接丢弃 plan）
+    pub dead: usize,
+    /// 造这份计划时的 `Engine::gen`；应用前比对，不一致说明期间写过，计划作废
+    pub gen: u64,
 }
 
 impl Engine {
@@ -193,6 +213,7 @@ impl Engine {
             sizes_rolled: false,
             wal: None,
             log_suspended: false,
+            gen: 0,
         }
     }
 
@@ -201,6 +222,7 @@ impl Engine {
     /// 建库走两遍扫描（`finish_build`），不需要在线维护倒排；运行期插入请用
     /// `insert`（它会同时更新倒排增量层）。
     pub fn push_node(&mut self, name: &str, parent: u32, size: u64, mtime: i64, is_dir: bool) -> u32 {
+        self.gen = self.gen.wrapping_add(1);
         let (off, len) = self.pool.intern(name);
         let id = self.store.push(off, len, parent, size, mtime, is_dir);
         if is_dir {
@@ -258,6 +280,7 @@ impl Engine {
 
     /// 逻辑删除：打墓碑即可，倒排与排序数组都不动（查询时按 `alive` 过滤）。
     pub fn remove(&mut self, id: u32) {
+        self.gen = self.gen.wrapping_add(1);
         let was_alive = self.store.alive.get(id as usize).copied().unwrap_or(false);
         let sid = self.store.stable_of(id);
         self.dirs.remove(id);
@@ -455,7 +478,12 @@ impl Engine {
     ///
     /// 1M 节点约 200–400ms，大头是 6000 万条 posting 的重写；比 `rebuild_all`
     /// 的重新建库（8.8s，要 readdir + stat 整个盘）便宜一个量级。
-    pub fn compact(&mut self) -> Vec<u32> {
+    /// 回收墓碑的「锁外产物」：新结构 + 新倒排 + 旧 id → 新 id 映射。
+    ///
+    /// 把 496ms（1M）从写锁内挪到写锁外：`compact_plan()` 只借 `&self`，查询照常跑；
+    /// `compact_apply()` 才拿写锁，只做指针替换（微秒级）。代价是准备期间新旧两份
+    /// 同时在内存里（1M 约 +415MB）。
+    pub fn compact_plan(&self) -> CompactPlan {
         let n_old = self.store.len();
         let mut map = vec![NO_NODE; n_old];
         let mut next = 0u32;
@@ -465,9 +493,7 @@ impl Engine {
                 next += 1;
             }
         }
-        if next as usize == n_old {
-            return map; // 没有墓碑
-        }
+        let dead = n_old - next as usize;
 
         // 1) 结构数组 + 名字池：按旧 id 升序推入新 store。
         //    父 id 一定小于子 id，所以推入时父一定已就位；`push` 是头插，
@@ -512,9 +538,11 @@ impl Engine {
             }
             out
         };
-        let by_time = remap_arr(&self.sort.by_time);
-        let by_name = remap_arr(&self.sort.by_name);
-        let by_size = remap_arr(&self.sort.by_size);
+        let sort = SortIndexes {
+            by_time: remap_arr(&self.sort.by_time),
+            by_name: remap_arr(&self.sort.by_name),
+            by_size: remap_arr(&self.sort.by_size),
+        };
 
         // 3) 目录位图重建
         let mut dirs = RoaringBitmap::new();
@@ -524,18 +552,37 @@ impl Engine {
             }
         }
 
-        // 4) 倒排：丢墓碑条目、换新 id
-        self.ngram.remap(&map);
+        // 4) 倒排：**构造副本**而不是原地改（原地改就得在写锁内跑这 500ms）
+        let ngram = self.ngram.remapped(&map);
 
-        self.store = ns;
-        self.pool = pool;
-        self.sort = SortIndexes {
-            by_time,
-            by_name,
-            by_size,
-        };
-        self.dirs = dirs;
-        map
+        CompactPlan {
+            map,
+            store: ns,
+            pool,
+            sort,
+            dirs,
+            ngram,
+            dead,
+            gen: self.gen,
+        }
+    }
+
+    /// 锁内应用：只换指针，不做任何 O(倒排) 的活。
+    pub fn compact_apply(&mut self, plan: CompactPlan) -> Vec<u32> {
+        self.store = plan.store;
+        self.pool = plan.pool;
+        self.sort = plan.sort;
+        self.dirs = plan.dirs;
+        self.ngram = plan.ngram;
+        plan.map
+    }
+
+    pub fn compact(&mut self) -> Vec<u32> {
+        let plan = self.compact_plan();
+        if plan.dead == 0 {
+            return plan.map; // 没有墓碑
+        }
+        self.compact_apply(plan)
     }
 
     /// 把 `start` 之后新插入的那棵子树的目录大小卷算出来（子节点 id 一定大于父节点）。
@@ -915,6 +962,7 @@ impl Engine {
             sizes_rolled: true,
             wal: None,
             log_suspended: false,
+            gen: 0,
         }
     }
 

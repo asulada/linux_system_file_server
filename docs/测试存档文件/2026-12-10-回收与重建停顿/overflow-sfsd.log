@@ -1,0 +1,10 @@
+[sfsd] 快照已写 /opt/sfs-run/ovf3/index.db（0.0MB），0ms（WAL 清空）
+[sfsd] 索引就绪：102 节点、1 个根目录、耗时 0.03s、约 2MB
+[sfsd] 监听 127.0.0.1:19135
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 1 个目录
+[sfsd] 增量更新：1 个目录、新增 71990、删除 0、修改 0、耗时 20297.2ms
+[sfsd] inotify 队列溢出，已请求全量重建（后台线程执行，事件继续收）
+[sfsd] 开始全量重建（事件溢出兜底）
+[sfsd] 重建后基线已写（14.5MB），42ms
+[sfsd] 全量重建完成：853ms，补一轮对账：1 个目录、增 0 删 0 改 0、15864ms

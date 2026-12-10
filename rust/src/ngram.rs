@@ -426,6 +426,55 @@ impl NgramIndex {
     ///
     /// 只做搬运，不碰磁盘：所有条目顺序保持升序（映射单调），空的 gram 整条丢掉。
     /// 用于结构层 `compact()` 之后让倒排跟新 id 对齐。
+    /// 在**只读借用**下构造一份重映射后的副本（锁外做重活，锁内只换指针）。
+    ///
+    /// 与 `remap` 的区别：不动 `self`，内存峰值翻倍（新旧两份倒排同时在）。
+    pub fn remapped(&self, map: &[u32]) -> NgramIndex {
+        let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len());
+        let mut ent: Vec<Ent> = Vec::with_capacity(self.ent.len());
+        let mut post: Vec<u32> = Vec::with_capacity(self.postings.len());
+        for (i, &k) in self.keys.iter().enumerate() {
+            let start = post.len() as u32;
+            for &id in self.ent[i].slice(&self.postings) {
+                let nid = map.get(id as usize).copied().unwrap_or(crate::node::NO_NODE);
+                if nid != crate::node::NO_NODE {
+                    post.push(nid);
+                }
+            }
+            let count = post.len() as u32 - start;
+            if count > 0 {
+                keys.push(k);
+                ent.push(Ent { start, count });
+            }
+        }
+        let mut delta: FxMap<u64, Vec<u32>> = FxMap::default();
+        let mut delta_ids = 0u32;
+        for (k, v) in self.delta.iter() {
+            let mut w: Vec<u32> = Vec::with_capacity(v.len());
+            for &id in v {
+                let nid = map.get(id as usize).copied().unwrap_or(crate::node::NO_NODE);
+                if nid != crate::node::NO_NODE {
+                    w.push(nid);
+                }
+            }
+            if !w.is_empty() {
+                delta_ids += w.len() as u32;
+                delta.insert(*k, w);
+            }
+        }
+        let base_ids = post.len() as u32;
+        NgramIndex {
+            min_len: self.min_len,
+            max_len: self.max_len,
+            keys,
+            ent,
+            postings: post,
+            delta,
+            base_ids,
+            delta_ids,
+        }
+    }
+
     pub fn remap(&mut self, map: &[u32]) {
         let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len());
         let mut ent: Vec<Ent> = Vec::with_capacity(self.ent.len());

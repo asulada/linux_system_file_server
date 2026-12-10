@@ -1,0 +1,9 @@
+[sfsd] 快照已写 /opt/sfs-run/churn/index.db（0.7MB），2ms（WAL 清空）
+[sfsd] 索引就绪：4002 节点、1 个根目录、耗时 0.04s、约 2MB
+[sfsd] 监听 127.0.0.1:19129
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 1 个目录
+[sfsd] 增量更新：1 个目录、新增 400、删除 0、修改 0、耗时 79.6ms
+[sfsd] 增量更新：1 个目录、新增 0、删除 2000、修改 0、耗时 44.4ms
+[sfsd] 回收分段：锁外准备 1ms、锁内应用 0ms
+[sfsd] 墓碑回收：4402 → 2362 个节点（释放 2040 个槽位）

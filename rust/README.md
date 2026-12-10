@@ -23,7 +23,7 @@
 3. **root `/` 不进 n-gram**（`Engine::new` 里 root 只进 store 与 dirs），Go 侧根目录是否入倒排未验证，搜索「/」无意义，不影响对拍。
 4. **窗口单位是字符，不会撕开 UTF-8 字符**：切分按 `char_indices()` 走 rune 边界，一条 gram 最长 `MaxGram × 3` 字节（中文一字 3 字节）。1-gram（`MinGram=1`）会让 gram 表里出现大量单字条目，`postings` 相应变长——这是 Go 侧同样的行为。
 5. **没有查询缓存**（Go 侧有 `searchCache`，压测前会清）。Rust 侧每次查询都是冷查询，数字只会更保守。
-6. **有 `compact()` 重编号，但对外的 id 不变**（2026-12-10）：结构层按存活节点压紧下标（`rust/src/engine.rs:458`），同时维护一张「stable id ↔ 内部下标」映射（`rust/src/node.rs` 的 `stable`），所以删除、失效、重排之后前端拿到的 id、删除历史、无效集合都不用改。**回收不在删除路径上做**：后台线程每 60 秒看一次，只有「墓碑 > 存活 × `compactDeadRatio`(0.2) + 距上次写 ≥ 10s + 距上次回收 ≥ 5min」三条都满足才动手，墓碑涨到存活 50% 以上时不等空窗强制执行（`rust/src/server/index.rs` 的 `recycle_tombstones`）。
+6. **有 `compact()` 重编号，但对外的 id 不变**（2026-12-10）：结构层按存活节点压紧下标（`rust/src/engine.rs:458`），同时维护一张「stable id ↔ 内部下标」映射（`rust/src/node.rs` 的 `stable`），所以删除、失效、重排之后前端拿到的 id、删除历史、无效集合都不用改。**回收不在删除路径上做**：后台线程每 60 秒看一次，只有「墓碑 > 存活 × `compactDeadRatio`(0.2) + 距上次写 ≥ 10s + 距上次回收 ≥ 5min」三条都满足才动手，墓碑涨到存活 50% 以上时不等空窗强制执行（`rust/src/server/index.rs` 的 `recycle_tombstones`）。**回收本身也分两段**（同日）：`compact_plan()` 只持读锁造新结构数组与倒排副本，`compact_apply()` 在写锁内只换指针（1M 删 30%：337ms / 3ms，原先是 496ms 全在锁内；代价是峰值内存翻倍）。
 7. **`Total` 走位图基数**，`file_type` 用 `hit ∩ dirs` 算，与 Go 现状里「遍历 100 万次 `Nodes[id].IsDir`」不同——这是本实现有意做的优化，也是要对拍验证的收益点之一。
 8. **服务层 `sfsd` 的关键词严格模式**（阶段 1，2026-12-09）：Go 的 CSR 查询把关键词当**一个整 gram** 去 hash 二分，不切块、不做子串校验、也不转小写（`main/file_index_csr.go:481`），所以 `Q2023`、`XLSX`、任何 >10 字的词在 Go 侧恒为 0 结果。`sfsd` 默认（`strict_keywords=true`）复刻这条以获得逐字节一致；`--loose` 关掉它，换成「小写 + 子串」，能多命中但与 Go 不再一致。索引侧 `sfs-index bench/check` 一直是宽松语义，不受影响。
 
@@ -148,6 +148,22 @@ python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
 
 它自己起不了服务，需要先准备好一份根目录和 `go.yaml`（`roots` 指到根、`static_dir` 指到真实前端目录——Go 用 `embed.FS` 把前端编进二进制，Rust 从磁盘读，指错就会 `/` 与 `/static/*` 全 404，启动日志会警告）。VM 上 30/30 PASS。三个容易踩的契约：`/filess/search` 的 data 字段是 `results`、`/filess/history` 是 `items`（两个入口不同名）；`search` 不传 `limit` 时返回 `total=0, offset=真实总数, results=[]`（Go 的 `limit<=0` 分支，已逐字复刻）；`create` 只登记无效名，不落盘。
 
+## 回收与重建的停顿（2026-12-10）
+
+回收（`compact`）和全量重建（`rebuild_all`）原先都在写锁里跑，1M 规模一个 496ms、一个 14.6s，期间所有查询排队。现在拆成两条：
+
+- **回收分两段**：`compact_plan()` 只持读锁造新结构数组和倒排副本（`sfs_compactbench` 可复测），`compact_apply()` 在写锁内只换指针。代价是构造期间新旧两份同时在内存里。
+- **溢出重建交后台**：监听线程发现 inotify 溢出只置 `rebuild_pending` 就走，`rebuild` 线程执行重扫，期间 watcher 暂停对账（脏目录留着），重建完成后补一轮对账。
+
+| 场景 | 结果 |
+|---|---|
+| 1M 删 30% 后回收 | 锁外准备 337ms、锁内应用 3ms（原 496ms 全在锁内）；RSS 294 → 509MB（峰值），回收后 707002 节点、墓碑 0 |
+| 202k 删 30% 后回收 | 锁外 43ms、锁内 1ms；RSS 67 → 105MB |
+| 8 万文件一次性涌入（溢出） | 溢出日志 → 后台重建 853ms → 补一轮对账；索引 80100 = 盘上文件数，查询峰值 24ms |
+| churn（4000 文件、删 2040） | 删除 87ms/次；t≈60s 回收，RSS 稳定 10.2MB；`txt` 总数 2360 自洽 |
+
+**还卡在哪**：删除本身 87–114ms/次，是同步对账整个父目录（readdir + stat）带来的，与回收无关；大目录下这才是下一个瓶颈。溢出那一刻正在跑的对账仍持写锁（上面 8 万事件那轮，溢出后的第一次查询等了 16s），要么让对账也分段，要么先把脏目录对账改成只处理变动路径。
+
 ## 稳定性测试（soak，2026-12-10 00:03–02:03）
 
 ```bash
@@ -213,6 +229,9 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |
 | `gen_corpus.py` + `cmp_api.py` | 读路径集合对拍 | 已跑 |
 | `smoke.py` | 端到端冒烟（30 断言） | 30/30 PASS |
+| `churn.sh` | 4000 文件删 2040，看回收触发与 RSS | 全绿 |
+| `overflow3.sh` | 8 万文件涌入逼出 inotify 溢出，看后台重建 | 全绿（重建 853ms） |
+| `sfs_compactbench 1000000 0.3` | 回收分段计时（锁外/锁内），纯内存不上盘 | 已跑 |
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
 | `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | **未跑** |
 | `conc_rw.py` | 6 读 2 写，断言「删后 200ms 内必须搜不到」（抓缓存脏读） | **未跑** |
@@ -220,6 +239,6 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 ## 待办（按优先级）
 
 1. 隔离实验定性那 102MB：4 组 × 1000 次「建→可见→删」对照（新名字 / 同名复用 / 关历史 / 关 watch）。
-2. ~~墓碑回收~~（2026-12-10 已完成：stable id + 后台 `recycle_tombstones` 线程）。**剩下的是删除本身的延迟**：`/filess/delete` 每次要同步对账整个父目录（4000 条 readdir+stat ≈ 114ms），大目录下会明显卡；要么改成只增量处理被删路径，要么也挪进后台。
+2. ~~墓碑回收~~（2026-12-10 已完成：stable id + 后台 `recycle_tombstones` 线程；~~回收的 496ms 停顿~~同日晚改为锁外准备 337ms / 锁内 3ms）。**剩下的是删除本身的延迟**：`/filess/delete` 每次要同步对账整个父目录（4000 条 readdir+stat ≈ 114ms），大目录下会明显卡；要么改成只增量处理被删路径，要么也挪进后台。
 3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
 4. 跑 `kill9.py`、`conc_rw.py`。
