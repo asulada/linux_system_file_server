@@ -23,7 +23,7 @@
 3. **root `/` 不进 n-gram**（`Engine::new` 里 root 只进 store 与 dirs），Go 侧根目录是否入倒排未验证，搜索「/」无意义，不影响对拍。
 4. **窗口单位是字符，不会撕开 UTF-8 字符**：切分按 `char_indices()` 走 rune 边界，一条 gram 最长 `MaxGram × 3` 字节（中文一字 3 字节）。1-gram（`MinGram=1`）会让 gram 表里出现大量单字条目，`postings` 相应变长——这是 Go 侧同样的行为。
 5. **没有查询缓存**（Go 侧有 `searchCache`，压测前会清）。Rust 侧每次查询都是冷查询，数字只会更保守。
-6. **没有 `compact()` 重编号**：id 单调递增、删除只置 `alive=false`，与 Go 的 `lastID` 语义一致，但 Go 在失效超 10% 时会重排（本实现未实现）。
+6. **有 `compact()` 重编号，但对外的 id 不变**（2026-12-10）：结构层按存活节点压紧下标（`rust/src/engine.rs:458`），同时维护一张「stable id ↔ 内部下标」映射（`rust/src/node.rs` 的 `stable`），所以删除、失效、重排之后前端拿到的 id、删除历史、无效集合都不用改。**回收不在删除路径上做**：后台线程每 60 秒看一次，只有「墓碑 > 存活 × `compactDeadRatio`(0.2) + 距上次写 ≥ 10s + 距上次回收 ≥ 5min」三条都满足才动手，墓碑涨到存活 50% 以上时不等空窗强制执行（`rust/src/server/index.rs` 的 `recycle_tombstones`）。
 7. **`Total` 走位图基数**，`file_type` 用 `hit ∩ dirs` 算，与 Go 现状里「遍历 100 万次 `Nodes[id].IsDir`」不同——这是本实现有意做的优化，也是要对拍验证的收益点之一。
 8. **服务层 `sfsd` 的关键词严格模式**（阶段 1，2026-12-09）：Go 的 CSR 查询把关键词当**一个整 gram** 去 hash 二分，不切块、不做子串校验、也不转小写（`main/file_index_csr.go:481`），所以 `Q2023`、`XLSX`、任何 >10 字的词在 Go 侧恒为 0 结果。`sfsd` 默认（`strict_keywords=true`）复刻这条以获得逐字节一致；`--loose` 关掉它，换成「小写 + 子串」，能多命中但与 Go 不再一致。索引侧 `sfs-index bench/check` 一直是宽松语义，不受影响。
 
@@ -162,7 +162,9 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | 60–120min | 12.6 MB/小时 |
 | 105–120min | 4.3 MB/小时 |
 
-斜率在减速（逼近平台，`VmData 267MB > VmRSS 240MB` 指向分配器碎片），**但墓碑槽位永不回收是结构性的**：`src/node.rs:71 remove` 只翻 `alive`，`src/node.rs:43 push` 永远追加，三条重建路径（`ngram.rs:372 needs_compact` 阈值 `delta_ids > 4_000_000`、`rebuild_sort_arrays`、只在启动跑的 `rebuild_all`）都不处理墓碑。待办：墓碑 > 存活 20% 触发重建，或 `remove` 进 free list 复用槽位。
+斜率在减速（逼近平台，`VmData 267MB > VmRSS 240MB` 指向分配器碎片）。当时「墓碑槽位永不回收」是结构性的（`src/node.rs:71 remove` 只翻 `alive`、`push` 永远追加），2026-12-10 已由后台回收线程补上，churn 实测见下。
+
+**墓碑回收实测**（`churn.sh`：4000 个文件，删 2040 个让墓碑占存活 86%）：40 次 HTTP 删除平均 **114ms/次**（耗时全在「同步对账父目录」的 4000 条 readdir+stat，与回收无关），回收发生在**写空窗后的独立线程**（t≈60s），日志「墓碑回收：4402 → 2362 个节点（释放 2040 个槽位）」，RSS 11944kB → 9960kB，收完 `txt` 总数 2360 = 4000−2040+400，计数自洽。
 
 同一轮 soak 暴露的部署约束：**root 必须是挂载点**（Go `isMountReady` 与 `src/server/mount.rs` 同语义，`/` 不算挂载），落在系统盘上会静默不索引；`static_dir` 必须指到真实前端目录。
 
@@ -218,6 +220,6 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 ## 待办（按优先级）
 
 1. 隔离实验定性那 102MB：4 组 × 1000 次「建→可见→删」对照（新名字 / 同名复用 / 关历史 / 关 watch）。
-2. 墓碑回收：墓碑 > 存活 20% 触发 `rebuild_all`（1.6s/202k），或 `remove` 进 free list 复用槽位（id 不再单调，需确认缓存与排序数组按 id 走）。
+2. ~~墓碑回收~~（2026-12-10 已完成：stable id + 后台 `recycle_tombstones` 线程）。**剩下的是删除本身的延迟**：`/filess/delete` 每次要同步对账整个父目录（4000 条 readdir+stat ≈ 114ms），大目录下会明显卡；要么改成只增量处理被删路径，要么也挪进后台。
 3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
 4. 跑 `kill9.py`、`conc_rw.py`。

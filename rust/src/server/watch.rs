@@ -254,12 +254,8 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
                     "[sfsd] 增量更新：{} 个目录、新增 {}、删除 {}、修改 {}、耗时 {:.1}ms",
                     stats.dirs, stats.added, stats.removed, stats.touched, stats.elapsed_ms
                 );
-                // 有删除才可能攒下墓碑；阈值不满足时这里只是一次读锁
-                if stats.removed > 0 {
-                    if let Some((before, after)) = svc.maybe_compact() {
-                        eprintln!("[sfsd] 墓碑回收：{} → {} 个节点", before, after);
-                    }
-                }
+                // 墓碑回收不在这条路径上同步做（1M 规模要拿写锁 200–400ms，会把查询全堵住）：
+                // `reconcile_reasoned` 自己记了写时间，回收交给 `mod.rs` 的独立线程。
             }
         }
 

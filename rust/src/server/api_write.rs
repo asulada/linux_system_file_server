@@ -127,8 +127,8 @@ pub fn delete(svc: &Service, body: &serde_json::Value) -> Reply {
         std::collections::HashMap::new();
     reasons.insert(path.clone(), "deleted");
     let _ = svc.reconcile_reasoned(&[parent], &reasons);
-    // 墓碑占比超阈值就顺手回收一次（只搬内存，不重扫盘）
-    let _ = svc.maybe_compact();
+    // 墓碑回收交给后台线程（写空窗 + 冷却），这里只记一次「有人写过」
+    svc.touch_write();
     (200, envelope(200, "删除成功", None))
 }
 
@@ -170,7 +170,7 @@ pub fn delete_invalid(svc: &Service, body: &serde_json::Value) -> Reply {
         }
         svc.cache.invalidate_ids(&[id]);
     }
-    let _ = svc.maybe_compact();
+    svc.touch_write();
     (200, envelope(200, "删除成功", None))
 }
 

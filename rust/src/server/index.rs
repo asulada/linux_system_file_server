@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -21,6 +22,24 @@ use crate::node::NO_NODE;
 use super::cache::SearchCache;
 use super::history::{self, History, Row};
 use super::tree;
+
+/// 回收线程多久醒一次看一眼（`mod.rs` 的后台线程用它）。
+pub const COMPACT_CHECK_MS: u64 = 60_000;
+/// 距上一次写操作超过这么久，才算「写空窗」，可以动手回收。
+const COMPACT_IDLE_MS: u64 = 10_000;
+/// 两次回收之间的最小间隔（冷却）。churn 场景下墓碑占比会在阈值上下反复越线，
+/// 没有冷却就是周期性卡一次。
+const COMPACT_COOLDOWN_MS: u64 = 300_000;
+/// 墓碑超过存活数的这个比例时，不等空窗、不等冷却，强制回收一次（兜底）。
+const COMPACT_FORCE_RATIO: f64 = 0.5;
+
+/// 当前毫秒时间戳（单调性够用：只做差值比较，不落盘）。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct Service {
     pub engine: RwLock<Engine>,
@@ -44,6 +63,10 @@ pub struct Service {
     pub retention_days: i64,
     /// 墓碑回收阈值：墓碑数超过「存活数 × 该比例」才回收（默认 0.2，即 20%）
     pub compact_ratio: f64,
+    /// 最近一次写操作（建/删/改、对账）的毫秒时间戳；回收线程据此避开写高峰
+    pub last_write_ms: AtomicU64,
+    /// 最近一次真正回收的毫秒时间戳（冷却用）
+    pub last_compact_ms: AtomicU64,
     /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
     pub persist: Persist,
 }
@@ -298,6 +321,8 @@ impl Service {
             invalid: Mutex::new(HashSet::new()),
             retention_days: 30,
             compact_ratio: 0.2,
+            last_write_ms: AtomicU64::new(0),
+            last_compact_ms: AtomicU64::new(0),
             persist: Persist::default(),
         }
     }
@@ -456,6 +481,8 @@ impl Service {
             dirs: dirs.len(),
             ..Default::default()
         };
+        // 对账就是写路径：记一笔，回收线程看到「刚有人写过」就不会在这个窗口动手
+        self.touch_write();
         let mut e = match self.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
@@ -651,7 +678,45 @@ impl Service {
         self.cache.clear_all();
         self.sort_dirty
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.last_compact_ms.store(now_ms(), Ordering::Relaxed);
         Some((old, live))
+    }
+
+    /// 记一次写操作（建/删/改、对账）。回收线程靠它判断「现在是不是写高峰」。
+    pub fn touch_write(&self) {
+        self.last_write_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// 后台线程用的回收判据：**只在写空窗里动手**。
+    ///
+    /// 1. 墓碑 > 存活 × `compact_ratio`；
+    /// 2. 距上次写 ≥ `COMPACT_IDLE_MS`（写空窗）；
+    /// 3. 距上次回收 ≥ `COMPACT_COOLDOWN_MS`（冷却，防止 churn 下反复触发）。
+    ///
+    /// 例外：墓碑想到存活 × `COMPACT_FORCE_RATIO`（50%）时不等上面两条——持续高频写的目录
+    /// 永远等不到空窗，不兜底就是内存只涨不落。回收要拿写锁 200–400ms@1M，这一次停顿值得。
+    pub fn recycle_tombstones(&self) -> Option<(usize, usize)> {
+        let (live, dead) = self.size_counts();
+        if dead == 0 {
+            return None;
+        }
+        let dead_ratio = if live == 0 {
+            f64::INFINITY
+        } else {
+            dead as f64 / live as f64
+        };
+        if dead_ratio <= self.compact_ratio {
+            return None;
+        }
+        let now = now_ms();
+        let idle = now.saturating_sub(self.last_write_ms.load(Ordering::Relaxed)) >= COMPACT_IDLE_MS;
+        let cooled =
+            now.saturating_sub(self.last_compact_ms.load(Ordering::Relaxed)) >= COMPACT_COOLDOWN_MS;
+        let hard = dead_ratio > COMPACT_FORCE_RATIO;
+        if !hard && !(idle && cooled) {
+            return None;
+        }
+        self.compact(true)
     }
 
     /// 删除路径的统一收口：墓碑占比超阈值才回收，平时是一次读锁 + 两个整数比较。

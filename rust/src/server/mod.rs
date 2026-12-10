@@ -388,6 +388,34 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         }
     }
 
+    // 墓碑回收线程：**不挂在删除路径上**。每 `COMPACT_CHECK_MS` 醒一次，只有
+    // 「墓碑超阈值 + 写空窗（10s 没人写）+ 冷却过期（5min）」三条同时满足才动手；
+    // 墓碑涨到存活的 50% 以上时不等空窗——持续 churn 的目录永远等不到空窗，
+    // 不兜底就是内存只涨不落。回收只重排内存，不重扫盘。
+    {
+        let weak = Arc::downgrade(&svc);
+        let spawned = std::thread::Builder::new()
+            .name("compact".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(index::COMPACT_CHECK_MS));
+                let s = match weak.upgrade() {
+                    Some(s) => s,
+                    None => return,
+                };
+                if let Some((before, after)) = s.recycle_tombstones() {
+                    eprintln!(
+                        "[sfsd] 墓碑回收：{} → {} 个节点（释放 {} 个槽位）",
+                        before,
+                        after,
+                        before - after
+                    );
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("[sfsd] 墓碑回收线程启动失败，墓碑只在进程重启时回收");
+        }
+    }
+
     // 删除历史：只有 historyEnabled=true 且 historyPath 非空才开（与 Go 一致）
     if cfg.history_enabled && !cfg.history_path.trim().is_empty() {
         let weak = Arc::downgrade(&svc);
