@@ -88,7 +88,7 @@ pub fn search(svc: &Service, body: &Value) -> Value {
             continue;
         }
         let i = id as usize;
-        let sid = e.stable_of(id);
+        let sid = e.public_id(id);
         results.push(json!({
             "id": sid,
             "name": e.name_of(id),

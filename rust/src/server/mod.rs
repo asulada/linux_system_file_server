@@ -100,10 +100,37 @@ pub struct Config {
     /// 快照自动落盘周期（秒），默认 300；0 = 只在启动/扫盘后写一次。
     #[serde(default = "default_snapshot_interval", rename = "snapshotInterval")]
     pub snapshot_interval: u64,
+    /// 变更日志路径（对齐 Go 的 `walPath`，默认 `index.db.wal`）。**空 = 不记日志**，
+    /// 只在配了 `snapshotPath` 时有意义：崩溃最多丢「上次落盘 → 崩溃」这一窗。
+    #[serde(default, rename = "walPath")]
+    pub wal_path: String,
+    /// WAL 超过这么多字节就强制 checkpoint（默认 16MB，对齐 Go 的 walSize 思路）。
+    #[serde(default = "default_wal_max", rename = "walMaxBytes")]
+    pub wal_max_bytes: u64,
+    /// 增量段总量超过基线的 1/N 就合并成新基线（对齐 Go 的 `deltaMergeRatio`，默认 4）。
+    /// 调大 = 容忍更长的增量链（合并更少）；调小 = 合并更频繁。
+    #[serde(default = "default_delta_ratio", rename = "deltaMergeRatio")]
+    pub delta_merge_ratio: u32,
+    /// 增量段份数安全阀（对齐 Go 的 `maxDeltaFiles`，默认 64）。
+    /// 它不参与「何时合并」的主判据，只在体积判据一直不触发时兜底。
+    #[serde(default = "default_delta_max", rename = "maxDeltaFiles")]
+    pub max_delta_files: usize,
+}
+
+fn default_delta_ratio() -> u32 {
+    4
+}
+
+fn default_delta_max() -> usize {
+    64
 }
 
 fn default_snapshot_interval() -> u64 {
     300
+}
+
+fn default_wal_max() -> u64 {
+    16 << 20
 }
 
 fn default_compact_ratio() -> f64 {
@@ -164,6 +191,10 @@ impl Default for Config {
             compact_dead_ratio: default_compact_ratio(),
             snapshot_path: String::new(),
             snapshot_interval: default_snapshot_interval(),
+            wal_path: String::new(),
+            wal_max_bytes: default_wal_max(),
+            delta_merge_ratio: default_delta_ratio(),
+            max_delta_files: default_delta_max(),
         }
     }
 }
@@ -283,46 +314,76 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             Some(PathBuf::from(p))
         }
     };
+    let wal: Option<PathBuf> = {
+        let p = cfg.wal_path.trim();
+        if p.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(p))
+        }
+    };
+    let persist = index::Persist {
+        snapshot: snapshot.clone(),
+        wal: wal.clone(),
+        interval: Duration::from_secs(cfg.snapshot_interval.max(1)),
+        wal_max: cfg.wal_max_bytes,
+        delta_ratio: cfg.delta_merge_ratio,
+        delta_max: cfg.max_delta_files,
+    };
     let mut svc = Service::open(
         &ready_roots,
         &cfg.exclude_suffix,
         Duration::from_secs(300), // 对齐 Go 的 CacheTTL = 5min
-        snapshot.as_deref(),
+        &persist,
     )?;
     svc.strict = cfg.strict_keywords;
     svc.retention_days = cfg.history_retention_days;
     svc.compact_ratio = cfg.compact_dead_ratio;
     let svc = Arc::new(svc);
 
-    // 快照定时落盘。进程没有信号处理（kill -9 就走了），所以靠这个把
-    // 「上次落盘 → 现在」的窗口缩到 `snapshotInterval` 秒；崩溃后最多丢这一窗。
+    // checkpoint 线程：两条判据 —— 定时（`snapshotInterval`）或 WAL 超限（`walMaxBytes`）。
+    // 进程没有信号处理（kill -9 就走了），所以这决定「崩溃最多丢多少」：
+    // 定时窗口内的变更都在 WAL 里，重放就能回来；WAL 清空发生在快照落盘之后。
     if let Some(p) = snapshot.clone() {
-        if cfg.snapshot_interval > 0 {
-            let weak = Arc::downgrade(&svc);
-            let secs = cfg.snapshot_interval;
+        let weak = Arc::downgrade(&svc);
+        let secs = cfg.snapshot_interval;
+        let wal_max = cfg.wal_max_bytes;
+        if secs > 0 || wal.is_some() {
             let spawned = std::thread::Builder::new()
-                .name("snapshot".to_string())
+                .name("checkpoint".to_string())
                 .spawn(move || {
                     let mut last = std::time::Instant::now();
                     loop {
                         std::thread::sleep(Duration::from_secs(5));
-                        if last.elapsed() < Duration::from_secs(secs) {
-                            continue;
-                        }
-                        last = std::time::Instant::now();
                         let s = match weak.upgrade() {
                             Some(s) => s,
                             None => return,
                         };
+                        let due = secs > 0 && last.elapsed() >= Duration::from_secs(secs);
+                        let wal_full = wal_max > 0 && s.wal_bytes() > wal_max;
+                        if !due && !wal_full {
+                            continue;
+                        }
+                        last = std::time::Instant::now();
                         let roots = s.roots_snapshot();
-                        match s.save_snapshot(&roots, &p) {
-                            Ok(n) => eprintln!("[sfsd] 快照定时落盘 {:.1}MB", n as f64 / 1048576.0),
-                            Err(e) => eprintln!("[sfsd] 快照定时落盘失败: {e}"),
+                        match s.checkpoint(&roots, &p) {
+                            Ok(index::Checkpoint::Full(n)) => eprintln!(
+                                "[sfsd] checkpoint：重写基线 {:.1}MB{}（增量链到量，旧增量已清）",
+                                n as f64 / 1048576.0,
+                                if wal_full { "，WAL 超限触发" } else { "" }
+                            ),
+                            Ok(index::Checkpoint::Delta { seq, bytes }) => eprintln!(
+                                "[sfsd] checkpoint：增量段 index.db.{seq}.delta 封存 {:.1}KB{}",
+                                bytes as f64 / 1024.0,
+                                if wal_full { "（WAL 超限触发）" } else { "" }
+                            ),
+                            Ok(index::Checkpoint::Skipped) => {}
+                            Err(e) => eprintln!("[sfsd] checkpoint 失败: {e}"),
                         }
                     }
                 });
             if spawned.is_err() {
-                eprintln!("[sfsd] 快照线程启动失败，快照只在启动时写一次");
+                eprintln!("[sfsd] checkpoint 线程启动失败，快照只在启动时写一次");
             }
         }
     }

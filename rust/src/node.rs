@@ -138,9 +138,22 @@ impl NodeStore {
     }
 
     /// 对外 id → 内部下标；已删或不存在返回 `None`。
+    ///
+    /// 目录在 `stable` 里带 `IS_DIR_MASK` 高位，而 Go 把同样的 id **不带位**发给前端
+    /// （`main/file_entity.go:70` 的 `IsDirMask` 只用在 `Nodes` 键上，JSON 里是裸 id），
+    /// 所以两种形态都查一遍。
     #[inline]
     pub fn index_of(&self, sid: u64) -> Option<u32> {
-        self.by_stable.get(&sid).copied()
+        if let Some(&i) = self.by_stable.get(&sid) {
+            return Some(i);
+        }
+        self.by_stable.get(&(sid | IS_DIR_MASK)).copied()
+    }
+
+    /// 发给前端的 id：与 Go 一致，目录**不带**高位（`stable` 里那份带位，只给内部用）。
+    #[inline]
+    pub fn public_id(&self, id: u32) -> u64 {
+        self.stable_of(id) & !IS_DIR_MASK
     }
 
     /// 直接指定对外 id（快照加载用；调用方负责同时推进 `next_stable`）。

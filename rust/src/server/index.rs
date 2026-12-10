@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -44,6 +44,35 @@ pub struct Service {
     pub retention_days: i64,
     /// 墓碑回收阈值：墓碑数超过「存活数 × 该比例」才回收（默认 0.2，即 20%）
     pub compact_ratio: f64,
+    /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
+    pub persist: Persist,
+}
+
+/// 持久化配置。两件事分开：快照是「基线」，WAL 是「基线上的增量」。
+#[derive(Clone, Debug, Default)]
+pub struct Persist {
+    /// 快照文件路径（空 = 不快照，每次都全量扫盘）
+    pub snapshot: Option<PathBuf>,
+    /// WAL 路径（空 = 不记日志，崩溃会丢两次 checkpoint 之间的变更）
+    pub wal: Option<PathBuf>,
+    /// 定时 checkpoint 间隔
+    pub interval: std::time::Duration,
+    /// WAL 超过这么多字节就强制 checkpoint（不等定时）
+    pub wal_max: u64,
+    /// 增量段总量超过基线的 1/ratio 就合并成新基线（对齐 Go 的 `deltaMergeRatio`）
+    pub delta_ratio: u32,
+    /// 增量段份数安全阀（对齐 Go 的 `maxDeltaFiles`）
+    pub delta_max: usize,
+}
+
+/// 一次 checkpoint 的结果（只用来打日志）。
+pub enum Checkpoint {
+    /// 没挂载根目录 / 没有新变更，什么都没做
+    Skipped,
+    /// 封了一份增量段（毫秒级）
+    Delta { seq: u32, bytes: u64 },
+    /// 重写整份基线（1M 约 1–2s），并删掉全部增量段
+    Full(u64),
 }
 
 /// 一次增量对账的结果（打日志用）
@@ -78,67 +107,160 @@ pub struct SearchPage {
 }
 
 impl Service {
-    /// 启动入口：`snapshot` 非空时先试加载快照（命中就不再扫盘），扫盘完立刻写一份。
+    /// 启动入口：快照命中就直接加载（跳过扫盘），然后重放 WAL；没命中就扫盘、
+    /// 写一份新基线并清空 WAL。
     pub fn open(
         roots: &[String],
         exclude_suffix: &[String],
         cache_ttl: std::time::Duration,
-        snapshot: Option<&Path>,
+        persist: &Persist,
     ) -> io::Result<Self> {
-        if let Some(p) = snapshot {
+        if let Some(p) = persist.snapshot.as_deref() {
             if p.exists() {
                 let t0 = std::time::Instant::now();
                 match crate::persist::snapshot::load(p, roots) {
-                    Ok(Some(engine)) => {
+                    Ok(Some(mut engine)) => {
                         eprintln!(
                             "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘）",
                             engine.store.len(),
                             engine.ngram.parts().0.len(),
                             t0.elapsed().as_millis()
                         );
-                        return Ok(Self::with_engine(engine, roots, exclude_suffix, cache_ttl));
+                        // 快照 = 基线；增量段 = 基线之后几次 checkpoint 的封存；WAL = 最后一次之后
+                        // 顺序必须是「增量段升序 → 活动日志」，否则旧变更会盖掉新的
+                        let mut logs: Vec<PathBuf> = crate::persist::delta::paths(p);
+                        if let Some(w) = persist.wal.as_deref() {
+                            match engine.attach_wal(w) {
+                                Ok(()) => logs.push(w.to_path_buf()),
+                                Err(err) => {
+                                    eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
+                                }
+                            }
+                        }
+                        if !logs.is_empty() {
+                            let t1 = std::time::Instant::now();
+                            match engine.replay_logs(&logs) {
+                                Ok((up, del)) if up + del > 0 => eprintln!(
+                                    "[sfsd] 重放 {} 份增量 + WAL: {up} upsert / {del} delete，{}ms",
+                                    logs.len(),
+                                    t1.elapsed().as_millis()
+                                ),
+                                Ok(_) => {}
+                                Err(err) => eprintln!("[sfsd] 重放失败（索引可能落后）: {err}"),
+                            }
+                        }
+                        let mut me = Self::with_engine(engine, roots, exclude_suffix, cache_ttl);
+                        me.persist = persist.clone();
+                        return Ok(me);
                     }
                     Ok(None) => {}
                     Err(why) => eprintln!("[sfsd] 快照不可用，改为扫盘: {why}"),
                 }
             }
         }
-        let me = Self::build(roots, exclude_suffix, cache_ttl)?;
-        if let Some(p) = snapshot {
-            // 一个根都没挂上时写快照等于把「空索引」盖到好快照上（下次启动就读到 119 字节的
-            // 空文件，白丢一次全量扫盘），所以这种情况直接不写。
-            if roots.is_empty() {
-                eprintln!("[sfsd] 没有已挂载的根目录，跳过快照落盘（不覆盖已有快照）");
-                return Ok(me);
+        let mut me = Self::build(roots, exclude_suffix, cache_ttl)?;
+        me.persist = persist.clone();
+        // 一个根都没挂上时写快照等于把「空索引」盖到好快照上（下次启动就读到 119 字节的
+        // 空文件，白丢一次全量扫盘），所以这种情况直接不写。
+        if roots.is_empty() {
+            eprintln!("[sfsd] 没有已挂载的根目录，跳过快照落盘（不覆盖已有快照）");
+            return Ok(me);
+        }
+        let mut e = me.engine.write().unwrap_or_else(|x| x.into_inner());
+        // 扫盘期间没开日志（新引擎 wal 为空），写完基线再挂上
+        if let Some(w) = persist.wal.as_deref() {
+            if let Err(err) = e.attach_wal(w) {
+                eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
             }
+        }
+        if let Some(p) = persist.snapshot.as_deref() {
             let t0 = std::time::Instant::now();
-            let mut e = me.engine.write().unwrap_or_else(|x| x.into_inner());
             match crate::persist::snapshot::save(&mut e, roots, p) {
-                Ok(n) => eprintln!(
-                    "[sfsd] 快照已写 {}（{:.1}MB），{}ms",
-                    p.display(),
-                    n as f64 / 1048576.0,
-                    t0.elapsed().as_millis()
-                ),
+                Ok(n) => {
+                    eprintln!(
+                        "[sfsd] 快照已写 {}（{:.1}MB），{}ms（WAL 清空）",
+                        p.display(),
+                        n as f64 / 1048576.0,
+                        t0.elapsed().as_millis()
+                    );
+                    if let Some(w) = e.wal.as_mut() {
+                        if let Err(err) = w.truncate() {
+                            eprintln!("[sfsd] WAL 清空失败: {err}");
+                        }
+                    }
+                }
                 Err(err) => eprintln!("[sfsd] 快照写盘失败（不影响服务）: {err}"),
             }
         }
+        drop(e);
         Ok(me)
     }
 
-    /// 把当前索引写成快照（定时落盘 / 手动触发）。
+    /// 当前 WAL 字节数（0 = 没挂日志或已清空）。
+    pub fn wal_bytes(&self) -> u64 {
+        let e = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        e.wal_bytes()
+    }
+
+    /// 把当前索引写成**全量快照**并清空日志与所有增量段（冷启动、合并、手动 force）。
     ///
-    /// 写盘期间持写锁（1M 规模约 1–2 秒），期间查询会排队；这是「定时 checkpoint」
-    /// 的固有代价，Go 侧同样要拿写锁落盘。
+    /// 写盘期间持写锁（1M 规模约 1–2 秒），期间查询会排队；这是「全量落盘」的固有代价。
     pub fn save_snapshot(&self, roots: &[String], path: &Path) -> io::Result<u64> {
         if roots.is_empty() {
             return Ok(0);
         }
         let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
         let n = crate::persist::snapshot::save(&mut e, roots, path)?;
+        // 顺序很重要：快照先 rename 成功，再清 WAL。中间崩了也不怕——重放是幂等的
+        // （upsert 命中已存在节点只更新元数据，delete 命中已删节点是空操作）。
+        if let Some(w) = e.wal.as_mut() {
+            if let Err(err) = w.truncate() {
+                eprintln!("[sfsd] WAL 清空失败（下次启动会重放旧记录，结果不变）: {err}");
+            }
+        }
         drop(e);
+        // 新基线已经包含全部节点，旧增量段必须扔掉，否则会被重复重放（幂等，但白读）
+        if let Err(err) = crate::persist::delta::remove_all(path) {
+            eprintln!("[sfsd] 清理旧增量段失败: {err}");
+        }
         self.cache.clear_all();
         Ok(n)
+    }
+
+    /// 定时 checkpoint：**优先封增量段**，到量才重写全量基线（对齐 Go 的 `CheckpointNow`）。
+    ///
+    /// 返回 (模式, 字节/份数)：「delta」= 封了一份增量段（开销毫秒级），
+    /// 「full」= 重写整份基线（1M 约 0.7–1.4s）并清掉全部增量段。
+    pub fn checkpoint(&self, roots: &[String], base: &Path) -> io::Result<Checkpoint> {
+        if roots.is_empty() {
+            return Ok(Checkpoint::Skipped);
+        }
+        let ratio = self.persist.delta_ratio.max(1);
+        let max_files = self.persist.delta_max.max(1);
+        if crate::persist::delta::should_merge(base, ratio, max_files) {
+            let n = self.save_snapshot(roots, base)?;
+            return Ok(Checkpoint::Full(n));
+        }
+        // 脏节点过半时增量并不比全量小，还多一份合并成本（Go 的 needFull 判据）
+        let wal = self.wal_bytes();
+        if wal > 0 {
+            if let Ok(m) = std::fs::metadata(base) {
+                if m.len() > 0 && wal.saturating_mul(2) > m.len() {
+                    let n = self.save_snapshot(roots, base)?;
+                    return Ok(Checkpoint::Full(n));
+                }
+            }
+        }
+        let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
+        let seq = crate::persist::delta::next_seq(base);
+        let target = crate::persist::delta::delta_path(base, seq);
+        let size_before = e.wal_bytes();
+        let sealed = e.seal_wal_to(&target)?;
+        drop(e);
+        if !sealed {
+            return Ok(Checkpoint::Skipped);
+        }
+        Ok(Checkpoint::Delta { seq, bytes: size_before })
     }
 
     /// 纯扫盘建库（`rebuild_all` 用：重建就是要重扫，不看快照）。
@@ -176,6 +298,7 @@ impl Service {
             invalid: Mutex::new(HashSet::new()),
             retention_days: 30,
             compact_ratio: 0.2,
+            persist: Persist::default(),
         }
     }
 
@@ -218,12 +341,18 @@ impl Service {
             None => ".".to_string(),
         };
         let mtime = e.store.mtime[id as usize];
+        let is_dir = e.store.is_dir[id as usize];
+        // 目录的 `size` 这里记的是**当前累计值**。Go 侧这个字段取决于事件顺序：
+        // `rm -rf dir` 时子项先被删、每删一个从目录 Size 里扣掉，目录自己删时可能
+        // 已经是 0；如果目录节点先被记进历史则还是累计值（实测同一天两种结果都出现过）。
+        // 两种都对得上其中一半，所以直接记当前值，不做特判。
+        let size = e.store.size[id as usize] as i64;
         h.record(Row {
             path,
             name: e.name_of(id).to_string(),
             parent,
-            is_dir: e.store.is_dir[id as usize],
-            size: e.store.size[id as usize] as i64,
+            is_dir,
+            size,
             mod_time: mtime,
             mod_time_ns: mtime.saturating_mul(1_000_000_000),
             deleted_at: history::now_secs(),
@@ -379,7 +508,7 @@ impl Service {
                                 let id = e.insert(&name, dir_id, size, mtime, is_dir);
                                 if is_dir {
                                     // 搬进来/新建的目录可能自带内容，立刻补扫
-                                    let _ = walk(&mut e, Path::new(&full), id, &self.exclude);
+                                    let _ = walk_insert(&mut e, Path::new(&full), id, &self.exclude);
                                     e.roll_subtree_sizes(id);
                                     let bytes = e.store.size[id as usize] as i64;
                                     if bytes > 0 {
@@ -397,7 +526,7 @@ impl Service {
                                     e.remove_subtree(c);
                                     let id = e.insert(&name, dir_id, size, mtime, is_dir);
                                     if is_dir {
-                                        let _ = walk(&mut e, Path::new(&full), id, &self.exclude);
+                                        let _ = walk_insert(&mut e, Path::new(&full), id, &self.exclude);
                                         e.roll_subtree_sizes(id);
                                         let bytes = e.store.size[id as usize] as i64;
                                         if bytes > 0 {
@@ -549,6 +678,29 @@ impl Service {
                 Err(p) => p.into_inner(),
             };
             *e = new_engine;
+            // 全量重建 = 换了一个新引擎：WAL 要重挂，基线要重写（旧快照与新索引不一致，
+            // 留着的话下次启动会拿旧基线覆盖重建结果）
+            if let Some(w) = self.persist.wal.as_deref() {
+                if let Err(err) = e.attach_wal(w) {
+                    eprintln!("[sfsd] 重建后 WAL 打开失败: {err}");
+                }
+            }
+            if let Some(p) = self.persist.snapshot.as_deref() {
+                let t0 = std::time::Instant::now();
+                match crate::persist::snapshot::save(&mut e, roots, p) {
+                    Ok(n) => {
+                        eprintln!(
+                            "[sfsd] 重建后基线已写（{:.1}MB），{}ms",
+                            n as f64 / 1048576.0,
+                            t0.elapsed().as_millis()
+                        );
+                        if let Some(w) = e.wal.as_mut() {
+                            let _ = w.truncate();
+                        }
+                    }
+                    Err(err) => eprintln!("[sfsd] 重建后基线写盘失败: {err}"),
+                }
+            }
         }
         match self.roots.lock() {
             Ok(mut g) => *g = roots.to_vec(),
@@ -660,6 +812,47 @@ fn paginate(dirs: &[u32], files: &[u32], file_type: u8, offset: usize, limit: us
         }
     }
     (total, page)
+}
+
+/// 增量场景专用补扫：和 `walk` 一样按字典序插入，但走 **`Engine::insert`**
+/// （会把名字写进倒排）。建库路径不能用它——建库要的是 `push_node` 攒结构，
+/// 最后 `finish_build` 一次性建 CSR。
+fn walk_insert(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String]) -> io::Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(()),
+    };
+    let mut ents: Vec<(Vec<u8>, std::path::PathBuf)> = rd
+        .flatten()
+        .map(|ent| (ent.file_name().to_string_lossy().as_bytes().to_vec(), ent.path()))
+        .collect();
+    ents.sort();
+    for (name_bytes, path) in ents {
+        let name = match std::str::from_utf8(&name_bytes) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if exclude_suffix.iter().any(|s| name.ends_with(s.as_str())) {
+            continue;
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let id = engine.insert(name, parent, size, mtime, is_dir);
+        if is_dir {
+            walk_insert(engine, &path, id, exclude_suffix)?;
+        }
+    }
+    Ok(())
 }
 
 fn walk(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String]) -> io::Result<()> {

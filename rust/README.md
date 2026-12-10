@@ -113,6 +113,19 @@ snapshotInterval: 300    # 快照定时落盘（秒），0 = 只在扫盘后写�
 
 实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
 
+**增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(64) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
+
+实测（`dltest.sh` / `mgtest.sh`）：202k 语料改 3 个文件只写 2312B 增量，日志「checkpoint：增量段 index.db.0.delta 封存 0.2KB」；`maxDeltaFiles: 3` 时第 3 段后「重写基线 3473B（增量链到量，旧增量已清）」；重启「重放 2 份增量 + WAL: 3 upsert / 0 delete」，新文件可搜到。
+
+**迁移工具 `sfs_migrate`（`src/bin/`）**：直接读 Go 的 `IDXGO126` 基线 + `DLTGO001` 增量，按下标 DFS 先序把 Go 的稀疏 id 重映射成紧凑 id，`push_node` 建结构后 `finish_build` 一次直构 CSR + 目录大小 + 排序数组，落一份 Rust 快照——切生产不用重扫盘。
+
+```bash
+sfs_migrate --go /opt/sfs/index.db --root /mnt/data --out /opt/sfs/index.rust.db
+sfs_migrate --go ./index.db --root /mnt/data --out /tmp/x.db --dump   # 调试：只打印读到的节点
+```
+
+两个坑：① Go 快照里节点的名字是**完整路径**，而 Rust 结构层存 basename——照抄全路径会让「部」这类出现在目录名里的关键词命中整棵子树（同一语料 202080 vs 40）；② **不解析 Go 的 `index.wal`**，Go 非正常退出那一窗变更要等上线后对账/watch 补。实测 202k：读 102ms + 重建 229ms + 写 59ms = **530ms**（冷扫盘 1.6s+），五个关键词 total 与 Go 逐项一致；带增量时「应用 1 份增量，当前 202092 条」，两个探针文件迁移后可搜到（`migdelta202k.sh`）。
+
 
 新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
 
@@ -181,8 +194,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 ## 尚未实现
 
 - 上传/回收站相关（`/filess/upload`、`mkdir`、`rename`、`recycle`）——Go 侧对应能力尚未接入服务层
-- 读 Go 的旧快照（`sfs-migrate`：`index.db` 格式迁移）；目前只认自己的 `SFSIDX01`
-- Go 的 delta 多段增量（`index.db.N.delta` + `deltaMergeRatio` 合并策略）未移植，Rust 是单文件 WAL 靠 checkpoint 清
+- 迁移时解析 Go 的 `index.wal`（`sfs_migrate` 只读基线与增量段，非正常退出那一窗靠上线后对账补）
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化
 - `Total` 在长关键词（>gram_max）时的 `contains` 复核
@@ -194,6 +206,8 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，15/18 语义一致，其余是 id 序号/目录 size 口径差） | 已跑 |
 | `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
 | `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
+| `dltest.sh` / `mgtest.sh` | 增量段封存、到量合并成新基线 | 全绿 |
+| `migdelta.sh` / `migdelta202k.sh` | `sfs_migrate` 读 Go 基线 + 增量段 | 全绿（202k：530ms，探针命中） |
 | `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |
 | `gen_corpus.py` + `cmp_api.py` | 读路径集合对拍 | 已跑 |
 | `smoke.py` | 端到端冒烟（30 断言） | 30/30 PASS |

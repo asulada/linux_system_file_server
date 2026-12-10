@@ -63,7 +63,7 @@ pub fn register_invalid(svc: &Service, name: &str) -> u64 {
             Err(p) => p.into_inner(),
         };
         let id = e.insert(name, 0, 0, history::now_secs(), false);
-        e.stable_of(id)
+        e.public_id(id)
     };
     {
         let mut inv = match svc.invalid.lock() {

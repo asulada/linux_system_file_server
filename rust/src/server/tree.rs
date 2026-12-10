@@ -322,11 +322,14 @@ fn walk_subtree<F: FnMut(u32) -> bool>(e: &Engine, root: u32, descend: bool, mut
     while let Some(cur) = stack.pop() {
         let mut c = e.store.first_child[cur as usize];
         while c != NO_NODE {
+            // 先计数、后过滤：Go 删节点时不会把它从父的 `TreeMap[parent]` 里摘掉，
+            // 所以父目录的 `list` 仍会「数到」这个已删子项（随后 `Nodes` 里查不到而跳过）。
+            // 我们的墓碑正好等价于那条残留条目，照 Go 一起数进去才能对上 `scanned`。
+            scanned += 1;
             if !e.store.alive[c as usize] {
                 c = e.store.next_sibling[c as usize];
                 continue;
             }
-            scanned += 1;
             if !f(c) {
                 return scanned;
             }
@@ -498,7 +501,7 @@ pub fn list_dir(
         items: page
             .iter()
             .map(|&id| ListItem {
-                id: e.stable_of(id),
+                id: e.public_id(id),
                 name: e.name_of(id).to_string(),
                 path: Service::path_of(e, id),
                 size: e.store.size[id as usize],
@@ -715,7 +718,7 @@ pub fn query_change(
             return mt < before_mod_time;
         }
         // 游标里存的是对外 stable id；内部下标顺序与它一致，比较等价
-        e.stable_of(id) < before_id
+        e.public_id(id) < before_id
     };
 
     let root_id = resolve(e, &p).ok_or_else(|| not_indexed(&p, "首次扫描"))?;
@@ -765,7 +768,7 @@ pub fn query_change(
     let truncated = count > returned;
     let (next_mod_time, next_id) = if has_more && returned > 0 {
         let last = hits[returned - 1];
-        (last.0, e.stable_of(last.1))
+        (last.0, e.public_id(last.1))
     } else {
         (0, 0)
     };
@@ -774,7 +777,7 @@ pub fn query_change(
         .iter()
         .map(|&(mt, id)| {
             (
-                e.stable_of(id),
+                e.public_id(id),
                 e.name_of(id).to_string(),
                 Service::path_of(e, id),
                 e.store.size[id as usize],

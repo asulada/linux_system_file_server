@@ -164,6 +164,11 @@ pub struct Engine {
     pub dirs: RoaringBitmap,
     /// 目录累计大小是否已经卷算过（`finish_build` 幂等用）
     pub sizes_rolled: bool,
+    /// 变更日志（`persist::wal`）；`None` = 不落盘（单机 bench、只读副本）。
+    pub wal: Option<crate::persist::wal::Wal>,
+    /// 重放/建库期间关日志：否则会把「加载」当成「变更」，日志自我繁殖
+    /// （对应 Go 的 `dirtyEnabled` / `replaying` 两个开关）。
+    log_suspended: bool,
 }
 
 impl Engine {
@@ -186,6 +191,8 @@ impl Engine {
             },
             dirs,
             sizes_rolled: false,
+            wal: None,
+            log_suspended: false,
         }
     }
 
@@ -199,6 +206,7 @@ impl Engine {
         if is_dir {
             self.dirs.insert(id);
         }
+        self.log_upsert(id, name, size, mtime, is_dir);
         id
     }
 
@@ -250,13 +258,183 @@ impl Engine {
 
     /// 逻辑删除：打墓碑即可，倒排与排序数组都不动（查询时按 `alive` 过滤）。
     pub fn remove(&mut self, id: u32) {
+        let was_alive = self.store.alive.get(id as usize).copied().unwrap_or(false);
+        let sid = self.store.stable_of(id);
         self.dirs.remove(id);
         self.store.remove(id);
+        if was_alive {
+            self.log_delete(sid);
+        }
     }
 
     /// 结构变过（增量增删）后重排三份排序数组。1M 条约 140ms，只在需要时调。
     pub fn rebuild_sort_arrays(&mut self) {
         self.sort = SortIndexes::build(&self.store, &self.pool);
+    }
+
+    // ---------- 变更日志（WAL） ----------
+
+    /// 挂上变更日志：之后的 `push_node`/`touch`/`remove*` 都追加写盘。
+    pub fn attach_wal(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        // 父目录不存在就先建：冷启动时快照目录可能还没被创建，WAL 打不开就
+        // 等于「崩溃丢变更」，而用户没理由为此手工 mkdir。
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        self.wal = Some(crate::persist::wal::Wal::open(path)?);
+        Ok(())
+    }
+
+    /// 当前日志字节数（定时 checkpoint 的判据）。
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.as_ref().map(|w| w.bytes()).unwrap_or(0)
+    }
+
+    /// 日志是否只有文件头（没东西可封存）。
+    pub fn wal_is_empty(&self) -> bool {
+        self.wal.as_ref().map(|w| w.is_empty()).unwrap_or(true)
+    }
+
+    /// 把活动日志封存成增量段（checkpoint 的非合并路径）。返回是否真的封了一份。
+    pub fn seal_wal_to(&mut self, target: &std::path::Path) -> std::io::Result<bool> {
+        if self.wal_is_empty() {
+            return Ok(false);
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match self.wal.as_mut() {
+            Some(w) => w.seal(target).map(|_| true),
+            None => Ok(false),
+        }
+    }
+
+    /// 建库/重建期间关日志（否则扫盘会把整个磁盘记成「变更」）。
+    pub fn suspend_log(&mut self) {
+        self.log_suspended = true;
+    }
+
+    pub fn resume_log(&mut self) {
+        self.log_suspended = false;
+    }
+
+    /// 记一条 upsert。字段由调用方传入（`push_node` 有现成的，`touch` 回查名字池）。
+    fn log_upsert(&mut self, id: u32, name: &str, size: u64, mtime: i64, is_dir: bool) {
+        if self.log_suspended || id == 0 || self.wal.is_none() {
+            return;
+        }
+        let parent = self.store.parent[id as usize];
+        let parent_stable = if parent == NO_NODE { 0 } else { self.store.stable_of(parent) };
+        let stable = self.store.stable_of(id);
+        if let Some(w) = self.wal.as_mut() {
+            // 日志写失败不阻断业务：内存索引已经生效，最坏丢这一段重放
+            let _ = w.append_upsert(stable, parent_stable, name, size, mtime, is_dir);
+        }
+    }
+
+    fn log_delete(&mut self, stable: u64) {
+        if self.log_suspended || self.wal.is_none() {
+            return;
+        }
+        if let Some(w) = self.wal.as_mut() {
+            let _ = w.append_delete(stable);
+        }
+    }
+
+    /// 重放单个日志/增量段（启动时在「快照加载完成」之后调用）。返回 (upsert 条数, delete 条数)。
+    ///
+    /// 幂等：upsert 命中已存在的 stable 只更新元数据，delete 命中已删节点是空操作，
+    /// 所以「快照已落盘、WAL 还没清空」时重复重放不会出错。
+    pub fn replay_wal(&mut self, path: &std::path::Path) -> Result<(usize, usize), String> {
+        self.replay_logs(&[path.to_path_buf()])
+    }
+
+    /// 按顺序重放多个日志/增量段，**只重算一次**目录大小与排序数组。
+    ///
+    /// 顺序必须是「增量段按序号升序，最后才是活动日志」，否则新的变更会被旧的覆盖。
+    pub fn replay_logs(&mut self, paths: &[std::path::PathBuf]) -> Result<(usize, usize), String> {
+        let mut all = Vec::new();
+        for p in paths {
+            all.extend(crate::persist::wal::read(p)?);
+        }
+        if all.is_empty() {
+            return Ok((0, 0));
+        }
+        let recs = all;
+        let was = self.log_suspended;
+        self.log_suspended = true;
+        let (mut upserts, mut deletes) = (0usize, 0usize);
+        for r in recs {
+            match r {
+                crate::persist::wal::Record::Upsert {
+                    stable,
+                    parent_stable,
+                    name,
+                    size,
+                    mtime,
+                    is_dir,
+                } => {
+                    if let Some(d) = self.store.index_of(stable) {
+                        if !self.store.alive[d as usize] {
+                            continue;
+                        }
+                        self.store.size[d as usize] = size;
+                        self.store.mtime[d as usize] = mtime;
+                        upserts += 1;
+                    } else if let Some(p) = self.store.index_of(parent_stable) {
+                        let (off, len) = self.pool.intern(&name);
+                        let id = self.store.push_stable(stable, off, len, p, size, mtime, is_dir);
+                        if is_dir {
+                            self.dirs.insert(id);
+                        }
+                        // 新节点的名字要进倒排，否则重启后搜不到它
+                        self.ngram.add(&name, id);
+                        upserts += 1;
+                    }
+                    // 父节点不存在（父的记录被 checkpoint 吃掉了）：丢掉这条，父靠扫盘补
+                }
+                crate::persist::wal::Record::Delete { stable } => {
+                    if let Some(d) = self.store.index_of(stable) {
+                        self.remove_subtree(d);
+                        deletes += 1;
+                    }
+                }
+            }
+        }
+        self.log_suspended = was;
+        if upserts > 0 || deletes > 0 {
+            // 重放里没有走 `ancestors_add`，目录大小要整体重算；排序数组同理
+            self.rebuild_dir_sizes();
+            self.rebuild_sort_arrays();
+        }
+        Ok((upserts, deletes))
+    }
+
+    /// 自底向上重算所有目录的累计字节（等价 Go 的 `rebuildDirSizes`）。
+    pub fn rebuild_dir_sizes(&mut self) {
+        let NodeStore {
+            size,
+            parent,
+            is_dir,
+            alive,
+            ..
+        } = &mut self.store;
+        for i in 0..size.len() {
+            if is_dir[i] {
+                size[i] = 0;
+            }
+        }
+        for id in (1..size.len()).rev() {
+            if !alive[id] {
+                continue;
+            }
+            let p = parent[id];
+            if p != NO_NODE && alive[p as usize] {
+                let v = size[id];
+                size[p as usize] += v;
+            }
+        }
+        self.sizes_rolled = true;
     }
 
     /// 存活节点数。
@@ -406,10 +584,25 @@ impl Engine {
             }
         }
         self.store.mtime[id as usize] = mtime;
+        let off = self.store.name_off[id as usize];
+        let len = self.store.name_len[id as usize];
+        let name = self.pool.get(off, len).to_string();
+        let (now_size, now_mtime, is_dir) = (
+            self.store.size[id as usize],
+            self.store.mtime[id as usize],
+            self.store.is_dir[id as usize],
+        );
+        self.log_upsert(id, &name, now_size, now_mtime, is_dir);
     }
 
     /// 删除整棵子树：逐个打墓碑，并把子树字节数从祖先里扣掉。返回删掉的节点数。
     pub fn remove_subtree(&mut self, id: u32) -> usize {
+        let root_alive = self.store.alive.get(id as usize).copied().unwrap_or(false);
+        let root_stable = self.store.stable_of(id);
+        // 整棵子树只写**一条** delete 记录（重放时按 stable 找到根再展开删），
+        // 否则删掉一个 10 万节点的目录就是 10 万条日志。
+        let was = self.log_suspended;
+        self.log_suspended = true;
         let mut stack = vec![id];
         let mut total_bytes = 0i64;
         let mut n = 0usize;
@@ -431,6 +624,10 @@ impl Engine {
         }
         if total_bytes != 0 {
             self.ancestors_add(id, -total_bytes);
+        }
+        self.log_suspended = was;
+        if root_alive {
+            self.log_delete(root_stable);
         }
         n
     }
@@ -691,6 +888,11 @@ impl Engine {
         self.store.stable_of(id)
     }
 
+    /// 发给前端的 id（目录不带高位，与 Go 一致）。
+    pub fn public_id(&self, id: u32) -> u64 {
+        self.store.public_id(id)
+    }
+
     /// 从快照还原引擎（目录位图按 `is_dir` 重建）。
     pub fn from_parts(
         store: NodeStore,
@@ -711,6 +913,8 @@ impl Engine {
             sort,
             dirs,
             sizes_rolled: true,
+            wal: None,
+            log_suspended: false,
         }
     }
 
