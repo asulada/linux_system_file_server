@@ -68,10 +68,10 @@ pub fn gram_hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-#[derive(Clone, Copy)]
-struct Ent {
-    start: u32,
-    count: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct Ent {
+    pub start: u32,
+    pub count: u32,
 }
 
 impl Ent {
@@ -535,6 +535,45 @@ impl NgramIndex {
 
     pub fn footprint(&self) -> usize {
         self.keys.len() * 8 + self.ent.len() * std::mem::size_of::<Ent>() + self.postings.len() * 4
+    }
+
+    // ---------- 快照存取 ----------
+
+    /// 快照用的三段原始数据（`keys` 升序、`ent[i]` 指向 `postings` 的区间）。
+    pub fn parts(&self) -> (&[u64], &[Ent], &[u32]) {
+        (&self.keys, &self.ent, &self.postings)
+    }
+
+    pub fn lens(&self) -> (u8, u8) {
+        (self.min_len, self.max_len)
+    }
+
+    /// 从快照恢复（增量段为空）。
+    pub fn from_parts(
+        min_len: u8,
+        max_len: u8,
+        keys: Vec<u64>,
+        ent: Vec<Ent>,
+        postings: Vec<u32>,
+    ) -> Self {
+        let base_ids = postings.len() as u32;
+        NgramIndex {
+            min_len,
+            max_len,
+            keys,
+            ent,
+            postings,
+            delta: FxMap::default(),
+            base_ids,
+            delta_ids: 0,
+        }
+    }
+
+    /// 落盘前把增量段并进基线，保证快照里只有一份数据。
+    pub fn merge_delta(&mut self) {
+        if !self.delta.is_empty() {
+            self.compact();
+        }
     }
 }
 

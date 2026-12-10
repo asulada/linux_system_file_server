@@ -14,6 +14,7 @@ pub mod engine;
 pub mod gen;
 pub mod ngram;
 pub mod node;
+pub mod persist;
 pub mod pool;
 pub mod server;
 pub mod sortidx;

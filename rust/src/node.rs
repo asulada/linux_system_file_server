@@ -161,6 +161,97 @@ impl NodeStore {
         self.live
     }
 
+    // ---------- 快照存取 ----------
+
+    /// 各列（快照按列落盘，加载时整体重建 `by_stable`）。
+    #[allow(clippy::type_complexity)]
+    pub fn columns(
+        &self,
+    ) -> (
+        &[bool],
+        &[u32],
+        &[u32],
+        &[u32],
+        &[u32],
+        &[u32],
+        &[u64],
+        &[i64],
+        &[bool],
+        &[u64],
+        u64,
+    ) {
+        (
+            &self.alive,
+            &self.name_off,
+            &self.name_len,
+            &self.parent,
+            &self.first_child,
+            &self.next_sibling,
+            &self.size,
+            &self.mtime,
+            &self.is_dir,
+            &self.stable,
+            self.next_stable,
+        )
+    }
+
+    /// 从快照恢复（列长度必须一致）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_columns(
+        alive: Vec<bool>,
+        name_off: Vec<u32>,
+        name_len: Vec<u32>,
+        parent: Vec<u32>,
+        first_child: Vec<u32>,
+        next_sibling: Vec<u32>,
+        size: Vec<u64>,
+        mtime: Vec<i64>,
+        is_dir: Vec<bool>,
+        stable: Vec<u64>,
+        next_stable: u64,
+    ) -> Result<Self, String> {
+        let n = alive.len();
+        if [
+            name_off.len(),
+            name_len.len(),
+            parent.len(),
+            first_child.len(),
+            next_sibling.len(),
+            size.len(),
+            mtime.len(),
+            is_dir.len(),
+            stable.len(),
+        ]
+        .iter()
+        .any(|&l| l != n)
+        {
+            return Err("快照列长度不一致".to_string());
+        }
+        let mut by_stable: FxMap<u32> = FxMap::default();
+        by_stable.reserve(n / 4);
+        let live = alive.iter().filter(|&&a| a).count();
+        for id in 0..n {
+            if alive[id] {
+                by_stable.insert(stable[id], id as u32);
+            }
+        }
+        Ok(NodeStore {
+            alive,
+            name_off,
+            name_len,
+            parent,
+            first_child,
+            next_sibling,
+            size,
+            mtime,
+            is_dir,
+            live,
+            stable,
+            by_stable,
+            next_stable,
+        })
+    }
+
     /// 墓碑数（已删但槽位还占着的节点）。
     pub fn dead(&self) -> usize {
         self.alive.len().saturating_sub(self.live)

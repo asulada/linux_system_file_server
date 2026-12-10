@@ -78,6 +78,70 @@ pub struct SearchPage {
 }
 
 impl Service {
+    /// 启动入口：`snapshot` 非空时先试加载快照（命中就不再扫盘），扫盘完立刻写一份。
+    pub fn open(
+        roots: &[String],
+        exclude_suffix: &[String],
+        cache_ttl: std::time::Duration,
+        snapshot: Option<&Path>,
+    ) -> io::Result<Self> {
+        if let Some(p) = snapshot {
+            if p.exists() {
+                let t0 = std::time::Instant::now();
+                match crate::persist::snapshot::load(p, roots) {
+                    Ok(Some(engine)) => {
+                        eprintln!(
+                            "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘）",
+                            engine.store.len(),
+                            engine.ngram.parts().0.len(),
+                            t0.elapsed().as_millis()
+                        );
+                        return Ok(Self::with_engine(engine, roots, exclude_suffix, cache_ttl));
+                    }
+                    Ok(None) => {}
+                    Err(why) => eprintln!("[sfsd] 快照不可用，改为扫盘: {why}"),
+                }
+            }
+        }
+        let me = Self::build(roots, exclude_suffix, cache_ttl)?;
+        if let Some(p) = snapshot {
+            // 一个根都没挂上时写快照等于把「空索引」盖到好快照上（下次启动就读到 119 字节的
+            // 空文件，白丢一次全量扫盘），所以这种情况直接不写。
+            if roots.is_empty() {
+                eprintln!("[sfsd] 没有已挂载的根目录，跳过快照落盘（不覆盖已有快照）");
+                return Ok(me);
+            }
+            let t0 = std::time::Instant::now();
+            let mut e = me.engine.write().unwrap_or_else(|x| x.into_inner());
+            match crate::persist::snapshot::save(&mut e, roots, p) {
+                Ok(n) => eprintln!(
+                    "[sfsd] 快照已写 {}（{:.1}MB），{}ms",
+                    p.display(),
+                    n as f64 / 1048576.0,
+                    t0.elapsed().as_millis()
+                ),
+                Err(err) => eprintln!("[sfsd] 快照写盘失败（不影响服务）: {err}"),
+            }
+        }
+        Ok(me)
+    }
+
+    /// 把当前索引写成快照（定时落盘 / 手动触发）。
+    ///
+    /// 写盘期间持写锁（1M 规模约 1–2 秒），期间查询会排队；这是「定时 checkpoint」
+    /// 的固有代价，Go 侧同样要拿写锁落盘。
+    pub fn save_snapshot(&self, roots: &[String], path: &Path) -> io::Result<u64> {
+        if roots.is_empty() {
+            return Ok(0);
+        }
+        let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
+        let n = crate::persist::snapshot::save(&mut e, roots, path)?;
+        drop(e);
+        self.cache.clear_all();
+        Ok(n)
+    }
+
+    /// 纯扫盘建库（`rebuild_all` 用：重建就是要重扫，不看快照）。
     pub fn build(roots: &[String], exclude_suffix: &[String], cache_ttl: std::time::Duration) -> io::Result<Self> {
         let mut engine = Engine::new(1 << 16);
         for root in roots {
@@ -91,7 +155,16 @@ impl Service {
             walk(&mut engine, p, root_id, exclude_suffix)?;
         }
         engine.finish_build();
-        Ok(Self {
+        Ok(Self::with_engine(engine, roots, exclude_suffix, cache_ttl))
+    }
+
+    fn with_engine(
+        engine: Engine,
+        roots: &[String],
+        exclude_suffix: &[String],
+        cache_ttl: std::time::Duration,
+    ) -> Self {
+        Self {
             engine: RwLock::new(engine),
             cache: SearchCache::new(cache_ttl),
             roots: Mutex::new(roots.to_vec()),
@@ -103,7 +176,7 @@ impl Service {
             invalid: Mutex::new(HashSet::new()),
             retention_days: 30,
             compact_ratio: 0.2,
-        })
+        }
     }
 
     /// 挂上删除历史（`serve` 在 `Service` 变成 `Arc` 之后调，因为过滤需要回查父目录）。

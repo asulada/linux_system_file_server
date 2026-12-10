@@ -92,6 +92,18 @@ pub struct Config {
     /// 设 0 表示每次删除后都回收（压测/对拍用，正常部署别开）。
     #[serde(default = "default_compact_ratio", rename = "compactDeadRatio")]
     pub compact_dead_ratio: f64,
+    /// 索引快照路径（对齐 Go 的 `index.db`）。**空 = 不快照**（默认，行为与之前一致）。
+    /// 设了之后：启动先试加载（命中就不扫盘），扫盘完立刻写一份，之后每
+    /// `snapshotInterval` 秒覆盖一次。
+    #[serde(default, rename = "snapshotPath")]
+    pub snapshot_path: String,
+    /// 快照自动落盘周期（秒），默认 300；0 = 只在启动/扫盘后写一次。
+    #[serde(default = "default_snapshot_interval", rename = "snapshotInterval")]
+    pub snapshot_interval: u64,
+}
+
+fn default_snapshot_interval() -> u64 {
+    300
 }
 
 fn default_compact_ratio() -> f64 {
@@ -150,6 +162,8 @@ impl Default for Config {
             watch_debounce_ms: default_debounce(),
             mount_check_interval: default_mount_check(),
             compact_dead_ratio: default_compact_ratio(),
+            snapshot_path: String::new(),
+            snapshot_interval: default_snapshot_interval(),
         }
     }
 }
@@ -261,15 +275,57 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         eprintln!("[sfsd] 没有已挂载的根目录：先起服务、空索引，盘挂上后自动接上");
     }
 
-    let mut svc = Service::build(
+    let snapshot: Option<PathBuf> = {
+        let p = cfg.snapshot_path.trim();
+        if p.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(p))
+        }
+    };
+    let mut svc = Service::open(
         &ready_roots,
         &cfg.exclude_suffix,
         Duration::from_secs(300), // 对齐 Go 的 CacheTTL = 5min
+        snapshot.as_deref(),
     )?;
     svc.strict = cfg.strict_keywords;
     svc.retention_days = cfg.history_retention_days;
     svc.compact_ratio = cfg.compact_dead_ratio;
     let svc = Arc::new(svc);
+
+    // 快照定时落盘。进程没有信号处理（kill -9 就走了），所以靠这个把
+    // 「上次落盘 → 现在」的窗口缩到 `snapshotInterval` 秒；崩溃后最多丢这一窗。
+    if let Some(p) = snapshot.clone() {
+        if cfg.snapshot_interval > 0 {
+            let weak = Arc::downgrade(&svc);
+            let secs = cfg.snapshot_interval;
+            let spawned = std::thread::Builder::new()
+                .name("snapshot".to_string())
+                .spawn(move || {
+                    let mut last = std::time::Instant::now();
+                    loop {
+                        std::thread::sleep(Duration::from_secs(5));
+                        if last.elapsed() < Duration::from_secs(secs) {
+                            continue;
+                        }
+                        last = std::time::Instant::now();
+                        let s = match weak.upgrade() {
+                            Some(s) => s,
+                            None => return,
+                        };
+                        let roots = s.roots_snapshot();
+                        match s.save_snapshot(&roots, &p) {
+                            Ok(n) => eprintln!("[sfsd] 快照定时落盘 {:.1}MB", n as f64 / 1048576.0),
+                            Err(e) => eprintln!("[sfsd] 快照定时落盘失败: {e}"),
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                eprintln!("[sfsd] 快照线程启动失败，快照只在启动时写一次");
+            }
+        }
+    }
 
     // 删除历史：只有 historyEnabled=true 且 historyPath 非空才开（与 Go 一致）
     if cfg.history_enabled && !cfg.history_path.trim().is_empty() {

@@ -83,6 +83,6 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 6,1
 
 | 事项 | 状态 | 说明 |
 |---|---|---|
-| P0 对外 id 稳定 | **部分完成（2026-12-10）** | `NodeStore` 加 `stable`/`by_stable`：对外 id 是 u64 自增 + 目录高位，与 Go 的 `Nodes` 键同语义；`compact()` 重排下标不动 id；HTTP 层 `id`/`nextId`/无效集合全部改用 stable id。**未完成部分**：重启与 `rebuild_all` 仍重新分配 id（Go 依赖全量扫盘时同样如此），要跨重启稳定必须等 P1 快照持久化 stable 表。 |
-| P1 快照落盘 | 未开始 | 落地后冷启动不再是全量扫盘（202 万约 8.8s、1M 约 28s）。 |
+| P0 对外 id 稳定 | **完成（2026-12-10）** | `NodeStore` 加 `stable`/`by_stable`：对外 id 是 u64 自增 + 目录高位，与 Go 的 `Nodes` 键同语义；`compact()` 重排下标不动 id；HTTP 层 `id`/`nextId`/无效集合全部改用 stable id。快照载入后 id 与落盘时逐位相同（1M 首屏 50 条 id/size/path 一致）。 |
+| P1 快照落盘 | **完成（2026-12-10）** | `rust/src/persist/snapshot.rs`：列式二进制 + FNV-1a 校验 + `.tmp`/`rename`；`snapshotPath`/`snapshotInterval` 配置，启动先试加载、扫盘完即落盘、之后定时覆盖。1M 冷启动 14.6s → 热启动 1.28s（快照 351.9MB，加载 1.13s），七关键词与首屏 50 条逐行一致；损坏 / 根目录不一致 / 未挂载时自动退回扫盘且不覆盖旧快照。**未完成**：无 WAL，崩溃窗口最多丢一个 `snapshotInterval`；落盘期间持写锁（1M 约 0.7s）。 |
 | P2 WAL + delta | 未开始 | 键必须用 stable id，否则切树回放会错位。 |

@@ -32,6 +32,18 @@ impl NamePool {
     pub fn bytes(&self) -> u64 {
         self.data.capacity() as u64
     }
+
+    /// 快照用：整块字节（节点名按 (off,len) 切片，顺序就是落盘顺序）。
+    pub fn as_bytes(&self) -> &[u8] {
+        self.data.as_bytes()
+    }
+
+    /// 从快照恢复。
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        String::from_utf8(bytes)
+            .map(|data| Self { data })
+            .map_err(|e| format!("名字池不是合法 UTF-8: {e}"))
+    }
 }
 
 impl Default for NamePool {

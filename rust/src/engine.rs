@@ -691,6 +691,29 @@ impl Engine {
         self.store.stable_of(id)
     }
 
+    /// 从快照还原引擎（目录位图按 `is_dir` 重建）。
+    pub fn from_parts(
+        store: NodeStore,
+        pool: NamePool,
+        ngram: NgramIndex,
+        sort: SortIndexes,
+    ) -> Self {
+        let mut dirs = RoaringBitmap::new();
+        for id in 0..store.len() {
+            if store.is_dir[id] {
+                dirs.insert(id as u32);
+            }
+        }
+        Self {
+            store,
+            pool,
+            ngram,
+            sort,
+            dirs,
+            sizes_rolled: true,
+        }
+    }
+
     /// 对外 id → 内部下标（已删/不存在返回 `None`）。跨 `compact()` 稳定。
     #[inline]
     pub fn index_of(&self, sid: u64) -> Option<u32> {
