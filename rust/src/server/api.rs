@@ -88,14 +88,15 @@ pub fn search(svc: &Service, body: &Value) -> Value {
             continue;
         }
         let i = id as usize;
+        let sid = e.stable_of(id);
         results.push(json!({
-            "id": id,
+            "id": sid,
             "name": e.name_of(id),
             "size": e.store.size[i],
             "path": Service::path_of(&e, id),
             "modTime": e.store.mtime[i],
             "isDir": e.store.is_dir[i],
-            "invalid": inv.contains(&id),
+            "invalid": inv.contains(&sid),
         }));
     }
     drop(e);

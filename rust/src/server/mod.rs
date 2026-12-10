@@ -88,6 +88,14 @@ pub struct Config {
     /// 未挂载的根不会进索引，挂上后再自动接上。
     #[serde(default = "default_mount_check", rename = "mountCheckInterval")]
     pub mount_check_interval: u64,
+    /// 墓碑回收阈值：墓碑数 / 存活数 超过它才回收一次（默认 0.2）。
+    /// 设 0 表示每次删除后都回收（压测/对拍用，正常部署别开）。
+    #[serde(default = "default_compact_ratio", rename = "compactDeadRatio")]
+    pub compact_dead_ratio: f64,
+}
+
+fn default_compact_ratio() -> f64 {
+    0.2
 }
 
 fn default_mount_check() -> u64 {
@@ -141,6 +149,7 @@ impl Default for Config {
             watch: default_true(),
             watch_debounce_ms: default_debounce(),
             mount_check_interval: default_mount_check(),
+            compact_dead_ratio: default_compact_ratio(),
         }
     }
 }
@@ -259,6 +268,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     )?;
     svc.strict = cfg.strict_keywords;
     svc.retention_days = cfg.history_retention_days;
+    svc.compact_ratio = cfg.compact_dead_ratio;
     let svc = Arc::new(svc);
 
     // 删除历史：只有 historyEnabled=true 且 historyPath 非空才开（与 Go 一致）

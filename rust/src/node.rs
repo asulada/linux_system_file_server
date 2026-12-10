@@ -1,7 +1,23 @@
-//! 节点存储：结构体数组（SoA），id 就是数组下标（u32）。
+//! 节点存储：结构体数组（SoA），**内部 id 就是数组下标（u32）**。
 //! 替代 Go 侧的 `map[uint64]*FileNode`：1M 节点下 SoA 约 30MB，map 要 100MB+。
+//!
+//! 对外暴露的 id 是 `stable`（u64，自增、永不复用、目录带 `IS_DIR_MASK` 高位），
+//! 语义与 Go 的 `Nodes` 键一致（`main/file_entity.go:70`）。下标只活在引擎内部：
+//! `compact()` 会重排下标，`stable` 不受影响，所以前端分页、历史记录、无效集合
+//! 都按 stable 走。
+
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+use crate::ngram::FxHasher;
+
+/// 对外 id → 槽位的哈希表（复用倒排那套 Fx 哈希，避免 SipHash 拖慢热路径）。
+type FxMap<V> = HashMap<u64, V, BuildHasherDefault<FxHasher>>;
 
 pub const NO_NODE: u32 = u32::MAX;
+
+/// 目录位：与 Go 的 `IsDirMask` 相同（`main/file_entity.go:70`）。
+pub const IS_DIR_MASK: u64 = 1 << 63;
 
 pub struct NodeStore {
     pub alive: Vec<bool>,
@@ -13,6 +29,15 @@ pub struct NodeStore {
     pub size: Vec<u64>,
     pub mtime: Vec<i64>,
     pub is_dir: Vec<bool>,
+    /// 存活节点数（`len() - live()` 就是墓碑数）。删除只翻 `alive` 位，靠它记账，
+    /// 否则每次判断要不要回收都要扫一遍 `alive`。
+    pub live: usize,
+    /// 槽位 → 对外 id（u64，自增 + 目录高位）。与 `alive` 等长。
+    pub stable: Vec<u64>,
+    /// 对外 id → 槽位。删除后摘掉（同一路径重建会拿到新的 stable id）。
+    pub by_stable: FxMap<u32>,
+    /// 下一个可分配的对外 id（单调递增，`compact()` 不回退）。
+    pub next_stable: u64,
 }
 
 impl NodeStore {
@@ -27,6 +52,10 @@ impl NodeStore {
             size: Vec::with_capacity(n),
             mtime: Vec::with_capacity(n),
             is_dir: Vec::with_capacity(n),
+            live: 0,
+            stable: Vec::with_capacity(n),
+            by_stable: FxMap::default(),
+            next_stable: 0,
         }
     }
 
@@ -38,7 +67,7 @@ impl NodeStore {
         self.alive.is_empty()
     }
 
-    /// 追加一个节点，返回其 id。父节点的 children 链表头插。
+    /// 追加一个节点，返回其**内部下标**（对外 id 用 `stable_of`）。父节点的 children 链表头插。
     #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
@@ -49,7 +78,27 @@ impl NodeStore {
         mtime: i64,
         is_dir: bool,
     ) -> u32 {
+        let sid = self.next_stable;
+        self.next_stable += 1;
+        let sid = if is_dir { sid | IS_DIR_MASK } else { sid };
+        self.push_stable(sid, name_off, name_len, parent, size, mtime, is_dir)
+    }
+
+    /// 同 `push`，但指定对外 id（`compact()` 搬槽位、快照加载都用它保住 id）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_stable(
+        &mut self,
+        sid: u64,
+        name_off: u32,
+        name_len: u32,
+        parent: u32,
+        size: u64,
+        mtime: i64,
+        is_dir: bool,
+    ) -> u32 {
         let id = self.alive.len() as u32;
+        self.stable.push(sid);
+        self.by_stable.insert(sid, id);
         self.alive.push(true);
         self.name_off.push(name_off);
         self.name_len.push(name_len);
@@ -59,6 +108,11 @@ impl NodeStore {
         self.size.push(size);
         self.mtime.push(mtime);
         self.is_dir.push(is_dir);
+        self.live += 1;
+        let plain = sid & !IS_DIR_MASK;
+        if plain >= self.next_stable {
+            self.next_stable = plain + 1;
+        }
         if parent != NO_NODE {
             let old_first = self.first_child[parent as usize];
             self.first_child[parent as usize] = id;
@@ -67,11 +121,49 @@ impl NodeStore {
         id
     }
 
-    /// 标记删除（不回收 id，与 Go 侧 `lastID` 单调递增一致）。
+    /// 标记删除（下标不回收，对外 id 也不同时摘掉）。
     pub fn remove(&mut self, id: u32) {
-        if (id as usize) < self.alive.len() {
+        if (id as usize) < self.alive.len() && self.alive[id as usize] {
             self.alive[id as usize] = false;
+            self.live = self.live.saturating_sub(1);
+            let sid = self.stable[id as usize];
+            self.by_stable.remove(&sid);
         }
+    }
+
+    /// 对外 id。墓碑也返回原值（历史/日志用）。
+    #[inline]
+    pub fn stable_of(&self, id: u32) -> u64 {
+        self.stable.get(id as usize).copied().unwrap_or(0)
+    }
+
+    /// 对外 id → 内部下标；已删或不存在返回 `None`。
+    #[inline]
+    pub fn index_of(&self, sid: u64) -> Option<u32> {
+        self.by_stable.get(&sid).copied()
+    }
+
+    /// 直接指定对外 id（快照加载用；调用方负责同时推进 `next_stable`）。
+    pub fn adopt_stable(&mut self, id: u32, sid: u64) {
+        if let Some(&cur) = self.stable.get(id as usize) {
+            self.by_stable.remove(&cur);
+            self.stable[id as usize] = sid;
+            self.by_stable.insert(sid, id);
+            let plain = sid & !IS_DIR_MASK;
+            if plain >= self.next_stable {
+                self.next_stable = plain + 1;
+            }
+        }
+    }
+
+    /// 存活节点数。
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    /// 墓碑数（已删但槽位还占着的节点）。
+    pub fn dead(&self) -> usize {
+        self.alive.len().saturating_sub(self.live)
     }
 
     pub fn children(&self, id: u32) -> Children<'_> {
@@ -115,6 +207,9 @@ impl NodeStore {
             + 8 * self.size.capacity() as u64
             + 8 * self.mtime.capacity() as u64
             + self.is_dir.capacity() as u64
+            // 对外 id 层：slot→stable 每节点 8B，stable→slot 的哈希表按 ~24B/条估
+            + 8 * self.stable.capacity() as u64
+            + 24 * self.by_stable.len() as u64
     }
 }
 

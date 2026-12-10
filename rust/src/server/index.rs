@@ -37,10 +37,13 @@ pub struct Service {
     pub strict: bool,
     /// 删除历史（`historyPath` 为空时是 `None`，对应 Go 的「功能关闭」）
     pub history: Mutex<Option<std::sync::Arc<History>>>,
-    /// 运行时注入的无效名字节点（Go 的 `FileNode.Invalid`），只活在内存里
-    pub invalid: Mutex<HashSet<u32>>,
+    /// 运行时注入的无效名字节点（Go 的 `FileNode.Invalid`），只活在内存里。
+    /// 键是**对外 stable id（u64）**，下标重排（`compact`）后依然有效。
+    pub invalid: Mutex<HashSet<u64>>,
     /// 删除历史保留天数（`historyRetentionDays`，默认 30）
     pub retention_days: i64,
+    /// 墓碑回收阈值：墓碑数超过「存活数 × 该比例」才回收（默认 0.2，即 20%）
+    pub compact_ratio: f64,
 }
 
 /// 一次增量对账的结果（打日志用）
@@ -99,6 +102,7 @@ impl Service {
             history: Mutex::new(None),
             invalid: Mutex::new(HashSet::new()),
             retention_days: 30,
+            compact_ratio: 0.2,
         })
     }
 
@@ -393,7 +397,7 @@ impl Service {
     }
 
     /// 当前「无效名称」节点集合的快照（`list`/`search` 回 `invalid` 标记用）。
-    pub fn invalid_snapshot(&self) -> HashSet<u32> {
+    pub fn invalid_snapshot(&self) -> HashSet<u64> {
         match self.invalid.lock() {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
@@ -418,6 +422,41 @@ impl Service {
     }
 
     /// 全量重建（内核事件队列溢出时用），语义等同 Go 的 rescan。
+    /// (存活, 墓碑) 节点数。
+    pub fn size_counts(&self) -> (usize, usize) {
+        let e = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        (e.live_len(), e.dead_len())
+    }
+
+    /// 回收墓碑：只搬内存，不重扫盘。
+    ///
+    /// `force = false` 时按 `compact_ratio` 判阈值（墓碑 > 存活 × 0.2）。
+    /// 返回 (回收前节点数, 回收后节点数)；没触发或没有墓碑返回 `None`。
+    pub fn compact(&self, force: bool) -> Option<(usize, usize)> {
+        let (live, dead) = self.size_counts();
+        if dead == 0 {
+            return None;
+        }
+        if !force && (dead as f64) <= (live as f64) * self.compact_ratio {
+            return None;
+        }
+        let old = live + dead;
+        let _map = {
+            let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
+            e.compact()
+        };
+        // 无效集合存的是 stable id，重排下标不影响它——不需要重映射。
+        self.cache.clear_all();
+        self.sort_dirty
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Some((old, live))
+    }
+
+    /// 删除路径的统一收口：墓碑占比超阈值才回收，平时是一次读锁 + 两个整数比较。
+    pub fn maybe_compact(&self) -> Option<(usize, usize)> {
+        self.compact(false)
+    }
+
     pub fn rebuild_all(&self, roots: &[String]) -> ReconcileStats {
         let begin = std::time::Instant::now();
         let mut st = ReconcileStats::default();

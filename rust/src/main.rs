@@ -13,7 +13,7 @@ use std::env;
 
 fn usage() -> ! {
     eprintln!(
-        "用法:\n  sfs-index bench [--nodes N] [--conc C] [--rounds R] [--gram-min 1] [--gram-max 10]\n  sfs-index query [--nodes N] [--kw 关键词] [--sort 0|1|2] [--order 0|1] [--offset N] [--limit N] [--ft 0|1|2]"
+        "用法:\n  sfs-index bench [--nodes N] [--conc C] [--rounds R] [--gram-min 1] [--gram-max 10]\n  sfs-index compact [--nodes N] [--gram-min 1] [--gram-max 10]\n  sfs-index query [--nodes N] [--kw 关键词] [--sort 0|1|2] [--order 0|1] [--offset N] [--limit N] [--ft 0|1|2]"
     );
     std::process::exit(2);
 }
@@ -92,6 +92,7 @@ fn main() {
 
     match cmd {
         "bench" => bench::run(nodes, conc, rounds, gram_min, gram_max),
+        "compact" => bench::compact_run(nodes, gram_min, gram_max),
         "query" => {
             let (e, build) = gen::build_tree(nodes, gram_min, gram_max);
             let (rss, hwm) = bench::rss_kb();

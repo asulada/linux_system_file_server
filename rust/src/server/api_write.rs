@@ -55,24 +55,25 @@ fn as_name_list(v: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
     }
 }
 
-/// 注入一个无效名字节点，返回 id。
-pub fn register_invalid(svc: &Service, name: &str) -> u32 {
-    let id = {
+/// 注入一个无效名字节点，返回**对外 stable id**。
+pub fn register_invalid(svc: &Service, name: &str) -> u64 {
+    let sid = {
         let mut e = match svc.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
-        e.insert(name, 0, 0, history::now_secs(), false)
+        let id = e.insert(name, 0, 0, history::now_secs(), false);
+        e.stable_of(id)
     };
     {
         let mut inv = match svc.invalid.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        inv.insert(id);
+        inv.insert(sid);
     }
     svc.cache.invalidate_by_new_file(name);
-    id
+    sid
 }
 
 pub fn create(svc: &Service, body: &serde_json::Value) -> Reply {
@@ -126,43 +127,50 @@ pub fn delete(svc: &Service, body: &serde_json::Value) -> Reply {
         std::collections::HashMap::new();
     reasons.insert(path.clone(), "deleted");
     let _ = svc.reconcile_reasoned(&[parent], &reasons);
+    // 墓碑占比超阈值就顺手回收一次（只搬内存，不重扫盘）
+    let _ = svc.maybe_compact();
     (200, envelope(200, "删除成功", None))
 }
 
 pub fn delete_invalid(svc: &Service, body: &serde_json::Value) -> Reply {
-    let id = match body.get("id").and_then(|v| v.as_i64()) {
-        Some(v) if v >= 0 => v as u32,
+    // 前端传的是对外 stable id（u64，目录带高位），先换成内部下标
+    let sid = match body.get("id").and_then(|v| v.as_u64()) {
+        Some(v) => v,
         _ => return (200, envelope(199, "无效的 ID 类型", None)),
+    };
+    let idx = {
+        let e = match svc.engine.read() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        e.index_of(sid)
     };
     {
         let mut inv = match svc.invalid.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if !inv.contains(&id) {
+        if !inv.contains(&sid) {
             drop(inv);
-            let e = match svc.engine.read() {
-                Ok(e) => e,
-                Err(p) => p.into_inner(),
-            };
-            let exists = (id as usize) < e.store.len() && e.store.alive[id as usize];
-            drop(e);
-            return if exists {
+            return if idx.is_some() {
                 (400, envelope(400, "该节点不是无效节点", None))
             } else {
                 (404, envelope(404, "节点不存在", None))
             };
         }
-        inv.remove(&id);
+        inv.remove(&sid);
     }
-    {
-        let mut e = match svc.engine.write() {
-            Ok(e) => e,
-            Err(p) => p.into_inner(),
-        };
-        e.remove(id);
+    if let Some(id) = idx {
+        {
+            let mut e = match svc.engine.write() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            e.remove(id);
+        }
+        svc.cache.invalidate_ids(&[id]);
     }
-    svc.cache.invalidate_ids(&[id]);
+    let _ = svc.maybe_compact();
     (200, envelope(200, "删除成功", None))
 }
 
@@ -177,8 +185,8 @@ pub fn export_invalid(svc: &Service) -> (String, Vec<u8>) {
         Err(p) => p.into_inner(),
     };
     let mut names: Vec<String> = Vec::with_capacity(inv.len());
-    for &id in inv.iter() {
-        if (id as usize) < e.store.len() && e.store.alive[id as usize] {
+    for &sid in inv.iter() {
+        if let Some(id) = e.index_of(sid) {
             names.push(e.name_of(id).to_string());
         }
     }

@@ -52,7 +52,6 @@ pub struct BenchReport {
     pub gram_total: usize,
     pub nonempty_grams: usize,
 }
-
 pub fn run(nodes: usize, conc: usize, rounds: usize, gram_min: usize, gram_max: usize) {
     let (rss0, _) = rss_kb();
     let (e, build) = build_tree(nodes, gram_min, gram_max);
@@ -173,4 +172,140 @@ pub fn query_one(e: &Engine, kw: &str, sort_by: u8, order: u8, offset: usize, li
             e.store.is_dir[id as usize]
         );
     }
+}
+
+/// 墓碑回收基准：建库 → 删掉约 30% 节点（只打墓碑）→ `compact()` 重排，
+/// 再逐关键词复核「搜索出来的名字集合」与回收前一致。
+pub fn compact_run(nodes: usize, gram_min: usize, gram_max: usize) {
+    let (mut e, build) = build_tree(nodes, gram_min, gram_max);
+    let (rss_build, hwm_build) = rss_kb();
+    println!(
+        "建库 {:.2}s 节点 {} 个（存活 {}），RSS {:.3}GB 峰值 {:.3}GB",
+        build.as_secs_f64(),
+        e.store.len(),
+        e.live_len(),
+        rss_build as f64 / 1048576.0,
+        hwm_build as f64 / 1048576.0
+    );
+
+    // 只删**文件**（目录留着，父子链不会断），约 1/3
+    let mut removed = 0usize;
+    for id in 1..e.store.len() {
+        if !e.store.is_dir[id] && id % 3 == 0 {
+            e.remove(id as u32);
+            removed += 1;
+        }
+    }
+    let (rss_dead, _) = rss_kb();
+    println!(
+        "打墓碑：删掉 {} 个文件，存活 {} / 槽位 {}，RSS {:.3}GB",
+        removed,
+        e.live_len(),
+        e.store.len(),
+        rss_dead as f64 / 1048576.0
+    );
+
+    // 全量关键词结果的名字集合（回收前后必须逐字节相同）；
+    // 同时记下首屏 (路径, 对外 id)，用来验证「回收后同一个文件 id 不变」
+    let snapshot = |e: &Engine| -> Vec<(String, u64, Vec<String>, Vec<(String, u64)>)> {
+        let mut out = Vec::new();
+        for kw in KEYWORDS {
+            let mut names = Vec::new();
+            for &(sb, ob) in COMBOS {
+                let q = mk_query(kw, sb, ob);
+                let r = e.search(&q);
+                for id in r.ids {
+                    names.push(e.name_of(id).to_string());
+                }
+            }
+            names.sort();
+            let q = mk_query(kw, SORT_BY_TIME, ORDER_DESC);
+            let r = e.search(&q);
+            let ids: Vec<(String, u64)> = r
+                .ids
+                .iter()
+                .map(|&id| (crate::server::index::Service::path_of(e, id), e.stable_of(id)))
+                .collect();
+            out.push((kw.to_string(), r.total, names, ids));
+        }
+        out
+    };
+    let before = snapshot(&e);
+
+    let t0 = Instant::now();
+    let map = e.compact();
+    let cost = t0.elapsed();
+    let (rss_after, _) = rss_kb();
+    println!(
+        "compact 耗时 {:.1}ms：槽位 {} → {}，RSS {:.3}GB → {:.3}GB",
+        cost.as_secs_f64() * 1000.0,
+        map.len(),
+        e.store.len(),
+        rss_dead as f64 / 1048576.0,
+        rss_after as f64 / 1048576.0
+    );
+
+    // 结构自检：父子链必须闭合（除 0 号根，每个存活节点都能从父节点走到）
+    let mut orphans = 0usize;
+    let mut reached = 0usize;
+    let mut stack = vec![0u32];
+    while let Some(id) = stack.pop() {
+        reached += 1;
+        for c in e.store.children(id) {
+            stack.push(c);
+        }
+    }
+    for id in 1..e.store.len() as u32 {
+        if e.store.parent[id as usize] == crate::node::NO_NODE {
+            orphans += 1;
+        }
+    }
+    println!(
+        "结构自检：存活 {}，从根遍历可达 {}，孤儿 {}",
+        e.live_len(),
+        reached,
+        orphans
+    );
+
+    let after = snapshot(&e);
+    let mut bad = 0;
+    let mut id_drift = 0;
+    for ((kw0, total0, names0, ids0), (_kw1, total1, names1, ids1)) in
+        before.iter().zip(after.iter())
+    {
+        if total0 != total1 || names0 != names1 {
+            bad += 1;
+            println!(
+                "  ✗ {}: total {} → {}，首屏名字集合 {} vs {}",
+                kw0,
+                total0,
+                total1,
+                names0.len(),
+                names1.len()
+            );
+        } else if ids0 != ids1 {
+            // 同一个文件回收后拿到了别的 id —— 前端分页/无效集合就会错位
+            id_drift += 1;
+            let diff = ids0
+                .iter()
+                .zip(ids1.iter())
+                .find(|(a, b)| a != b)
+                .map(|(a, b)| format!("{}: {} → {}", a.0, a.1, b.1))
+                .unwrap_or_default();
+            println!("  ✗ {}: 首屏 id 变了（{}）", kw0, diff);
+        } else {
+            println!(
+                "  ✓ {}: total {}，首屏名字集合 {} 条一致，对外 id 全部不变",
+                kw0,
+                total0,
+                names0.len()
+            );
+        }
+    }
+    println!(
+        "复核：{} / {} 个关键词一致，id 漂移 {} 个",
+        KEYWORDS.len() - bad,
+        KEYWORDS.len(),
+        id_drift
+    );
 }

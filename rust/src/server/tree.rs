@@ -366,7 +366,8 @@ fn check_path(req_path: &str) -> QResult<String> {
 // ---------------------------------------------------------------- list
 
 pub struct ListItem {
-    pub id: u32,
+    /// 对外 stable id（u64），不是内部下标
+    pub id: u64,
     pub name: String,
     pub path: String,
     pub size: u64,
@@ -497,7 +498,7 @@ pub fn list_dir(
         items: page
             .iter()
             .map(|&id| ListItem {
-                id,
+                id: e.stable_of(id),
                 name: e.name_of(id).to_string(),
                 path: Service::path_of(e, id),
                 size: e.store.size[id as usize],
@@ -657,7 +658,7 @@ pub struct ChangeOut {
     pub latest_mod_time: i64,
     pub scanned: usize,
     pub elapsed_ms: f64,
-    pub files: Vec<(u32, String, String, u64, i64, bool)>, // (id, name, path, size, mtime, is_dir)
+    pub files: Vec<(u64, String, String, u64, i64, bool)>, // (stable id, name, path, size, mtime, is_dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,7 +714,8 @@ pub fn query_change(
         if mt != before_mod_time {
             return mt < before_mod_time;
         }
-        (id as u64) < before_id
+        // 游标里存的是对外 stable id；内部下标顺序与它一致，比较等价
+        e.stable_of(id) < before_id
     };
 
     let root_id = resolve(e, &p).ok_or_else(|| not_indexed(&p, "首次扫描"))?;
@@ -763,7 +765,7 @@ pub fn query_change(
     let truncated = count > returned;
     let (next_mod_time, next_id) = if has_more && returned > 0 {
         let last = hits[returned - 1];
-        (last.0, last.1 as u64)
+        (last.0, e.stable_of(last.1))
     } else {
         (0, 0)
     };
@@ -772,7 +774,7 @@ pub fn query_change(
         .iter()
         .map(|&(mt, id)| {
             (
-                id,
+                e.stable_of(id),
                 e.name_of(id).to_string(),
                 Service::path_of(e, id),
                 e.store.size[id as usize],

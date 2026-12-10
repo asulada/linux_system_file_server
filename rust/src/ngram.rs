@@ -422,8 +422,52 @@ impl NgramIndex {
         self.delta.shrink_to(0);
     }
 
-    // ---------- 查询（零分配）----------
+    /// 按 id 重映射表重写倒排（`map[旧id] = 新id`，墓碑写 `NO_NODE`）。
+    ///
+    /// 只做搬运，不碰磁盘：所有条目顺序保持升序（映射单调），空的 gram 整条丢掉。
+    /// 用于结构层 `compact()` 之后让倒排跟新 id 对齐。
+    pub fn remap(&mut self, map: &[u32]) {
+        let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len());
+        let mut ent: Vec<Ent> = Vec::with_capacity(self.ent.len());
+        let mut post: Vec<u32> = Vec::with_capacity(self.postings.len());
+        for (i, &k) in self.keys.iter().enumerate() {
+            let start = post.len() as u32;
+            for &id in self.ent[i].slice(&self.postings) {
+                let nid = map.get(id as usize).copied().unwrap_or(crate::node::NO_NODE);
+                if nid != crate::node::NO_NODE {
+                    post.push(nid);
+                }
+            }
+            let count = post.len() as u32 - start;
+            if count > 0 {
+                keys.push(k);
+                ent.push(Ent { start, count });
+            }
+        }
+        self.keys = keys;
+        self.ent = ent;
+        self.postings = post;
+        self.base_ids = self.postings.len() as u32;
 
+        // 增量段同样重映射，空的键直接丢
+        let mut delta_ids = 0u32;
+        self.delta.retain(|_, v| {
+            let mut w = 0usize;
+            for i in 0..v.len() {
+                let nid = map.get(v[i] as usize).copied().unwrap_or(crate::node::NO_NODE);
+                if nid != crate::node::NO_NODE {
+                    v[w] = nid;
+                    w += 1;
+                }
+            }
+            v.truncate(w);
+            delta_ids += w as u32;
+            w > 0
+        });
+        self.delta_ids = delta_ids;
+    }
+
+    // ---------- 查询（零分配）----------
     #[inline]
     fn find_hash(&self, h: u64) -> Option<usize> {
         self.keys.binary_search(&h).ok()

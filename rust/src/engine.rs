@@ -259,6 +259,107 @@ impl Engine {
         self.sort = SortIndexes::build(&self.store, &self.pool);
     }
 
+    /// 存活节点数。
+    pub fn live_len(&self) -> usize {
+        self.store.live()
+    }
+
+    /// 墓碑数（删了但槽位还占着）。
+    pub fn dead_len(&self) -> usize {
+        self.store.dead()
+    }
+
+    /// 回收墓碑：**只重排内存，不重扫盘**。
+    ///
+    /// 把存活节点按旧 id 顺序压成 `0..存活数` 的连续区间，跟着搬的有：结构数组、
+    /// 名字池、倒排（含增量段）、三份排序数组、目录位图。返回 `map[旧id] = 新id`
+    /// （墓碑项是 `NO_NODE`），调用方据此改写自己手里存着的 id 集合。
+    ///
+    /// 1M 节点约 200–400ms，大头是 6000 万条 posting 的重写；比 `rebuild_all`
+    /// 的重新建库（8.8s，要 readdir + stat 整个盘）便宜一个量级。
+    pub fn compact(&mut self) -> Vec<u32> {
+        let n_old = self.store.len();
+        let mut map = vec![NO_NODE; n_old];
+        let mut next = 0u32;
+        for id in 0..n_old {
+            if self.store.alive[id] {
+                map[id] = next;
+                next += 1;
+            }
+        }
+        if next as usize == n_old {
+            return map; // 没有墓碑
+        }
+
+        // 1) 结构数组 + 名字池：按旧 id 升序推入新 store。
+        //    父 id 一定小于子 id，所以推入时父一定已就位；`push` 是头插，
+        //    升序推入刚好还原原来的「新的在前」子节点顺序。
+        let mut pool = NamePool::with_capacity(self.pool.bytes() as usize);
+        let mut ns = NodeStore::with_capacity(next as usize);
+        {
+            let store = &self.store;
+            for id in 0..n_old {
+                if !store.alive[id] {
+                    continue;
+                }
+                let name = self.pool.get(store.name_off[id], store.name_len[id]);
+                let (off, len) = pool.intern(name);
+                let p = store.parent[id];
+                let np = if p == NO_NODE || !store.alive[p as usize] {
+                    NO_NODE
+                } else {
+                    map[p as usize]
+                };
+                // 对外 id 原样搬过去：前端分页、历史、无效集合都不受回收影响
+                ns.push_stable(
+                    store.stable[id],
+                    off,
+                    len,
+                    np,
+                    store.size[id],
+                    store.mtime[id],
+                    store.is_dir[id],
+                );
+            }
+        }
+
+        // 2) 三份排序数组：滤掉墓碑、换新 id（映射单调，顺序不变）
+        let remap_arr = |v: &[u32]| -> Vec<u32> {
+            let mut out = Vec::with_capacity(v.len());
+            for &id in v {
+                let nid = map.get(id as usize).copied().unwrap_or(NO_NODE);
+                if nid != NO_NODE {
+                    out.push(nid);
+                }
+            }
+            out
+        };
+        let by_time = remap_arr(&self.sort.by_time);
+        let by_name = remap_arr(&self.sort.by_name);
+        let by_size = remap_arr(&self.sort.by_size);
+
+        // 3) 目录位图重建
+        let mut dirs = RoaringBitmap::new();
+        for id in 0..ns.len() {
+            if ns.is_dir[id] {
+                dirs.insert(id as u32);
+            }
+        }
+
+        // 4) 倒排：丢墓碑条目、换新 id
+        self.ngram.remap(&map);
+
+        self.store = ns;
+        self.pool = pool;
+        self.sort = SortIndexes {
+            by_time,
+            by_name,
+            by_size,
+        };
+        self.dirs = dirs;
+        map
+    }
+
     /// 把 `start` 之后新插入的那棵子树的目录大小卷算出来（子节点 id 一定大于父节点）。
     /// 增量插入时用：`push_node` 只看单个节点，目录的累计字节得事后补。
     pub fn roll_subtree_sizes(&mut self, start: u32) {
@@ -582,6 +683,25 @@ impl Engine {
         let off = self.store.name_off[id as usize];
         let len = self.store.name_len[id as usize];
         self.pool.get(off, len)
+    }
+
+    /// 内部下标 → 对外 id（u64，目录带高位；删了的节点仍返回原值）。
+    #[inline]
+    pub fn stable_of(&self, id: u32) -> u64 {
+        self.store.stable_of(id)
+    }
+
+    /// 对外 id → 内部下标（已删/不存在返回 `None`）。跨 `compact()` 稳定。
+    #[inline]
+    pub fn index_of(&self, sid: u64) -> Option<u32> {
+        self.store.index_of(sid)
+    }
+
+    /// 把一组对外 id 过滤成存活下标（无效集合、缓存 key 用）。
+    pub fn resolve(&self, sids: impl IntoIterator<Item = u64>) -> Vec<u32> {
+        sids.into_iter()
+            .filter_map(|s| self.index_of(s))
+            .collect()
     }
 
     /// 结构占用字节（不含 roaring 位图内部与分配器碎片，仅估算用）。

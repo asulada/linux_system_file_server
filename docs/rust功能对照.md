@@ -78,3 +78,11 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 6,1
 | P1 | 快照落盘 + 加载（`persist/snapshot.rs`） | P0 | 1M 节点冷启动 < 2s；与扫盘结果 diff 为空 |
 | P2 | WAL + delta（`persist/wal.rs`、`persist/delta.rs`） | P1 | kill -9 后重启，索引与磁盘差异仅限崩溃瞬间的变更 |
 | P3 | 定时任务、pprof 替代、SQLite 倒排后端 | — | 按需 |
+
+## 6. 进度
+
+| 事项 | 状态 | 说明 |
+|---|---|---|
+| P0 对外 id 稳定 | **部分完成（2026-12-10）** | `NodeStore` 加 `stable`/`by_stable`：对外 id 是 u64 自增 + 目录高位，与 Go 的 `Nodes` 键同语义；`compact()` 重排下标不动 id；HTTP 层 `id`/`nextId`/无效集合全部改用 stable id。**未完成部分**：重启与 `rebuild_all` 仍重新分配 id（Go 依赖全量扫盘时同样如此），要跨重启稳定必须等 P1 快照持久化 stable 表。 |
+| P1 快照落盘 | 未开始 | 落地后冷启动不再是全量扫盘（202 万约 8.8s、1M 约 28s）。 |
+| P2 WAL + delta | 未开始 | 键必须用 stable id，否则切树回放会错位。 |
