@@ -109,6 +109,11 @@ snapshotInterval: 300    # 快照定时落盘（秒），0 = 只在扫盘后写�
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
+**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。`push_node`/`touch`/`remove`/`remove_subtree` 同步写日志（删子树期间挂起日志）。`walMaxBytes`（默认 16MB）或 `snapshotInterval` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活，也不用 fsync 每条记录。
+
+实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
+
+
 新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
 
 **挂载门禁（对齐 Go `isMountReady`）**：根目录对应的盘没挂上时**不索引**（否则目录存在但内容不可见，等于把索引清空）。周期巡检发现挂上后自动接进索引并补挂 inotify。这是 systemd automount 场景的必备行为，缺失会让「盘没起来 → 索引空」变成静默事故。
@@ -176,7 +181,8 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 ## 尚未实现
 
 - 上传/回收站相关（`/filess/upload`、`mkdir`、`rename`、`recycle`）——Go 侧对应能力尚未接入服务层
-- 持久化（mmap + rkyv 快照、`sfs-migrate` 读 Go 快照）
+- 读 Go 的旧快照（`sfs-migrate`：`index.db` 格式迁移）；目前只认自己的 `SFSIDX01`
+- Go 的 delta 多段增量（`index.db.N.delta` + `deltaMergeRatio` 合并策略）未移植，Rust 是单文件 WAL 靠 checkpoint 清
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化
 - `Total` 在长关键词（>gram_max）时的 `contains` 复核
@@ -185,7 +191,10 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 
 | 脚本 | 用途 | 状态 |
 |---|---|---|
-| `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，17/18 一致） | 已跑 |
+| `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，15/18 语义一致，其余是 id 序号/目录 size 口径差） | 已跑 |
+| `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
+| `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
+| `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |
 | `gen_corpus.py` + `cmp_api.py` | 读路径集合对拍 | 已跑 |
 | `smoke.py` | 端到端冒烟（30 断言） | 30/30 PASS |
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
