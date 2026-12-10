@@ -670,3 +670,40 @@ VM 实测（`/opt/sfs-run/buf1.sh`，PASS=8 FAIL=0）：10 万节点重建 1 m 2
 - 冒烟同时把「不传参数的怪癖」固定成断言：`/filess/search` 不传 `limit`（=0）时 Go 走 `paginate` 的 `limit <= 0` 分支（`main/file_index.go:605`），回 `total=0, offset=真实总数, results=[]`；Rust 逐字复刻。
 - 交付：`rust/smoke.py`（`python3 smoke.py <base> <root>`）。回归入口现在是三段：`s3.sh`+`s3cmp.py`（写路径语义对拍）、`gen_corpus.py`+`cmp_api.py`（读路径集合对拍）、`smoke.py`（端到端冒烟）。
 
+## 2026-12-10 阶段 2/3 接口层平替完成 + 稳定性测试（soak）第一轮结论与待办
+
+**结论**：读、写两路语义已与 Go 对齐（18 用例对拍 + 冒烟 30/30），性能全面达线；2 小时连续读写 soak **零崩溃零错误**（828184 请求、错误 0），但 **RSS 154MB → 256MB**，结构性主因是墓碑槽位永不回收，另有约 4–12KB/次删除 的增长点未定位。
+
+### 稳定事实（2.00 小时，2026-12-10 00:03–02:03，202k 语料，1 写 4 读 + inotify churn）
+
+| 指标 | 起 | 终 |
+|---|---|---|
+| RSS | 153MB | 255MB（峰 255） |
+| 线程 | 12 | 12 |
+| fd | 14 | 12（全程 8–18 摆动） |
+| 请求数 / 错误 | 0 / 0 | 828184 / **0** |
+| p95 延迟 | 52ms | 92ms |
+| 历史表行数 | 0 | 24284 |
+
+- **斜率在减速，不是无界泄漏**：0–60min 46 MB/小时、60–120min 12.6 MB/小时、105–120min 4.3 MB/小时；`VmData 267MB > VmRSS 240MB`（27MB 映射未触达）指向分配器碎片。
+- **墓碑不回收（结构性）**：`rust/src/node.rs:71 pub fn remove` 只把 `alive[id]=false`，`rust/src/node.rs:43 pub fn push` 永远 `id = alive.len()` 追加 —— 删掉的节点永久占位。三条「重建」路径都不处理墓碑：`rust/src/ngram.rs:372 needs_compact()` 阈值 `delta_ids > 4_000_000`（只合并倒排增量层，按 3.5 次插入/秒要 13 天才触发）、`rebuild_sort_arrays` 只重排排序数组、`rebuild_all` 只在启动/挂载接管时整库重扫。真实场景里「删掉一个 100 万节点子树」的 100 万槽位永远留着。
+- **量级对不上**：24284 个新节点 × ~70B 只该涨 1.7MB，实测涨 102MB —— 每删一次约 4–12KB 未释放，第二个增长点未定位。
+- **三个测试侧坑（脚本三轮才有效，不是服务的错）**：① `/filess/login` 的 `data` 直接是 JWT 字符串不是对象；② 信封是 `{"data","message","status"}` 没有 `code`，按 `code` 判成功会误报 82% 错误率；③ `--churn` 默认路径落在被索引 root 之外，inotify 看不见，删的是「索引里不存在的路径」，脚本空转 35 分钟（服务回 200 但不落历史）。
+- **顺带暴露未对拍行为**：删一个还没进索引的路径，Rust 回 `{"message":"删除成功","status":200}` 且不记历史；Go 侧语义未验证。
+
+### 部署约束（必须写进运维文档）
+
+1. **root 必须是挂载点**：Go `isMountReady`（`main/file_watcher.go:38` 起读 `/proc/mounts`，`/` 本身不算）与 Rust `rust/src/server/mount.rs` 同语义；root 落在系统盘（非独立挂载）时两边都**静默不索引**（0 个根目录、无告警）。VM 上可用 `mount --bind 自己 自己` 过门禁。
+2. **静态目录**：Go 把前端用 `embed.FS` 编进二进制（`main/main.go:469`），Rust 从磁盘读 `static_dir`；目录不存在则 `/` 与 `/static/*` 404（启动打警告）。部署时 yaml 的 `static_dir` 必须指到真实前端目录。
+
+### 待办（按优先级）
+
+1. **隔离实验**证明那 102MB 是碎片还是泄漏：4 组 × 1000 次「建→可见→删」对照 —— 换新名字 / 复用同一名字 / `historyEnabled=false` / `--no-watch`。
+2. **墓碑回收**，二选一：(a) 墓碑 > 存活 20% 触发 `rebuild_all`（成本 1.6s/202k、约 8s/1M，重建瞬间 p99 冲高）；(b) `remove` 进 free list、`push` 复用槽位（代价：id 不再单调，需确认缓存与排序数组都按 id 而非序号索引）。
+3. 对拍 Go「删未索引路径」的语义（回包、是否记历史）。
+4. 跑 `rust/kill9.py`（`kill -9` 打在 3s 刷盘窗口里，查 `PRAGMA integrity_check`、重复行、重启可读；表名 `deleted_items`）与 `rust/conc_rw.py`（6 读 2 写，断言「删后 200ms 内必须搜不到」）。
+
+- 交付：`rust/smoke.py`（端到端 30 断言）、`rust/soak.py`（长跑采样 + 斜率结论）、`rust/kill9.py`、`rust/conc_rw.py`（后两个已写未跑）。回归现在是四段：`s3.sh`+`s3cmp.py`、`gen_corpus.py`+`cmp_api.py`、`smoke.py`、`soak.py`。
+- 提交：`6141ed2`（冒烟 + invalid 恒 false 与静态目录静默 404 修复）。
+
+

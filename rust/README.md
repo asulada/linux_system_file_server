@@ -124,6 +124,24 @@ python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
 
 它自己起不了服务，需要先准备好一份根目录和 `go.yaml`（`roots` 指到根、`static_dir` 指到真实前端目录——Go 用 `embed.FS` 把前端编进二进制，Rust 从磁盘读，指错就会 `/` 与 `/static/*` 全 404，启动日志会警告）。VM 上 30/30 PASS。三个容易踩的契约：`/filess/search` 的 data 字段是 `results`、`/filess/history` 是 `items`（两个入口不同名）；`search` 不传 `limit` 时返回 `total=0, offset=真实总数, results=[]`（Go 的 `limit<=0` 分支，已逐字复刻）；`create` 只登记无效名，不落盘。
 
+## 稳定性测试（soak，2026-12-10 00:03–02:03）
+
+```bash
+python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
+```
+
+2 小时连续读写（1 写 4 读 + inotify churn，202k 语料）：请求 828184、**错误 0**、线程恒 12、fd 8–18 摆动、p95 52ms→92ms；**RSS 153MB → 255MB**：
+
+| 窗口 | 斜率 |
+|---|---|
+| 0–60min | 46 MB/小时 |
+| 60–120min | 12.6 MB/小时 |
+| 105–120min | 4.3 MB/小时 |
+
+斜率在减速（逼近平台，`VmData 267MB > VmRSS 240MB` 指向分配器碎片），**但墓碑槽位永不回收是结构性的**：`src/node.rs:71 remove` 只翻 `alive`，`src/node.rs:43 push` 永远追加，三条重建路径（`ngram.rs:372 needs_compact` 阈值 `delta_ids > 4_000_000`、`rebuild_sort_arrays`、只在启动跑的 `rebuild_all`）都不处理墓碑。待办：墓碑 > 存活 20% 触发重建，或 `remove` 进 free list 复用槽位。
+
+同一轮 soak 暴露的部署约束：**root 必须是挂载点**（Go `isMountReady` 与 `src/server/mount.rs` 同语义，`/` 不算挂载），落在系统盘上会静默不索引；`static_dir` 必须指到真实前端目录。
+
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 
 | 指标 | 现在（两遍扫描 + 零分配 + 标记数组） | Go CSR | Go roaring |
@@ -156,3 +174,21 @@ python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化
 - `Total` 在长关键词（>gram_max）时的 `contains` 复核
+
+## 测试脚本
+
+| 脚本 | 用途 | 状态 |
+|---|---|---|
+| `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，17/18 一致） | 已跑 |
+| `gen_corpus.py` + `cmp_api.py` | 读路径集合对拍 | 已跑 |
+| `smoke.py` | 端到端冒烟（30 断言） | 30/30 PASS |
+| `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
+| `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | **未跑** |
+| `conc_rw.py` | 6 读 2 写，断言「删后 200ms 内必须搜不到」（抓缓存脏读） | **未跑** |
+
+## 待办（按优先级）
+
+1. 隔离实验定性那 102MB：4 组 × 1000 次「建→可见→删」对照（新名字 / 同名复用 / 关历史 / 关 watch）。
+2. 墓碑回收：墓碑 > 存活 20% 触发 `rebuild_all`（1.6s/202k），或 `remove` 进 free list 复用槽位（id 不再单调，需确认缓存与排序数组按 id 走）。
+3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
+4. 跑 `kill9.py`、`conc_rw.py`。
