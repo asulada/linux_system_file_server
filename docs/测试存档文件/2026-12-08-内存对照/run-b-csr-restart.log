@@ -1,0 +1,96 @@
+{"level":"INFO","time":"2026-12-08 15:47:30.714","caller":"main/main.go:448","msg":"倒排索引后端: 内存位图（gram 1..10）"}
+{"level":"INFO","time":"2026-12-08 15:47:30.714","caller":"main/file_watcher.go:497","msg":"inotify 监听掩码","watchAttrib":false,"mask":1992}
+{"level":"INFO","time":"2026-12-08 15:47:30.714","caller":"main/file_watcher.go:498","msg":"增量快照合并阈值","maxDeltaFiles":64,"deltaMergeRatio":4}
+{"level":"INFO","time":"2026-12-08 15:47:31.928","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":667,"sys后MB":667,"heap前MB":530,"heap后MB":421}
+{"level":"INFO","time":"2026-12-08 15:47:32.930","caller":"main/file_save.go:162","msg":"已重算目录大小","目录数":2003,"文件字节数":1000050}
+{"level":"INFO","time":"2026-12-08 15:47:32.930","caller":"main/file_watcher.go:571","msg":"热启动：正在从内存恢复监听..."}
+{"level":"INFO","time":"2026-12-08 15:47:32.952","caller":"main/file_watcher.go:599","msg":"热启动：完成"}
+{"level":"INFO","time":"2026-12-08 15:47:33.003","caller":"main/file_task.go:37","msg":"持久化守护协程已启动，下次执行时间: 2026-12-09 03:00:00"}
+{"level":"INFO","time":"2026-12-08 15:47:33.003","caller":"main/file_watcher.go:346","msg":"挂载状态采样已启动","周期":"5s"}
+{"level":"INFO","time":"2026-12-08 15:47:33.004","caller":"main/main.go:459","msg":"删除历史库已就绪: ./deleted.db（保留 30 天）"}
+[GIN-debug] [WARNING] Creating an Engine instance with the Logger and Recovery middleware already attached.
+
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] GET    /static/*filepath         --> main.main.func1 (5 handlers)
+[GIN-debug] GET    /                         --> main.main.func2 (5 handlers)
+[GIN-debug] POST   /filess/login             --> main.login (5 handlers)
+[GIN-debug] POST   /filess/search            --> main.search (6 handlers)
+[GIN-debug] POST   /filess/changed           --> main.changed (6 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (6 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (6 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (6 handlers)
+[GIN-debug] POST   /filess/create            --> main.create (6 handlers)
+[GIN-debug] POST   /filess/delete            --> main.deleteFile (6 handlers)
+[GIN-debug] POST   /filess/deleteInvalid     --> main.deleteInvalid (6 handlers)
+[GIN-debug] POST   /filess/exportInvalid     --> main.exportInvalid (6 handlers)
+[GIN-debug] GET    /filess/openUrl           --> main.openUrl (6 handlers)
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] POST   /filess/changed           --> main.changed (3 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (3 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (3 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (3 handlers)
+{"level":"INFO","time":"2026-12-08 15:47:33.004","caller":"main/main.go:546","msg":"9102端口启动成功"}
+[GIN-debug] [WARNING] You trusted all proxies, this is NOT safe. We recommend you to set a value.
+Please check https://github.com/gin-gonic/gin/blob/master/docs/doc.md#dont-trust-all-proxies for details.
+[GIN-debug] Listening and serving HTTP on :9102
+{"level":"INFO","time":"2026-12-08 15:47:33.005","caller":"main/main.go:418","msg":"内部接口（免 token）启动成功: http://127.0.0.1:9103/filess/changed"}
+{"level":"INFO","time":"2026-12-08 15:47:33.057","caller":"main/file_index.go:75","msg":"倒排索引后端","实现":"csr","pfor":true}
+{"level":"WARN","time":"2026-12-08 15:47:33.061","caller":"main/file_index_csr.go:32","msg":"倒排索引 id 超过 uint32，已跳过","id":9223372036854852401}
+{"level":"INFO","time":"2026-12-08 15:47:47.971","caller":"main/file_index.go:303","msg":"倒排索引冻结完成","耗时":"2.584185072s","唯一gram":4321303}
+{"level":"INFO","time":"2026-12-08 15:47:47.971","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"14.968122727s"}
+{"level":"INFO","time":"2026-12-08 15:47:48.853","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/login","method":"POST","status":200,"duration":"157.899µs","duration_ms":0.157899}
+[GIN] 2026/12/08 - 15:47:48 | 200 | 233.199µs |       127.0.0.1 | POST     "/filess/login"
+{"level":"INFO","time":"2026-12-08 15:47:48.992","caller":"main/main.go:214","msg":"搜索","关键词":["合同"],"命中":70652,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:48.992","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"118.926913ms","duration_ms":118.926913}
+[GIN] 2026/12/08 - 15:47:48 | 200 | 118.97ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.008","caller":"main/main.go:214","msg":"搜索","关键词":["合同"],"命中":70652,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.008","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"469.398µs","duration_ms":0.469398}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 526.798µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.159","caller":"main/main.go:214","msg":"搜索","关键词":["报告"],"命中":70479,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.159","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"135.757457ms","duration_ms":135.757457}
+[GIN] 2026/12/08 - 15:47:49 | 200 |  135.8ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.175","caller":"main/main.go:214","msg":"搜索","关键词":["报告"],"命中":70479,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.175","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"242.499µs","duration_ms":0.242499}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 287.299µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.325","caller":"main/main.go:214","msg":"搜索","关键词":["部"],"命中":70857,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.325","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"134.433862ms","duration_ms":134.433862}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 134.54ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.340","caller":"main/main.go:214","msg":"搜索","关键词":["部"],"命中":70857,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.340","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"303.6µs","duration_ms":0.3036}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 352.499µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.660","caller":"main/main.go:214","msg":"搜索","关键词":["xlsx"],"命中":142930,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.660","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"304.161909ms","duration_ms":304.161909}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 304.21ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.676","caller":"main/main.go:214","msg":"搜索","关键词":["xlsx"],"命中":142930,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.676","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"300.999µs","duration_ms":0.300999}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 523.998µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.692","caller":"main/file_search.go:53","msg":"无结果"}
+{"level":"INFO","time":"2026-12-08 15:47:49.692","caller":"main/main.go:214","msg":"搜索","关键词":["XYZZNOMATCH"],"命中":0,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.692","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"251.799µs","duration_ms":0.251799}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 294.199µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:47:49.707","caller":"main/file_search.go:53","msg":"无结果"}
+{"level":"INFO","time":"2026-12-08 15:47:49.707","caller":"main/main.go:214","msg":"搜索","关键词":["XYZZNOMATCH"],"命中":0,"offset":0,"limit":20}
+{"level":"INFO","time":"2026-12-08 15:47:49.707","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"221.6µs","duration_ms":0.2216}
+[GIN] 2026/12/08 - 15:47:49 | 200 | 263.298µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:50:34.256","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/login","method":"POST","status":200,"duration":"121.8µs","duration_ms":0.1218}
+[GIN] 2026/12/08 - 15:50:34 | 200 | 233.999µs |       127.0.0.1 | POST     "/filess/login"
+{"level":"INFO","time":"2026-12-08 15:50:34.420","caller":"main/main.go:214","msg":"搜索","关键词":["部门"],"命中":70857,"offset":0,"limit":1}
+{"level":"INFO","time":"2026-12-08 15:50:34.420","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"147.131557ms","duration_ms":147.131557}
+[GIN] 2026/12/08 - 15:50:34 | 200 | 147.18ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:50:34.824","caller":"main/main.go:214","msg":"搜索","关键词":["报"],"命中":136903,"offset":0,"limit":1}
+{"level":"INFO","time":"2026-12-08 15:50:34.824","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"387.906131ms","duration_ms":387.906131}
+[GIN] 2026/12/08 - 15:50:34 | 200 | 387.95ms |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:51:09.858","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/login","method":"POST","status":200,"duration":"116.9µs","duration_ms":0.1169}
+[GIN] 2026/12/08 - 15:51:09 | 200 |  217.4µs |       127.0.0.1 | POST     "/filess/login"
+{"level":"INFO","time":"2026-12-08 15:51:09.875","caller":"main/main.go:214","msg":"搜索","关键词":["部"],"命中":70857,"offset":0,"limit":3}
+{"level":"INFO","time":"2026-12-08 15:51:09.875","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"249.1µs","duration_ms":0.2491}
+[GIN] 2026/12/08 - 15:51:09 | 200 | 343.898µs |       127.0.0.1 | POST     "/filess/search"
+{"level":"INFO","time":"2026-12-08 15:51:09.891","caller":"main/main.go:214","msg":"搜索","关键词":["部门"],"命中":70857,"offset":0,"limit":3}
+{"level":"INFO","time":"2026-12-08 15:51:09.891","caller":"main/main.go:385","msg":"接口耗时","path":"/filess/search","method":"POST","status":200,"duration":"199.299µs","duration_ms":0.199299}
+[GIN] 2026/12/08 - 15:51:09 | 200 | 246.299µs |       127.0.0.1 | POST     "/filess/search"

@@ -1,0 +1,7 @@
+[sfsd] 根目录未挂载，暂不索引（等挂上后自动接上）：/opt/sfs-run/mt/root
+[sfsd] 没有已挂载的根目录：先起服务、空索引，盘挂上后自动接上
+[sfsd] 索引就绪：1 节点、0 个根目录、耗时 0.00s、约 2MB
+[sfsd] 监听 0.0.0.0:19103
+[sfsd] inotify 就绪：监听 0 个目录
+[sfsd] 根目录已挂载，接上索引：/opt/sfs-run/mt/root（2 节点、耗时 0.00s）
+[sfsd] inotify 就绪：监听 1 个目录

@@ -1,0 +1,3 @@
+/opt/sfs-run/s3/go/root/a.txt	a.txt	/opt/sfs-run/s3/go/root	0	3	deleted
+/opt/sfs-run/s3/go/root/sub	sub	/opt/sfs-run/s3/go/root	1	6	deleted
+/opt/sfs-run/s3/go/root/b.docx	b.docx	/opt/sfs-run/s3/go/root	0	3	deleted

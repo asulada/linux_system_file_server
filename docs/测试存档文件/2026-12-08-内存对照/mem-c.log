@@ -1,0 +1,11 @@
+[c-roaring-now] env=[] CLEAN=1 索引就绪=52538ms
+{"level":"INFO","time":"2026-12-08 15:51:22.640","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":116,"sys后MB":117,"heap前MB":106,"heap后MB":106}
+{"level":"INFO","time":"2026-12-08 15:52:14.557","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"39.034962927s"}
+[c-roaring-now] ready VmHWM:	 2831968 kB VmRSS:	 2831968 kB 
+[c-roaring-now] q=合同 0.118239s total=70685
+[c-roaring-now] q=报告 0.133204s total=70532
+[c-roaring-now] q=部 0.158284s total=72857
+[c-roaring-now] q=xlsx 0.368293s total=142930
+[c-roaring-now] q=XYZZNOMATCH 0.002159s total=0
+[c-roaring-now] after-idle VmHWM:	 2848196 kB VmRSS:	 2848196 kB 
+[c-roaring-now] final VmHWM:	 2848196 kB VmRSS:	 2848196 kB 

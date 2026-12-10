@@ -1,0 +1,15 @@
+roots: [/opt/sfs-run/s3/rs/root]
+excludeSuffix: [".log", "4913", "~"]
+skip: {replace: "/opt/sfs-run/s3/rs/root/", urls: {internet: "http://127.0.0.1:8080/api/v1/file/add", intranet1: "http://192.168.1.100:8080/api/v1/file/add"}}
+account: admin
+password: admin
+jwtSecret: k
+innerAddr: 127.0.0.1:19211
+historyEnabled: true
+historyPath: /opt/sfs-run/s3/rs_deleted.db
+historyRetentionDays: 30
+listen: 0.0.0.0:9102
+static_dir: /opt/sfs-rust/rust/static
+threads: 4
+watch: true
+watch_debounce_ms: 500

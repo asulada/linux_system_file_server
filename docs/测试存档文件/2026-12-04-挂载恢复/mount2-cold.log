@@ -1,0 +1,48 @@
+{"level":"INFO","time":"2026-12-07 23:04:07.888","caller":"main/file_watcher.go:497","msg":"inotify 监听掩码","watchAttrib":false,"mask":1992}
+{"level":"INFO","time":"2026-12-07 23:04:07.888","caller":"main/file_watcher.go:498","msg":"增量快照合并阈值","maxDeltaFiles":64,"deltaMergeRatio":4}
+{"level":"INFO","time":"2026-12-07 23:04:07.888","caller":"main/file_save.go:498","msg":"快照文件不存在，跳过加载","path":"./idx-master.db"}
+{"level":"INFO","time":"2026-12-07 23:04:07.888","caller":"main/file_watcher.go:596","msg":"冷启动：正在遍历磁盘初始化..."}
+{"level":"INFO","time":"2026-12-07 23:04:07.889","caller":"main/file_watcher.go:681","msg":"广度优先扫描开始...[/mnt/sfs/root1]"}
+{"level":"INFO","time":"2026-12-07 23:04:08.755","caller":"main/file_watcher.go:687","msg":"所有目录扫描及任务分发完成"}
+{"level":"INFO","time":"2026-12-07 23:04:08.837","caller":"main/file_watcher.go:768","msg":"所有索引及监听建立完成"}
+{"level":"INFO","time":"2026-12-07 23:04:08.837","caller":"main/main.go:426","msg":"删除历史已关闭（historyEnabled=false），不写入任何记录，/filess/history 返回 503"}
+[GIN-debug] [WARNING] Creating an Engine instance with the Logger and Recovery middleware already attached.
+
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] GET    /static/*filepath         --> main.main.func1 (5 handlers)
+[GIN-debug] GET    /                         --> main.main.func2 (5 handlers)
+[GIN-debug] POST   /filess/login             --> main.login (5 handlers)
+[GIN-debug] POST   /filess/search            --> main.search (6 handlers)
+[GIN-debug] POST   /filess/changed           --> main.changed (6 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (6 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (6 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (6 handlers)
+[GIN-debug] POST   /filess/create            --> main.create (6 handlers)
+[GIN-debug] POST   /filess/delete            --> main.deleteFile (6 handlers)
+[GIN-debug] POST   /filess/deleteInvalid     --> main.deleteInvalid (6 handlers)
+[GIN-debug] POST   /filess/exportInvalid     --> main.exportInvalid (6 handlers)
+[GIN-debug] GET    /filess/openUrl           --> main.openUrl (6 handlers)
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] POST   /filess/changed           --> main.changed (3 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (3 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (3 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (3 handlers)
+{"level":"INFO","time":"2026-12-07 23:04:08.837","caller":"main/main.go:516","msg":"9102端口启动成功"}
+[GIN-debug] [WARNING] You trusted all proxies, this is NOT safe. We recommend you to set a value.
+Please check https://github.com/gin-gonic/gin/blob/master/docs/doc.md#dont-trust-all-proxies for details.
+[GIN-debug] Listening and serving HTTP on :9102
+{"level":"INFO","time":"2026-12-07 23:04:08.838","caller":"main/file_watcher.go:345","msg":"挂载状态采样已启动","周期":"5s"}
+{"level":"INFO","time":"2026-12-07 23:04:08.842","caller":"main/main.go:405","msg":"内部接口（免 token）启动成功: http://127.0.0.1:9203/filess/changed"}
+{"level":"INFO","time":"2026-12-07 23:04:08.843","caller":"main/file_task.go:37","msg":"持久化守护协程已启动，下次执行时间: 2026-12-08 03:00:00"}
+{"level":"INFO","time":"2026-12-07 23:04:08.894","caller":"main/file_save.go:110","msg":"冷启动快照已保存，WAL 已清理","节点数":100203}
+{"level":"INFO","time":"2026-12-07 23:04:11.147","caller":"main/file_index.go:204","msg":"搜索索引构建完成","节点数":100203,"补删":0,"耗时":"2.308748433s"}
+{"level":"INFO","time":"2026-12-07 23:04:20.146","caller":"main/file_task.go:63","msg":"收到信号 [terminated]，正在执行安全退出前的数据保存..."}
+{"level":"INFO","time":"2026-12-07 23:04:20.146","caller":"main/file_save.go:72","msg":"增量快照已保存","节点数":0,"触发":"收到退出信号"}
+{"level":"INFO","time":"2026-12-07 23:04:20.146","caller":"main/file_save.go:82","msg":"Checkpoint 完成，WAL 已重置","触发":"收到退出信号"}
+{"level":"INFO","time":"2026-12-07 23:04:20.146","caller":"main/file_task.go:71","msg":"数据已安全持久化，耗时: 174.706µs"}

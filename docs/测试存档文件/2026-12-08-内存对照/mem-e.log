@@ -1,0 +1,24 @@
+[e-csr-fixed] env=[SFS_NGRAM_STORE=csr] CLEAN=1 索引就绪=30342ms
+{"level":"INFO","time":"2026-12-08 16:06:16.935","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":117,"sys后MB":117,"heap前MB":106,"heap后MB":106}
+{"level":"INFO","time":"2026-12-08 16:06:47.180","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"17.998599272s"}
+[e-csr-fixed] ready VmHWM:	 2149688 kB VmRSS:	 2149688 kB 
+[e-csr-fixed] q=合同 0.164789s total=70685
+[e-csr-fixed] q=报告 0.172250s total=70532
+[e-csr-fixed] q=部 0.168699s total=72857
+[e-csr-fixed] q=xlsx 0.398518s total=142930
+[e-csr-fixed] q=XYZZNOMATCH 0.001154s total=0
+[e-csr-fixed] after-idle VmHWM:	 2149892 kB VmRSS:	 2149892 kB 
+[e-csr-fixed] final VmHWM:	 2149892 kB VmRSS:	 2149892 kB 
+[e-csr-fixed-restart] env=[SFS_NGRAM_STORE=csr] CLEAN=0 索引就绪=22215ms
+{"level":"INFO","time":"2026-12-08 16:07:22.076","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":671,"sys后MB":671,"heap前MB":502,"heap后MB":420}
+{"level":"INFO","time":"2026-12-08 16:07:42.593","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"19.241468967s"}
+[e-csr-fixed-restart] ready VmHWM:	 2062400 kB VmRSS:	 2062400 kB 
+[e-csr-fixed-restart] q=合同 0.164671s total=70685
+[e-csr-fixed-restart] q=报告 0.157927s total=70532
+[e-csr-fixed-restart] q=部 0.149234s total=72857
+[e-csr-fixed-restart] q=xlsx 0.439511s total=142930
+[e-csr-fixed-restart] q=XYZZNOMATCH 0.001539s total=0
+[e-csr-fixed-restart] after-idle VmHWM:	 2089532 kB VmRSS:	 2089532 kB 
+./vm-mem.sh: 第 34 行：3370340 已杀死               env "$@" setsid ./"$BIN" > $LOG 2>&1 < /dev/null
+grep: /proc/3370340/status: 没有那个文件或目录
+[e-csr-fixed-restart] final 

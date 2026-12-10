@@ -1,0 +1,20 @@
+MODE=csr pfor=true pid=3351586 goroutine默认procs=4
+文件数=1000000 装载耗时=1.411321898s
+装载后 HeapAlloc=53MB
+  [build] 唯一gram=4321297 倒排总量=55100464
+BUILD 耗时=32.443901059s
+PEAK HeapAlloc=1455MB
+STEADY HeapAlloc=252MB HeapSys=1487MB TotalAlloc=8484MB NumGC=44
+唯一gram=4321297 倒排总量=52348670 dfmax=1000000 词表字节=91MB 块数=4970213 打包字节=45MB
+RESULT gram=合同 total=70652 checksum=fe4d23b2d11b15f6 p50=335.797µs p99=346.197µs allocPerQ=552KB
+RESULT gram=报告 total=70479 checksum=0be2eae0c9c83f33 p50=397.497µs p99=516.597µs allocPerQ=552KB
+RESULT gram=汇总 total=70592 checksum=13947dbd08561447 p50=330.798µs p99=412.097µs allocPerQ=552KB
+RESULT gram=台账 total=70973 checksum=ca28c83317455fa0 p50=323.897µs p99=391.198µs allocPerQ=560KB
+RESULT gram=供应商 total=70717 checksum=0bd4c227f8a240d3 p50=363.397µs p99=453.997µs allocPerQ=560KB
+RESULT gram=财务报表 total=0 checksum=cbf29ce484222325 p50=4µs p99=10.1µs allocPerQ=0KB
+RESULT gram=会议纪要 total=70775 checksum=dd5c5d69e0701b03 p50=316.498µs p99=452.097µs allocPerQ=560KB
+RESULT gram=部 total=70857 checksum=419f772656c11196 p50=345.798µs p99=483.096µs allocPerQ=560KB
+RESULT gram=报 total=136903 checksum=2a1a56dadc6591e4 p50=620.196µs p99=624.796µs allocPerQ=1072KB
+RESULT gram=xlsx total=142930 checksum=f9e669c570501fbd p50=786.995µs p99=1.271792ms allocPerQ=1120KB
+RESULT gram=1 total=352000 checksum=0d3dd95684942508 p50=1.845488ms p99=2.522283ms allocPerQ=2752KB
+RESULT gram=0 total=1000000 checksum=1ca273a2b2cf14a8 p50=5.088065ms p99=10.47053ms allocPerQ=7816KB

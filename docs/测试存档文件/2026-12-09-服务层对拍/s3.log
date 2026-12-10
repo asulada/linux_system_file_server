@@ -1,0 +1,9 @@
+===== GO =====
+[go] token eyJhbGciOi
+[go] invalid id=
+rows 3
+===== RUST =====
+[rs] token eyJhbGciOi
+[rs] invalid id=
+rows 6
+S3-DONE

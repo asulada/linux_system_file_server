@@ -1,0 +1,22 @@
+log:
+  level: error
+  filename: /opt/sfs-run/s3/golog.log
+  maxsize: 100
+  maxbackups: 3
+  maxage: 30
+  isstacktrace: true
+  isstdout: true
+roots: [/opt/sfs-run/s3/go/root]
+excludeSuffix: [".log", "4913", "~"]
+skip: {replace: "/opt/sfs-run/s3/go/root/", urls: {internet: "http://127.0.0.1:8080/api/v1/file/add", intranet1: "http://192.168.1.100:8080/api/v1/file/add"}}
+dumpPath: /opt/sfs-run/s3/go.db
+walPath: /opt/sfs-run/s3/go.wal
+wALThreshold: 100
+account: admin
+password: admin
+jwtSecret: k
+innerAddr: 127.0.0.1:19111
+historyEnabled: true
+historyPath: /opt/sfs-run/s3/go_deleted.db
+historyRetentionDays: 30
+mountCheckInterval: 60

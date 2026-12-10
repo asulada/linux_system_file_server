@@ -1,0 +1,1 @@
+{"status":200,"message":"","data":{"path":"/opt/sfs-run/s3/go/root","isDir":true,"recursive":false,"count":1,"offset":0,"limit":200,"returned":1,"hasMore":false,"truncated":false,"scanned":2,"elapsedMs":0.02,"items":[{"id":4,"name":"deep","path":"/opt/sfs-run/s3/go/root/deep","size":3,"modTime":1796811874,"modTimeText":"2026-12-09 18:24:34","isDir":true,"invalid":false}]}}

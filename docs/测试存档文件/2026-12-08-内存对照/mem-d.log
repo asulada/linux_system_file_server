@@ -1,0 +1,11 @@
+[d-probe] env=[SFS_NGRAM_STORE=csr SFS_CSR_PROBE=部,部门] CLEAN=1 索引就绪=29278ms
+{"level":"INFO","time":"2026-12-08 16:01:37.056","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":117,"sys后MB":117,"heap前MB":106,"heap后MB":106}
+{"level":"INFO","time":"2026-12-08 16:02:05.881","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"17.3195823s"}
+[d-probe] ready VmHWM:	 2168300 kB VmRSS:	 2168300 kB 
+[d-probe] q=合同 0.240717s total=70652
+[d-probe] q=报告 0.173702s total=70479
+[d-probe] q=部 0.166969s total=70857
+[d-probe] q=xlsx 0.365353s total=142930
+[d-probe] q=XYZZNOMATCH 0.001442s total=0
+[d-probe] after-idle VmHWM:	 2168512 kB VmRSS:	 2168512 kB 
+[d-probe] final VmHWM:	 2168516 kB VmRSS:	 2168516 kB 

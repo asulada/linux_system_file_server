@@ -1,0 +1,22 @@
+[f-mlim-roaring] env=[GOMEMLIMIT=1800MiB] CLEAN=1 索引就绪=76990ms
+{"level":"INFO","time":"2026-12-08 16:08:14.485","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":117,"sys后MB":117,"heap前MB":106,"heap后MB":106}
+{"level":"INFO","time":"2026-12-08 16:09:31.108","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"1m4.109968897s"}
+[f-mlim-roaring] ready VmHWM:	 2270292 kB VmRSS:	 2230540 kB 
+[f-mlim-roaring] q=合同 0.301004s total=70685
+[f-mlim-roaring] q=报告 0.263859s total=70532
+[f-mlim-roaring] q=部 0.301625s total=72857
+[f-mlim-roaring] q=xlsx 0.758210s total=142930
+[f-mlim-roaring] q=XYZZNOMATCH 0.007120s total=0
+[f-mlim-roaring] after-idle VmHWM:	 2289436 kB VmRSS:	 2198992 kB 
+[f-mlim-roaring] final VmHWM:	 2289436 kB VmRSS:	 2198956 kB 
+[g-mlim-csr] env=[SFS_NGRAM_STORE=csr GOMEMLIMIT=1200MiB] CLEAN=1 索引就绪=31322ms
+{"level":"INFO","time":"2026-12-08 16:10:05.978","caller":"main/file_watcher.go:545","msg":"快照加载完成，已回收空闲内存","sys前MB":116,"sys后MB":117,"heap前MB":106,"heap后MB":106}
+{"level":"INFO","time":"2026-12-08 16:10:36.375","caller":"main/file_index.go:317","msg":"搜索索引构建完成","节点数":1002008,"补删":0,"耗时":"19.143105846s"}
+[g-mlim-csr] ready VmHWM:	 1441584 kB VmRSS:	 1175540 kB 
+[g-mlim-csr] q=合同 0.143941s total=70685
+[g-mlim-csr] q=报告 0.153288s total=70532
+[g-mlim-csr] q=部 0.176112s total=72857
+[g-mlim-csr] q=xlsx 0.413933s total=142930
+[g-mlim-csr] q=XYZZNOMATCH 0.001537s total=0
+[g-mlim-csr] after-idle VmHWM:	 1441584 kB VmRSS:	 1219696 kB 
+[g-mlim-csr] final VmHWM:	 1441584 kB VmRSS:	 1219752 kB 

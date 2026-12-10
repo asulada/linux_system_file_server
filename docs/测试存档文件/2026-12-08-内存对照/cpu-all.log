@@ -1,0 +1,12 @@
+[m1-roaring] 空闲20s: CPU=0%  GC=0 次
+awk: cannot open "/proc/3384683/stat" (No such file or directory)
+[m1-roaring] 查询40次: 墙钟=25590ms 进程CPU=-53280ms 单请求CPU=-1332ms  GC=1 次, 平均P=1%, 停顿合计=0.3ms, 最大停顿=0.33ms
+[m2-csr] 空闲20s: CPU=0%  GC=0 次
+[m2-csr] 查询40次: 墙钟=38797ms 进程CPU=41680ms 单请求CPU=1042ms  GC=8 次, 平均P=0%, 停顿合计=2.2ms, 最大停顿=0.36ms
+[m3-csr1200] 空闲20s: CPU=0%  GC=0 次
+[m3-csr1200] 查询40次: 墙钟=56146ms 进程CPU=132110ms 单请求CPU=3302ms  GC=129 次, 平均P=4%, 停顿合计=52.3ms, 最大停顿=4.13ms
+awk: cannot open "/proc/3388122/stat" (No such file or directory)
+[m4-csr900] 空闲20s: CPU=-4900%  GC=0 次
+awk: cannot open "/proc/3388122/stat" (No such file or directory)
+awk: cannot open "/proc/3388122/stat" (No such file or directory)
+[m4-csr900] 查询40次: 墙钟=998ms 进程CPU=0ms 单请求CPU=0ms  GC=0 次

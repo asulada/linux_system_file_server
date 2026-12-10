@@ -1,0 +1,48 @@
+[GIN-debug] [WARNING] Creating an Engine instance with the Logger and Recovery middleware already attached.
+
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] GET    /static/*filepath         --> main.main.func1 (5 handlers)
+[GIN-debug] GET    /                         --> main.main.func2 (5 handlers)
+[GIN-debug] POST   /filess/login             --> main.login (5 handlers)
+[GIN-debug] POST   /filess/search            --> main.search (6 handlers)
+[GIN-debug] POST   /filess/changed           --> main.changed (6 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (6 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (6 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (6 handlers)
+[GIN-debug] POST   /filess/create            --> main.create (6 handlers)
+[GIN-debug] POST   /filess/delete            --> main.deleteFile (6 handlers)
+[GIN-debug] POST   /filess/deleteInvalid     --> main.deleteInvalid (6 handlers)
+[GIN-debug] POST   /filess/exportInvalid     --> main.exportInvalid (6 handlers)
+[GIN-debug] GET    /filess/openUrl           --> main.openUrl (6 handlers)
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] POST   /filess/changed           --> main.changed (3 handlers)
+[GIN-debug] POST   /filess/list              --> main.listDir (3 handlers)
+[GIN-debug] POST   /filess/digest            --> main.digestDir (3 handlers)
+[GIN-debug] POST   /filess/history           --> main.historyList (3 handlers)
+[GIN-debug] [WARNING] You trusted all proxies, this is NOT safe. We recommend you to set a value.
+Please check https://github.com/gin-gonic/gin/blob/master/docs/doc.md#dont-trust-all-proxies for details.
+[GIN-debug] Listening and serving HTTP on :9102
+[GIN] 2026/12/09 - 18:24:37 | 200 | 206.299µs |       127.0.0.1 | POST     "/filess/login"
+[GIN] 2026/12/09 - 18:24:37 | 200 | 541.598µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:42 | 200 | 492.198µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:47 | 200 | 471.599µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 419.698µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 286.099µs |       127.0.0.1 | POST     "/filess/create"
+[GIN] 2026/12/09 - 18:24:53 | 400 | 130.499µs |       127.0.0.1 | POST     "/filess/create"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 194.399µs |       127.0.0.1 | POST     "/filess/create"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 495.798µs |       127.0.0.1 | POST     "/filess/exportInvalid"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 142.999µs |       127.0.0.1 | GET      "/filess/openUrl"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 251.699µs |       127.0.0.1 | POST     "/filess/list"
+[GIN] 2026/12/09 - 18:24:53 | 200 | 205.899µs |       127.0.0.1 | POST     "/filess/delete"
+[GIN] 2026/12/09 - 18:24:54 | 404 | 241.199µs |       127.0.0.1 | POST     "/filess/deleteInvalid"
+[GIN] 2026/12/09 - 18:24:54 | 200 | 410.799µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:54 | 400 | 149.199µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:54 | 200 | 478.898µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:54 | 200 | 569.898µs |       127.0.0.1 | POST     "/filess/history"
+[GIN] 2026/12/09 - 18:24:54 | 200 |   1.55ms |       127.0.0.1 | POST     "/filess/history"
