@@ -1,0 +1,15 @@
+[sfsd] 快照已写 /opt/mt/idx.snap（0.1MB），0ms（WAL 清空）
+[sfsd] 索引就绪：505 节点、1 个根目录、耗时 0.01s、约 2MB
+[sfsd] 监听 0.0.0.0:19110
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 3 个目录
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点恢复，仅重挂监听（未读盘）：/opt/mt/root
+[sfsd] 监听已重挂：/opt/mt/root（3 个目录）
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/mt/root
+[sfsd] 挂载点恢复但身份不符（换盘），清空重扫：/opt/mt/root（清理 504 节点、重扫 2 目录、0.01s）
+[sfsd] 监听已重挂：/opt/mt/root（3 个目录）

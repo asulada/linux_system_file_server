@@ -14,6 +14,7 @@ pub mod cache;
 pub mod history;
 pub mod http;
 pub mod index;
+pub mod mount;
 pub mod tree;
 pub mod watch;
 
@@ -253,43 +254,90 @@ fn clean(p: &str) -> String {
     tree::clean_path(p)
 }
 
-/// 挂载状态巡检：未挂上的根一旦挂上就 `adopt_root` 接进索引并补挂 inotify。
-/// 已挂载又掉了的根只打日志（Go 会冻结索引；Rust 这版不冻结，属已知差异）。
-fn spawn_mount_sampler(svc: Arc<Service>, pending: Vec<String>, interval: Duration, debounce: Duration) {
-    if pending.is_empty() {
+/// 挂载状态巡检（常驻，覆盖**所有**根，对齐 Go 的 `main/file_watcher.go:340-404`）。
+///
+/// 每轮对每个根采两样东西：`is_mount_ready`（挂没挂上）和 `probe_root`（盘的身份）。
+/// 状态翻转后按三条分支处理：
+/// 1. 挂回来且**同一块盘** → 只重挂 watch，不读盘（卸载时内核摘掉了所有 wd，
+///    重挂不会自动恢复；索引内存里的目录还在，按索引重挂即可）；
+/// 2. 挂回来但身份不符 / 无历史记录 → `purge_root` 清掉这个根的节点再重扫
+///    （宁可多扫一次，也不能让索引描述另一块盘上并不存在的文件）；
+/// 3. 掉了 → 只打日志、冻结索引（不清节点，等挂回来）。
+fn spawn_mount_sampler(svc: Arc<Service>, roots: Vec<String>, interval: Duration) {
+    if roots.is_empty() {
         return;
     }
     std::thread::Builder::new()
         .name("sfsd-mount".into())
         .spawn(move || {
-            let mut pending = pending;
             loop {
                 std::thread::sleep(interval);
-                let mut still = Vec::new();
-                for root in pending.drain(..) {
-                    if !is_mount_ready(&root) {
-                        still.push(root);
-                        continue;
+                for root in &roots {
+                    let ok = is_mount_ready(root);
+                    let cur = if ok { mount::probe_root(root) } else { None };
+                    let (prev, old) = {
+                        let mut g = match svc.mount.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        g.observe(root, ok, cur.as_ref())
+                    };
+                    match (ok, prev) {
+                        (true, false) => {
+                            // 索引里有没有这个根的节点，决定「只重挂监听」还是「清空重扫」：
+                            // 启动时根就没挂上、又没快照的话，内存里本来就没有节点，
+                            // 这时只重挂 watch 会得到一个空索引。
+                            let has_nodes = !svc.dir_paths_of(root).is_empty();
+                            let restored = cur.is_some()
+                                && old.dev != 0
+                                && mount::same_disk(&old, cur.as_ref().unwrap())
+                                && has_nodes;
+                            if restored {
+                                svc.resync_watches(root);
+                                eprintln!("[sfsd] 挂载点恢复，仅重挂监听（未读盘）：{root}");
+                            } else {
+                                let why = if old.dev == 0 && old.source.is_empty() {
+                                    "无历史记录"
+                                } else {
+                                    "换盘"
+                                };
+                                let n = svc.purge_root(root);
+                                let st = svc.rescan_root(root);
+                                svc.resync_watches(root);
+                                eprintln!(
+                                    "[sfsd] 挂载点恢复但身份不符（{why}），清空重扫：{root}（清理 {n} 节点、重扫 {} 目录、{:.2}s）",
+                                    st.dirs,
+                                    st.elapsed_ms / 1000.0
+                                );
+                            }
+                            // 新接上来的根要进快照表，重启才能带着它
+                            let _ = svc.roots_snapshot();
+                        }
+                        (true, true) => {
+                            let Some(cur) = cur else { continue };
+                            if old.dev == 0 || mount::same_disk(&old, &cur) {
+                                continue;
+                            }
+                            let n = svc.purge_root(root);
+                            let st = svc.rescan_root(root);
+                            svc.resync_watches(root);
+                            eprintln!(
+                                "[sfsd] 设备身份变化（换盘），清空重扫：{root}（清理 {n} 节点、重扫 {} 目录、{:.2}s）",
+                                st.dirs,
+                                st.elapsed_ms / 1000.0
+                            );
+                        }
+                        (false, true) => {
+                            eprintln!("[sfsd] 挂载点消失，索引冻结（不清节点，等恢复）：{root}");
+                        }
+                        (false, false) => {}
                     }
-                    let st = svc.adopt_root(&root);
-                    eprintln!(
-                        "[sfsd] 根目录已挂载，接上索引：{}（{} 节点、耗时 {:.2}s）",
-                        root,
-                        st.dirs,
-                        st.elapsed_ms / 1000.0
-                    );
-                    if let Err(e) = watch::spawn_for(Arc::clone(&svc), debounce, Some(vec![root.clone()])) {
-                        eprintln!("[sfsd] {root} 补挂 inotify 失败：{e}");
-                    }
-                }
-                pending = still;
-                if pending.is_empty() {
-                    return;
                 }
             }
         })
         .ok();
 }
+
 
 /// 起服务：建索引 → 监听 → 固定数量工作线程。
 pub fn serve(cfg: Config) -> std::io::Result<()> {
@@ -484,19 +532,34 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         );
     }
 
+    // 挂载身份表：身份落盘在快照旁边（`rootdev.json`），重启后才能判断
+    // 「挂回来的是不是同一块盘」。启动时先采一遍所有根，把初始状态记下来。
+    {
+        let file = snapshot
+            .as_ref()
+            .map(|p| p.with_file_name("rootdev.json"));
+        let mut g = match svc.mount.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *g = mount::MountTracker::new(file);
+        for r in &cfg.roots {
+            let ok = is_mount_ready(r);
+            let id = if ok { mount::probe_root(r) } else { None };
+            g.observe(r, ok, id.as_ref());
+        }
+    }
+    let all_roots: Vec<String> = cfg.roots.clone();
+    let mount_interval = Duration::from_secs(cfg.mount_check_interval.max(1));
+
     if cfg.watch {
         let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
         if let Err(e) = watch::spawn(Arc::clone(&svc), debounce) {
             eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
-        } else if !pending_roots.is_empty() {
-            spawn_mount_sampler(
-                Arc::clone(&svc),
-                pending_roots.clone(),
-                Duration::from_secs(cfg.mount_check_interval.max(1)),
-                debounce,
-            );
         }
     }
+    // 巡检不依赖监听：盘挂上时至少能把索引接起来（重挂 watch 只在监听线程里做）
+    spawn_mount_sampler(Arc::clone(&svc), all_roots, mount_interval);
 
     let app = Arc::new(App { cfg, svc });
     let (tx, rx) = mpsc::channel::<TcpStream>();

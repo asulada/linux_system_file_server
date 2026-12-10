@@ -185,6 +185,20 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                     }
                     continue;
                 }
+                if ev.mask & libc::IN_UNMOUNT != 0 {
+                    // 内核卸载了这块盘：立刻把根记成不可用。只靠 60s 采样的话，
+                    // umount→mount 在一次间隔内跑完（两次采样都是 true）就看不见。
+                    if let Some(d) = ws.by_wd.get(&ev.wd).cloned() {
+                        match svc.mark_unmounted(&d) {
+                            Some(root) => eprintln!(
+                                "[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：{root}"
+                            ),
+                            None => eprintln!("[sfsd] 挂载点被卸载：{d}"),
+                        }
+                    }
+                    ws.forget(ev.wd);
+                    continue;
+                }
                 if ev.mask & libc::IN_IGNORED != 0 {
                     ws.forget(ev.wd);
                     continue;
@@ -288,6 +302,17 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                     eprintln!("[sfsd] 移出监控区：{removed} 个节点已从索引删除");
                 }
             }
+        }
+
+        // 挂载恢复（巡检线程判定「同一块盘」）后会往这里投一个根：
+        // 卸载时内核把这块盘上所有 wd 都摘了，重挂不会自动恢复，按索引重挂一遍即可。
+        for root in svc.take_resync() {
+            ws.forget_tree(&root);
+            let dirs = svc.dir_paths_of(&root);
+            for d in &dirs {
+                ws.add(d);
+            }
+            eprintln!("[sfsd] 监听已重挂：{root}（{} 个目录）", dirs.len());
         }
 
         thread::sleep(Duration::from_millis(20));

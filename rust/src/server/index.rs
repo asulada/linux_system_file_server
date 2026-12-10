@@ -74,6 +74,11 @@ pub struct Service {
     pub rebuilding: std::sync::atomic::AtomicBool,
     /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
     pub persist: Persist,
+    /// 根的挂载状态与「是不是同一块盘」：巡检线程（`mod.rs`）与事件线程
+    /// （`watch.rs` 的 `IN_UNMOUNT`）共用一张表
+    pub mount: Mutex<super::mount::MountTracker>,
+    /// 待重挂监听的根（挂载恢复、确认同一块盘时用；监听线程每轮取一次）
+    pub watch_resync: Mutex<Vec<String>>,
 }
 
 /// 持久化配置。两件事分开：快照是「基线」，WAL 是「基线上的增量」。
@@ -331,6 +336,8 @@ impl Service {
             rebuild_pending: std::sync::atomic::AtomicBool::new(false),
             rebuilding: std::sync::atomic::AtomicBool::new(false),
             persist: Persist::default(),
+            mount: Mutex::new(super::mount::MountTracker::new(None)),
+            watch_resync: Mutex::new(Vec::new()),
         }
     }
 
@@ -787,6 +794,138 @@ impl Service {
             all.push(root.to_string());
         }
         self.rebuild_all(&all)
+    }
+
+    /// 换盘时把这个根下的节点整棵清掉（对齐 Go 的 `purgeRoot`）：清的是
+    /// **索引**，不是盘上的文件。之后由调用方重扫这个根。
+    ///
+    /// 不用 `rebuild_all`：那会连没换的根一起重扫。这里只摘一个根的子树——
+    /// 节点标死、倒排里的旧 posting 靠 `alive` 过滤，墓碑随后被回收线程搬掉。
+    pub fn purge_root(&self, root: &str) -> usize {
+        let p = tree::clean_path(root);
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(x) => x.into_inner(),
+        };
+        let id = match tree::resolve(&e, &p) {
+            Some(x) => x,
+            None => return 0,
+        };
+        // **保留根节点自己**，只删它的子树：根节点在快照/索引里是锚点，
+        // 删掉之后重扫连挂载点都找不到（`rescan_root` 的 resolve 会返回 None）。
+        let mut kids = Vec::new();
+        let mut c = e.store.first_child[id as usize];
+        while c != NO_NODE {
+            kids.push(c);
+            c = e.store.next_sibling[c as usize];
+        }
+        let n: usize = kids.into_iter().map(|k| e.remove_subtree(k)).sum();
+        drop(e);
+        if n > 0 {
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.clear_all();
+        }
+        n
+    }
+
+    /// 只重扫**一个**根，把节点接回已有的根节点下（对齐 Go 的 `scanAndWatchRoot`）。
+    ///
+    /// 不能用 `rebuild_all(&[root])`：那是「按给定的根从头建一个新引擎」，
+    /// 只传一个根会把其余根的节点全丢掉。
+    pub fn rescan_root(&self, root: &str) -> ReconcileStats {
+        let begin = std::time::Instant::now();
+        let p = tree::clean_path(root);
+        let mut st = ReconcileStats::default();
+        {
+            let mut e = match self.engine.write() {
+                Ok(e) => e,
+                Err(x) => x.into_inner(),
+            };
+            let Some(id) = tree::resolve(&e, &p) else {
+                return st;
+            };
+            let mut new_dirs = Vec::new();
+            let ok = walk_insert_out(&mut e, Path::new(&p), id, &self.exclude, &mut new_dirs)
+                .is_ok();
+            if ok {
+                e.roll_subtree_sizes(id);
+                let bytes = e.store.size[id as usize] as i64;
+                if bytes > 0 {
+                    e.ancestors_add(id, bytes);
+                }
+                // `dirs` 报「这次新扫出来的目录数」，不是全库节点数——日志里要能看出做了什么
+                st.dirs = new_dirs.len();
+                st.added = new_dirs.len();
+                st.changed = 1;
+            }
+        }
+        self.sort_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cache.clear_all();
+        st.elapsed_ms = begin.elapsed().as_millis() as f64;
+        st
+    }
+
+
+    ///
+    /// 卸载时内核会摘掉这块盘上所有 wd 并发 `IN_IGNORED`，重新挂载**不会**自动恢复；
+    /// 索引里的目录还在，所以按索引重挂即可，不必重扫。
+    pub fn resync_watches(&self, root: &str) {
+        let mut g = match self.watch_resync.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !g.iter().any(|r| r == root) {
+            g.push(root.to_string());
+        }
+    }
+
+    pub fn take_resync(&self) -> Vec<String> {
+        let mut g = match self.watch_resync.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        std::mem::take(&mut *g)
+    }
+
+    /// 内核发来 `IN_UNMOUNT`：立刻把这个根记成不可用（采样器下一轮会看到翻转）。
+    /// 返回命中的根，供调用方打日志。
+    pub fn mark_unmounted(&self, path: &str) -> Option<String> {
+        let roots = self.roots_snapshot();
+        let root = super::mount::MountTracker::root_of(&roots, &tree::clean_path(path))?.clone();
+        let mut g = match self.mount.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.mark_down(&root);
+        Some(root)
+    }
+
+    /// 索引里某个根下所有目录的路径（重挂 watch 用；顺序按 id，父在子前）。
+    pub fn dir_paths_of(&self, root: &str) -> Vec<String> {
+        let p = tree::clean_path(root);
+        let e = match self.engine.read() {
+            Ok(e) => e,
+            Err(x) => x.into_inner(),
+        };
+        let Some(id) = tree::resolve(&e, &p) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(256);
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !e.store.alive[cur as usize] || !e.store.is_dir[cur as usize] {
+                continue;
+            }
+            out.push(Service::path_of(&e, cur));
+            let mut c = e.store.first_child[cur as usize];
+            while c != NO_NODE {
+                stack.push(c);
+                c = e.store.next_sibling[c as usize];
+            }
+        }
+        out
     }
 
     /// 全量重建（内核事件队列溢出时用），语义等同 Go 的 rescan。

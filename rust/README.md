@@ -131,7 +131,14 @@ sfs_migrate --go ./index.db --root /mnt/data --out /tmp/x.db --dump   # 调试�
 
 新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
 
-**挂载门禁（对齐 Go `isMountReady`）**：根目录对应的盘没挂上时**不索引**（否则目录存在但内容不可见，等于把索引清空）。周期巡检发现挂上后自动接进索引并补挂 inotify。这是 systemd automount 场景的必备行为，缺失会让「盘没起来 → 索引空」变成静默事故。
+**挂载门禁（对齐 Go `isMountReady`）**：根目录对应的盘没挂上时**不索引**（否则目录存在但内容不可见，等于把索引清空）。这是 systemd automount 场景的必备行为，缺失会让「盘没起来 → 索引空」变成静默事故。
+
+**挂载巡检（常驻、覆盖全部根，`mount.rs` + `mod.rs`）**：每 `mountCheckInterval` 秒给每个根采两样东西——挂没挂上、盘的**身份**（设备号 / 文件系统类型 / 挂载源 / `statfs` 总块数，身份落在快照旁的 `rootdev.json`）。状态翻转后分三支：
+- 挂回来且**同一块盘**（判序照 Go：挂载源优先 → 设备号 → 类型+源+块数）→ 只按索引重挂 inotify，**不读盘**（卸载时内核把这块盘上的 wd 全摘了，重挂不会自动恢复）；
+- 挂回来但身份不符 / 无历史记录 → `purge_root` 清掉这个根的节点（**保留根节点自身**）后只重扫这一个根，不碰其它根；
+- 掉了 → 只打日志、冻结索引，节点全留等恢复。
+
+补一个采样间隔的盲区：监听线程收到 `IN_UNMOUNT` 会**立刻**把根记成不可用，所以「umount→mount 在 60 秒内跑完」也能从状态翻转里看出来（只靠采样会两次都看到「挂上」，什么都发现不了）。实测见 `docs/测试存档文件/2026-12-11-挂载三分支/`：卸载后查询照旧、同盘重挂后新文件被收进来、换盘后旧盘关键字 0 条。
 
 对拍（Go 9102 与 Rust 9102 串行、各自独立 tmpfs 根、18 个用例）：
 
@@ -232,6 +239,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `smoke.py` | 端到端冒烟（30 断言） | 30/30 PASS |
 | `churn.sh` | 4000 文件删 2040，看回收触发与 RSS | 全绿 |
 | `overflow3.sh` | 8 万文件涌入逼出 inotify 溢出，确认「只报警不重建」 | 全绿（灌完查询 65ms；索引停在 60372/80100 属预期） |
+| `mounttest.sh` | 两块 loop ext4 镜像，验挂载三分支（同盘重挂/换盘/卸载冻结） | 四段全过 |
 | `sfs_compactbench 1000000 0.3` | 回收分段计时（锁外/锁内），纯内存不上盘 | 已跑 |
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
 | `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | **未跑** |
