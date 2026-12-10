@@ -1,0 +1,4 @@
+[sfsd] 删除历史已启用：/opt/sfs-run/smoke/deleted.db
+[sfsd] 索引就绪：8 节点、1 个根目录、耗时 0.00s、约 2MB
+[sfsd] 监听 0.0.0.0:19105
+[sfsd] inotify 就绪：监听 3 个目录

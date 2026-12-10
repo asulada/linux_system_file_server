@@ -11,7 +11,7 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 6,1
 | 功能点 | Go 实现 | 行数 | Rust 实现 | 状态 |
 |---|---|---|---|---|
 | 全量扫盘建索引 | `main/file_watcher.go` | 1,816 | `rust/src/server/index.rs`（`walk`）、`rust/src/engine.rs` | 已实现 |
-| inotify 监听与对账 | `main/file_watcher.go` | — | `rust/src/server/watch.rs`（268 行，裸 `libc::inotify`） | 已实现 |
+| inotify 监听（逐路径） | `main/file_watcher.go` | — | `rust/src/server/watch.rs`（275 行，裸 `libc::inotify`） | 已实现 |
 | 挂载点巡检 | `main/file_watcher.go` `isMountReady` | — | `rust/src/server/mod.rs:188` `is_mount_ready` + `:213` 采样线程 | 已实现 |
 | 内存倒排 + 搜索 | `main/file_index.go` | 765 | `rust/src/ngram.rs`（609）、`rust/src/engine.rs` | 已实现（算法不同，见 §2） |
 | CSR 倒排后端 | `main/file_index_csr.go` | 647 | `rust/src/ngram.rs`（同一份实现，无后端切换） | 部分（无 PFor 位宽压缩） |

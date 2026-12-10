@@ -60,6 +60,19 @@ impl WatchSet {
         p
     }
 
+    /// 整棵子树搬出监控区：把以 `root` 开头的所有 wd 一起忘掉。
+    fn forget_tree(&mut self, root: &str) {
+        let gone: Vec<i32> = self
+            .by_wd
+            .iter()
+            .filter(|(_, p)| p.as_str() == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/')))
+            .map(|(wd, _)| *wd)
+            .collect();
+        for wd in gone {
+            self.forget(wd);
+        }
+    }
+
     /// 目录被改名/搬动：inotify 只给 wd（它跟 inode 走，不变），路径得自己改。
     /// 不改的话，之后这个目录里的任何事件都会按旧路径去对账，等于白跑。
     fn rename_prefix(&mut self, old: &str, new: &str) {
@@ -132,15 +145,15 @@ pub fn spawn_for(svc: Arc<Service>, debounce: Duration, only: Option<Vec<String>
         .map(|_| ())
 }
 
-fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
+/// 事件循环：**逐路径**处理（对齐 Go 的 `Upsert` / `Remove` / `RenameNode`）。
+///
+/// 只认「哪个路径变了」，不按目录做对账——对账的代价是 O(目录条目数)，
+/// 真有 8 万条一次就要 20s，跑在这条读线程上会让内核队列（16384 条）直接溢出。
+fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut dirty: HashSet<String> = HashSet::new();
-    let mut last_event = Instant::now();
-    let mut pending_dir_move: HashMap<u32, String> = HashMap::new(); // cookie → 旧全路径
-    let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new(); // cookie → 全路径
-    // 删除原因：全路径 → `deleted` / `moved_out`（没登记的对账按 `reconcile` 记）
-    let mut reasons: HashMap<String, &'static str> = HashMap::new();
-    let mut overflow = false;
+    // cookie → (旧全路径, 时刻)。MOVED_FROM 后 100ms 内配不到 MOVED_TO 就是「搬出监控区」
+    let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new();
+    let mut overflow_warned = false;
 
     loop {
         let n = unsafe {
@@ -157,112 +170,122 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, debounce: Duration) {
                 let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
                 let body = ev.len as usize;
                 off += std::mem::size_of::<libc::inotify_event>() + body;
-
-                if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-                    overflow = true;
-                    continue;
-                }
                 let raw = &buf[off - body..off];
                 let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
                 let name = String::from_utf8_lossy(&raw[..end]).to_string();
 
+                // 内核队列溢出：丢的是「哪些路径变了」，索引与磁盘从此可能不一致。
+                // 这里只报一次，不自动重建——重建要重扫整盘，期间事件继续堆，永远追不上。
+                if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                    if !overflow_warned {
+                        overflow_warned = true;
+                        eprintln!(
+                            "[sfsd] inotify 队列溢出：已丢弃部分事件，索引可能与磁盘不一致（重启可全量重建）"
+                        );
+                    }
+                    continue;
+                }
+                if ev.mask & libc::IN_IGNORED != 0 {
+                    ws.forget(ev.wd);
+                    continue;
+                }
                 let dir = match ws.by_wd.get(&ev.wd).cloned() {
                     Some(d) => d,
                     None => continue,
                 };
+                // 注意：`IN_DELETE_SELF` / `IN_MOVE_SELF` 这里**不**摘监听映射。
+                // 目录只是被改名/搬走时，wd 跟 inode 走、依然有效，摘掉映射会让它
+                // 之后的子项事件全被丢掉；真正没了时内核会补一个 `IN_IGNORED`。
+                if name.is_empty() {
+                    continue;
+                }
+                let full = if dir.ends_with('/') {
+                    format!("{dir}{name}")
+                } else {
+                    format!("{dir}/{name}")
+                };
+                let isdir = ev.mask & libc::IN_ISDIR != 0;
 
-                if !name.is_empty() {
-                    let full = if dir.ends_with('/') {
-                        format!("{dir}{name}")
-                    } else {
-                        format!("{dir}/{name}")
-                    };
-                    // 新目录立刻挂监听，否则它下面的变化会漏
-                    if ev.mask & libc::IN_ISDIR != 0
-                        && ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
-                    {
-                        ws.add(&full);
-                    }
-                    // 目录搬家：MOVED_FROM 记旧路径，配对到的 MOVED_TO 把整棵子树路径改掉
-                    if ev.mask & libc::IN_ISDIR != 0 {
-                        if ev.mask & libc::IN_MOVED_FROM != 0 {
-                            pending_dir_move.insert(ev.cookie, full.clone());
-                        } else if ev.mask & libc::IN_MOVED_TO != 0 {
-                            if let Some(old) = pending_dir_move.remove(&ev.cookie) {
+                if ev.mask & libc::IN_MOVED_FROM != 0 {
+                    pending_moves.insert(ev.cookie, (full, Instant::now()));
+                    continue;
+                }
+                if ev.mask & libc::IN_MOVED_TO != 0 {
+                    match pending_moves.remove(&ev.cookie) {
+                        Some((old, _)) => {
+                            // 目录搬家：inotify 的 wd 跟 inode 走，映射里的旧路径得自己改
+                            if isdir {
                                 ws.rename_prefix(&old, &full);
                             }
+                            // 旧路径没在索引里（比如搬之前就没索引到）：按新节点补
+                            if !svc.event_rename(&old, &full) {
+                                if isdir {
+                                    ws.add(&full);
+                                    for d in svc.event_upsert(&full) {
+                                        ws.add(&d);
+                                    }
+                                } else {
+                                    svc.event_upsert(&full);
+                                }
+                            }
                         }
-                    }
-                    // 删除原因登记（对齐 Go 的 deleteReasonDeleted/deleteReasonMoved）：
-                    // IN_DELETE = 真删了；MOVED_FROM 在 100ms 内没配上 MOVED_TO = 搬出监控区
-                    if ev.mask & libc::IN_DELETE != 0 {
-                        reasons.insert(full.clone(), "deleted");
-                    }
-                    if ev.mask & libc::IN_MOVED_FROM != 0 {
-                        pending_moves.insert(ev.cookie, (full.clone(), Instant::now()));
-                    } else if ev.mask & libc::IN_MOVED_TO != 0 {
-                        pending_moves.remove(&ev.cookie);
-                    }
-                }
-
-                // 被监听的目录自己没了 / 被搬走：内核会自动摘掉监听，这里同步忘掉它，
-                // 并且要对账它的父目录（子项要从索引里删掉）
-                if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
-                    if let Some(gone) = ws.forget(ev.wd) {
-                        if let Some((parent, _)) = gone.rsplit_once('/') {
-                            dirty.insert(parent.to_string());
+                        None => {
+                            // 从监控区外搬进来：当新节点处理（目录还要补扫子树）
+                            if isdir {
+                                ws.add(&full);
+                                for d in svc.event_upsert(&full) {
+                                    ws.add(&d);
+                                }
+                            } else {
+                                svc.event_upsert(&full);
+                            }
                         }
                     }
                     continue;
                 }
-
-                // 变的永远是「名字所在的那个目录」，对账也按目录做
-                dirty.insert(dir);
+                if ev.mask & libc::IN_DELETE != 0 {
+                    svc.event_remove(&full, "deleted");
+                    continue;
+                }
+                if ev.mask & libc::IN_CREATE != 0 {
+                    if isdir {
+                        ws.add(&full);
+                        for d in svc.event_upsert(&full) {
+                            ws.add(&d);
+                        }
+                    } else {
+                        // 刚 CREATE 的文件可能还是 0 字节，先建节点，IN_CLOSE_WRITE 再刷大小
+                        svc.event_upsert(&full);
+                    }
+                    continue;
+                }
+                // 写完 / 属性变 / 目录 mtime 变：刷 size+mtime（与 Go 一致，以磁盘为准）
+                if ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MODIFY | libc::IN_ATTRIB) != 0 {
+                    svc.event_upsert(&full);
+                }
             }
-            last_event = Instant::now();
         }
 
-        if !dirty.is_empty() && last_event.elapsed() >= debounce {
-            if overflow {
-                // 队列溢出：**当场不重建**。14.6s@1M 的重扫如果跑在这条线程上，
-                // 期间事件继续堆、下一轮又溢出，等于永久追不上。置个标志就走，
-                // 由 `mod.rs` 的 rebuild 线程执行；脏目录清掉（全量重建会覆盖）。
-                overflow = false;
-                reasons.clear();
-                pending_moves.clear();
-                dirty.clear();
-                eprintln!(
-                    "[sfsd] inotify 队列溢出，已请求全量重建（后台线程执行，事件继续收）"
-                );
-                svc.request_rebuild();
-            } else if svc.is_rebuilding() {
-                // 重建中：引擎马上要被整份替换，这会儿对账白做；
-                // 脏目录**留着**，重建完下一轮再补（reconcile 是幂等的）
-            } else {
-                // 等 100ms 还没配上 MOVED_TO 的 MOVED_FROM，判为「搬出监控区」
-                let now = Instant::now();
-                let stale: Vec<u32> = pending_moves
-                    .iter()
-                    .filter(|(_, (_, t))| now.duration_since(*t) >= Duration::from_millis(100))
-                    .map(|(c, _)| *c)
-                    .collect();
+        // 100ms 还没配上 MOVED_TO 的 MOVED_FROM：判为「搬出监控区」，按 moved_out 删掉
+        if !pending_moves.is_empty() {
+            let now = Instant::now();
+            let stale: Vec<u32> = pending_moves
+                .iter()
+                .filter(|(_, (_, t))| now.duration_since(*t) >= Duration::from_millis(100))
+                .map(|(c, _)| *c)
+                .collect();
+            if !stale.is_empty() {
+                let mut removed = 0;
                 for c in stale {
                     if let Some((p, _)) = pending_moves.remove(&c) {
-                        reasons.insert(p, "moved_out");
+                        ws.forget_tree(&p);
+                        if svc.event_remove(&p, "moved_out") {
+                            removed += 1;
+                        }
                     }
                 }
-                let mut list: Vec<String> = dirty.iter().cloned().collect();
-                list.sort();
-                let stats = svc.reconcile_reasoned(&list, &reasons);
-                reasons.clear();
-                dirty.clear();
-                if stats.changed > 0 {
-                    eprintln!(
-                        "[sfsd] 增量更新：{} 个目录、新增 {}、删除 {}、修改 {}、耗时 {:.1}ms",
-                        stats.dirs, stats.added, stats.removed, stats.touched, stats.elapsed_ms
-                    );
-                    // 墓碑回收不在这条路径上同步做（1M 规模要拿写锁 200–400ms，会把查询全堵住）：
-                    // `reconcile_reasoned` 自己记了写时间，回收交给 `mod.rs` 的独立线程。
+                if removed > 0 {
+                    eprintln!("[sfsd] 移出监控区：{removed} 个节点已从索引删除");
                 }
             }
         }

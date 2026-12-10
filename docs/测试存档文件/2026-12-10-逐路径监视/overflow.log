@@ -1,0 +1,6 @@
+[sfsd] 快照已写 /opt/sfs-run/ovf3/index.db（0.0MB），0ms（WAL 清空）
+[sfsd] 索引就绪：102 节点、1 个根目录、耗时 0.03s、约 2MB
+[sfsd] 监听 127.0.0.1:19135
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 1 个目录
+[sfsd] inotify 队列溢出：已丢弃部分事件，索引可能与磁盘不一致（重启可全量重建）

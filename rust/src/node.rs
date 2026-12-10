@@ -131,6 +131,52 @@ impl NodeStore {
         }
     }
 
+    /// 只改 size/mtime（内容变了、名字没变，或者改名后重挂）。
+    pub fn set_meta(&mut self, id: u32, size: u64, mtime: i64) {
+        self.size[id as usize] = size;
+        self.mtime[id as usize] = mtime;
+    }
+
+    /// 把节点从父目录的子链表里摘下来（`next_sibling` 是单链表，得从父节点开始找前驱）。
+    ///
+    /// 复杂度是 O(兄弟数)，和 Go 的 `TreeMap[parent][id] = struct{}{}` 那种 map 不同；
+    /// 目录下几万个文件时改名会走一遍这条链，但只用一次，不随子树规模增长。
+    pub fn detach(&mut self, id: u32) {
+        let p = self.parent[id as usize];
+        if p == NO_NODE {
+            return;
+        }
+        let mut prev = NO_NODE;
+        let mut cur = self.first_child[p as usize];
+        while cur != NO_NODE && cur != id {
+            prev = cur;
+            cur = self.next_sibling[cur as usize];
+        }
+        if cur != id {
+            return;
+        }
+        let nxt = self.next_sibling[id as usize];
+        if prev == NO_NODE {
+            self.first_child[p as usize] = nxt;
+        } else {
+            self.next_sibling[prev as usize] = nxt;
+        }
+        self.next_sibling[id as usize] = NO_NODE;
+        self.parent[id as usize] = NO_NODE;
+    }
+
+    /// 挂到新父目录下（头插，O(1)），并改名字。
+    pub fn attach(&mut self, id: u32, parent: u32, name_off: u32, name_len: u32) {
+        self.parent[id as usize] = parent;
+        self.name_off[id as usize] = name_off;
+        self.name_len[id as usize] = name_len;
+        if parent != NO_NODE {
+            let old_first = self.first_child[parent as usize];
+            self.first_child[parent as usize] = id;
+            self.next_sibling[id as usize] = old_first;
+        }
+    }
+
     /// 对外 id。墓碑也返回原值（历史/日志用）。
     #[inline]
     pub fn stable_of(&self, id: u32) -> u64 {

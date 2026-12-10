@@ -123,10 +123,10 @@ pub fn delete(svc: &Service, body: &serde_json::Value) -> Reply {
         Some(i) => path[..i].to_string(),
         None => ".".to_string(),
     };
-    let mut reasons: std::collections::HashMap<String, &'static str> =
-        std::collections::HashMap::new();
-    reasons.insert(path.clone(), "deleted");
-    let _ = svc.reconcile_reasoned(&[parent], &reasons);
+    let _ = parent;
+    // 直接把这一条从索引里摘掉（O(1)）：不再对账整个父目录——4000 条的 readdir+stat
+    // 要 80–110ms，是大目录下删除慢的唯一原因。之后到达的 IN_DELETE 会发现节点已删，空转一次。
+    svc.event_remove(&path, "deleted");
     // 墓碑回收交给后台线程（写空窗 + 冷却），这里只记一次「有人写过」
     svc.touch_write();
     (200, envelope(200, "删除成功", None))

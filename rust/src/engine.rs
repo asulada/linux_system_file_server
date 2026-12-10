@@ -397,14 +397,25 @@ impl Engine {
                     mtime,
                     is_dir,
                 } => {
+                    let np = self.store.index_of(parent_stable);
                     if let Some(d) = self.store.index_of(stable) {
                         if !self.store.alive[d as usize] {
                             continue;
                         }
                         self.store.size[d as usize] = size;
                         self.store.mtime[d as usize] = mtime;
+                        // 改名/移动也走 upsert：父或名字变了要把链接改过去
+                        let (off, len) = (self.store.name_off[d as usize], self.store.name_len[d as usize]);
+                        let renamed = self.pool.get(off, len) != name;
+                        let moved = np.is_some_and(|p| self.store.parent[d as usize] != p);
+                        if (renamed || moved) && np.is_some() {
+                            let p = np.unwrap();
+                            self.store.detach(d);
+                            let (noff, nlen) = self.pool.intern(&name);
+                            self.store.attach(d, p, noff, nlen);
+                        }
                         upserts += 1;
-                    } else if let Some(p) = self.store.index_of(parent_stable) {
+                    } else if let Some(p) = np {
                         let (off, len) = self.pool.intern(&name);
                         let id = self.store.push_stable(stable, off, len, p, size, mtime, is_dir);
                         if is_dir {
@@ -640,6 +651,43 @@ impl Engine {
             self.store.is_dir[id as usize],
         );
         self.log_upsert(id, &name, now_size, now_mtime, is_dir);
+    }
+
+    /// 改名 / 移动：改父指针和名字，**子树不用动**（子项的路径是父指针拼出来的）。
+    ///
+    /// 新名字的 gram 追加进倒排；旧名字的留在里面（倒排追加式，删不掉），
+    /// 查询时靠严格模式的子串校验把它滤掉，只是多算几个桶。
+    pub fn move_node(&mut self, id: u32, new_parent: u32, new_name: &str) -> bool {
+        let i = id as usize;
+        if i >= self.store.len() || !self.store.alive[i] {
+            return false;
+        }
+        let old_parent = self.store.parent[i];
+        let (off, len) = (self.store.name_off[i], self.store.name_len[i]);
+        let old_name = self.pool.get(off, len);
+        if old_parent == new_parent && old_name == new_name {
+            return false; // 原地改名（大小写敏感文件系统上可能同名），结构不动
+        }
+        self.gen = self.gen.wrapping_add(1);
+        let bytes = self.store.size[i] as i64;
+        if old_parent != new_parent {
+            // 先按「父还是老的」扣，再挂到新父上加回来，目录累计字节才不串
+            self.ancestors_add(id, -bytes);
+        }
+        self.store.detach(id);
+        let (noff, nlen) = self.pool.intern(new_name);
+        self.store.attach(id, new_parent, noff, nlen);
+        if old_parent != new_parent {
+            self.ancestors_add(id, bytes);
+        }
+        self.ngram.add(new_name, id);
+        let (sz, mt, is_dir) = (
+            self.store.size[i],
+            self.store.mtime[i],
+            self.store.is_dir[i],
+        );
+        self.log_upsert(id, new_name, sz, mt, is_dir);
+        true
     }
 
     /// 删除整棵子树：逐个打墓碑，并把子树字节数从祖先里扣掉。返回删掉的节点数。

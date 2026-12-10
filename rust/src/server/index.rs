@@ -640,6 +640,138 @@ impl Service {
         }
     }
 
+    // ---------- 逐路径事件处理（对齐 Go 的 Upsert / Remove / RenameNode） ----------
+
+    /// 单个路径「新建 / 写完 / 移动到位」：存在就更新元数据，不存在就插一个。
+    ///
+    /// 返回**新发现的目录全路径**（调用方要给它们挂 inotify）。目录只在
+    /// 「新建」时才递归扫一遍——和 Go 的 `scanDirectory` 一致，改名/复制过来的
+    /// 由各自的 CREATE 事件补。
+    pub fn event_upsert(&self, path: &str) -> Vec<String> {
+        let p = tree::clean_path(path);
+        let (parent_path, name) = match p.rsplit_once('/') {
+            Some((pp, n)) if !n.is_empty() => {
+                let pp = if pp.is_empty() { "/".to_string() } else { pp.to_string() };
+                (pp, n.to_string())
+            }
+            _ => return Vec::new(),
+        };
+        if self.exclude.iter().any(|s| name.ends_with(s.as_str())) {
+            return Vec::new();
+        }
+        // stat 一次拿全部元数据；文件已经没了（CREATE 后立刻 DELETE）就当没发生
+        let meta = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|x| x.as_secs() as i64)
+            .unwrap_or(0);
+        self.touch_write();
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(id) = tree::resolve(&e, &p) {
+            // 已索引：只刷元数据（目录大小是累计值，`touch` 不动它）
+            if e.store.is_dir[id as usize] == is_dir {
+                e.touch(id, size, mtime);
+            }
+            drop(e);
+            self.cache.invalidate_by_new_file(&name);
+            return Vec::new();
+        }
+        // 父目录还没索引（父的 CREATE 还没处理到）：跳过，父那一轮会连带扫到
+        let parent = match tree::resolve(&e, &parent_path) {
+            Some(x) => x,
+            None => return Vec::new(),
+        };
+        let id = e.insert(&name, parent, size, mtime, is_dir);
+        let mut dirs = Vec::new();
+        if is_dir {
+            dirs.push(p.clone());
+            let _ = walk_insert_out(&mut e, Path::new(&p), id, &self.exclude, &mut dirs);
+            e.roll_subtree_sizes(id);
+            let bytes = e.store.size[id as usize] as i64;
+            if bytes > 0 {
+                e.ancestors_add(id, bytes);
+            }
+        } else if size > 0 {
+            e.ancestors_add(id, size as i64);
+        }
+        drop(e);
+        self.sort_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cache.invalidate_by_new_file(&name);
+        dirs
+    }
+
+    /// 单个路径消失（`IN_DELETE`，或搬出监控区）。返回是否真的删了东西。
+    pub fn event_remove(&self, path: &str, reason: &'static str) -> bool {
+        let p = tree::clean_path(path);
+        self.touch_write();
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        let id = match tree::resolve(&e, &p) {
+            Some(x) => x,
+            None => return false,
+        };
+        if !e.store.alive[id as usize] {
+            return false;
+        }
+        // 删除历史要在摘链接之前记（`path_of` 走父指针，删完就拼不出来了）
+        self.record_removal(&e, id, reason);
+        let n = e.remove_subtree(id);
+        drop(e);
+        if n > 0 {
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.clear_all();
+        }
+        n > 0
+    }
+
+    /// 改名 / 移动（`MOVED_FROM` 配上了 `MOVED_TO`）。子树不重写，只改父指针。
+    pub fn event_rename(&self, old: &str, new: &str) -> bool {
+        let op = tree::clean_path(old);
+        let np = tree::clean_path(new);
+        let (parent_path, name) = match np.rsplit_once('/') {
+            Some((pp, n)) if !n.is_empty() => {
+                let pp = if pp.is_empty() { "/".to_string() } else { pp.to_string() };
+                (pp, n.to_string())
+            }
+            _ => return false,
+        };
+        self.touch_write();
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        let id = match tree::resolve(&e, &op) {
+            Some(x) => x,
+            None => return false,
+        };
+        let parent = match tree::resolve(&e, &parent_path) {
+            Some(x) => x,
+            None => return false,
+        };
+        let moved = e.move_node(id, parent, &name);
+        drop(e);
+        if moved {
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.clear_all();
+        }
+        moved
+    }
+
     /// 当前根目录列表的快照。
     pub fn roots_snapshot(&self) -> Vec<String> {
         match self.roots.lock() {
@@ -951,6 +1083,17 @@ fn paginate(dirs: &[u32], files: &[u32], file_type: u8, offset: usize, limit: us
 /// （会把名字写进倒排）。建库路径不能用它——建库要的是 `push_node` 攒结构，
 /// 最后 `finish_build` 一次性建 CSR。
 fn walk_insert(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String]) -> io::Result<()> {
+    walk_insert_out(engine, dir, parent, exclude_suffix, &mut Vec::new())
+}
+
+/// 同 `walk_insert`，顺手把「新插进来的目录」记进 `out`（调用方要给它们挂 inotify）。
+fn walk_insert_out(
+    engine: &mut Engine,
+    dir: &Path,
+    parent: u32,
+    exclude_suffix: &[String],
+    out: &mut Vec<String>,
+) -> io::Result<()> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(_) => return Ok(()),
@@ -982,7 +1125,8 @@ fn walk_insert(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[S
         let size = if is_dir { 0 } else { meta.len() };
         let id = engine.insert(name, parent, size, mtime, is_dir);
         if is_dir {
-            walk_insert(engine, &path, id, exclude_suffix)?;
+            out.push(path.to_string_lossy().into_owned());
+            walk_insert_out(engine, &path, id, exclude_suffix, out)?;
         }
     }
     Ok(())
