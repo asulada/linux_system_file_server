@@ -1311,20 +1311,3 @@ fn walk(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String])
     Ok(())
 }
 
-/// 子树里所有**文件**字节之和（目录节点的 size 是累计值，不重复计）。
-#[allow(dead_code)]
-fn subtree_bytes(e: &Engine, id: u32) -> i64 {
-    let mut stack = vec![id];
-    let mut n = 0i64;
-    while let Some(cur) = stack.pop() {
-        if !e.store.is_dir[cur as usize] {
-            n += e.store.size[cur as usize] as i64;
-        }
-        let mut c = e.store.first_child[cur as usize];
-        while c != NO_NODE {
-            stack.push(c);
-            c = e.store.next_sibling[c as usize];
-        }
-    }
-    n
-}
