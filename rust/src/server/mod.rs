@@ -23,6 +23,7 @@ use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -98,9 +99,16 @@ pub struct Config {
     /// `snapshotInterval` 秒覆盖一次。
     #[serde(default, rename = "snapshotPath")]
     pub snapshot_path: String,
-    /// 快照自动落盘周期（秒），默认 300；0 = 只在启动/扫盘后写一次。
+    /// 快照自动落盘周期（秒）。默认 0 = 不定时，只靠「每天 `checkpointAt` 一次 +
+    /// WAL 超 `walMaxBytes`」触发（对齐 Go，见 `main/file_task.go:33`）；
+    /// 设成正数 = 额外每隔这么多秒检查一次（老行为，用于想更频繁落盘的场景）。
     #[serde(default = "default_snapshot_interval", rename = "snapshotInterval")]
     pub snapshot_interval: u64,
+    /// 每天固定时刻做一次落盘检查（本地时区，`HH:MM`，默认 `03:00`；空 = 不定时）。
+    /// 对齐 Go 的 `StartPersistenceTask`：到点先清过期删除历史，再
+    /// `CheckAndCheckpoint` —— **WAL 没超 `walMaxBytes` 就一个字节都不写**。
+    #[serde(default = "default_checkpoint_at", rename = "checkpointAt")]
+    pub checkpoint_at: String,
     /// 变更日志路径（对齐 Go 的 `walPath`，默认 `index.db.wal`）。**空 = 不记日志**，
     /// 只在配了 `snapshotPath` 时有意义：崩溃最多丢「上次落盘 → 崩溃」这一窗。
     #[serde(default, rename = "walPath")]
@@ -140,7 +148,13 @@ fn default_delta_max() -> usize {
 }
 
 fn default_snapshot_interval() -> u64 {
-    300
+    // 0：有 WAL 兜着，定时快照没有收益（Go 也只按天检查），真正该触发的是
+    // 「每天 03:00」和「WAL 攒到 walMaxBytes」。
+    0
+}
+
+fn default_checkpoint_at() -> String {
+    "03:00".to_string()
 }
 
 fn default_wal_max() -> u64 {
@@ -205,6 +219,7 @@ impl Default for Config {
             compact_dead_ratio: default_compact_ratio(),
             snapshot_path: String::new(),
             snapshot_interval: default_snapshot_interval(),
+            checkpoint_at: default_checkpoint_at(),
             wal_path: String::new(),
             wal_max_bytes: default_wal_max(),
             delta_merge_ratio: default_delta_ratio(),
@@ -404,50 +419,66 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     svc.compact_ratio = cfg.compact_dead_ratio;
     let svc = Arc::new(svc);
 
-    // checkpoint 线程：两条判据 —— 定时（`snapshotInterval`）或 WAL 超限（`walMaxBytes`）。
-    // 进程没有信号处理（kill -9 就走了），所以这决定「崩溃最多丢多少」：
-    // 定时窗口内的变更都在 WAL 里，重放就能回来；WAL 清空发生在快照落盘之后。
+    // 落盘调度：对齐 Go 的 `StartPersistenceTask`（`main/file_task.go:33-72`）。
+    //   ① 每天 `checkpointAt`（默认 03:00）到点：清过期删除历史 → 看 WAL 大小，
+    //      没超 `walMaxBytes` 就什么都不写（Go 的 `CheckAndCheckpoint`，
+    //      `main/file_save.go:17-42`）；
+    //   ② 收到 SIGINT/SIGTERM：先落盘再退（Go 的 `CheckpointNow("收到退出信号")`）；
+    //   ③ 保底：WAL 超限 5 秒内就落。Go 只在每日那次查 WAL 大小，这里多一层，
+    //      兜住「一天写到几个 GB」的极端；去掉它也就退回 Go 的原始节奏。
     if let Some(p) = snapshot.clone() {
+        install_exit_signals();
         let weak = Arc::downgrade(&svc);
-        let secs = cfg.snapshot_interval;
         let wal_max = cfg.wal_max_bytes;
-        if secs > 0 || wal.is_some() {
-            let spawned = std::thread::Builder::new()
-                .name("checkpoint".to_string())
-                .spawn(move || {
-                    let mut last = std::time::Instant::now();
-                    loop {
-                        std::thread::sleep(Duration::from_secs(5));
-                        let s = match weak.upgrade() {
-                            Some(s) => s,
-                            None => return,
-                        };
-                        let due = secs > 0 && last.elapsed() >= Duration::from_secs(secs);
-                        let wal_full = wal_max > 0 && s.wal_bytes() > wal_max;
-                        if !due && !wal_full {
-                            continue;
+        let secs = cfg.snapshot_interval;
+        let has_wal = wal.is_some();
+        let at = cfg.checkpoint_at.trim().to_string();
+        let retention = cfg.history_retention_days;
+        let spawned = std::thread::Builder::new()
+            .name("checkpoint".to_string())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                let (hh, mm) = parse_hhmm(&at).unwrap_or((3, 0));
+                let mut until_daily = secs_until_daily(hh, mm);
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    // ② 退出信号
+                    if exit_requested() {
+                        if let Some(s) = weak.upgrade() {
+                            let roots = s.roots_snapshot();
+                            do_checkpoint(&s, &roots, &p, "退出信号");
                         }
-                        last = std::time::Instant::now();
-                        let roots = s.roots_snapshot();
-                        match s.checkpoint(&roots, &p) {
-                            Ok(index::Checkpoint::Full(n)) => eprintln!(
-                                "[sfsd] checkpoint：重写基线 {:.1}MB{}（增量链到量，旧增量已清）",
-                                n as f64 / 1048576.0,
-                                if wal_full { "，WAL 超限触发" } else { "" }
-                            ),
-                            Ok(index::Checkpoint::Delta { seq, bytes }) => eprintln!(
-                                "[sfsd] checkpoint：增量段 index.db.{seq}.delta 封存 {:.1}KB{}",
-                                bytes as f64 / 1024.0,
-                                if wal_full { "（WAL 超限触发）" } else { "" }
-                            ),
-                            Ok(index::Checkpoint::Skipped) => {}
-                            Err(e) => eprintln!("[sfsd] checkpoint 失败: {e}"),
-                        }
+                        eprintln!("[sfsd] 收到退出信号，已落盘，退出");
+                        std::process::exit(0);
                     }
-                });
-            if spawned.is_err() {
-                eprintln!("[sfsd] checkpoint 线程启动失败，快照只在启动时写一次");
-            }
+                    let s = match weak.upgrade() {
+                        Some(s) => s,
+                        None => return,
+                    };
+
+                    // ① 每天到点
+                    if until_daily <= 5 {
+                        daily_tick(&s, &p, wal_max, has_wal, retention);
+                        until_daily = secs_until_daily(hh, mm);
+                        last = std::time::Instant::now();
+                        continue;
+                    }
+                    until_daily = until_daily.saturating_sub(5);
+
+                    // ③ WAL 超限 / 可选定时
+                    let wal_full = wal_max > 0 && s.wal_bytes() > wal_max;
+                    let due = secs > 0 && last.elapsed() >= Duration::from_secs(secs);
+                    if !due && !wal_full {
+                        continue;
+                    }
+                    let reason = if wal_full { "WAL 超限" } else { "定时" };
+                    let roots = s.roots_snapshot();
+                    do_checkpoint(&s, &roots, &p, reason);
+                    last = std::time::Instant::now();
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("[sfsd] checkpoint 线程启动失败，快照只在启动时写一次");
         }
     }
 
@@ -522,7 +553,8 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             Ok(Some(h)) => {
                 svc.attach_history(Arc::clone(&h));
                 eprintln!("[sfsd] 删除历史已启用：{}", cfg.history_path);
-                spawn_history_cleanup(h, cfg.history_retention_days);
+                // 过期清理不再单独起线程：并进每日 `checkpointAt` 那次（Go 的
+                // `StartPersistenceTask` 也是「到点先 cleanupHistory 再 checkpoint」）。
             }
             Ok(None) => {}
             Err(e) => eprintln!("[sfsd] 删除历史初始化失败（该功能关闭）：{e}"),
@@ -617,30 +649,94 @@ fn send(tx: &Sender<TcpStream>, s: TcpStream) -> Result<(), mpsc::SendError<TcpS
     tx.send(s)
 }
 
-/// 每天 03:00 清理超过保留天数的删除历史（Go 的 `cleanupHistory` + 定时任务）。
-fn spawn_history_cleanup(h: Arc<history::History>, days: i64) {
-    thread::Builder::new()
-        .name("sfsd-hist-clean".into())
-        .spawn(move || loop {
-            // 睡到下一个本地 03:00
-            let now = history::now_secs();
-            let text = history::format_unix_text(now);
-            let hh: i64 = text.get(11..13).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let mm: i64 = text.get(14..16).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let ss: i64 = text.get(17..19).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let elapsed_today = hh * 3600 + mm * 60 + ss;
-            let until = if elapsed_today < 3 * 3600 {
-                3 * 3600 - elapsed_today
-            } else {
-                86_400 - elapsed_today + 3 * 3600
-            };
-            thread::sleep(Duration::from_secs(until.max(1) as u64));
-            let n = h.cleanup(days);
-            if n > 0 {
-                eprintln!("[sfsd] 已清理 {n} 条超过 {days} 天的删除历史");
-            }
-        })
-        .ok();
+/// SIGINT/SIGTERM 只置一个原子标志，真正的落盘在调度线程里做
+/// （信号处理函数里不能加锁、不能分配内存）。
+static EXIT_REQ: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_exit_signal(_sig: libc::c_int) {
+    EXIT_REQ.store(true, Ordering::SeqCst);
+}
+
+fn install_exit_signals() {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_exit_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_exit_signal as *const () as libc::sighandler_t);
+    }
+}
+
+fn exit_requested() -> bool {
+    EXIT_REQ.load(Ordering::SeqCst)
+}
+
+/// 把 `"03:00"` / `"3:0"` 解成 (时, 分)；解析失败返回 None（调用方退回 03:00）。
+fn parse_hhmm(s: &str) -> Option<(i64, i64)> {
+    let (a, b) = s.split_once(':')?;
+    let hh: i64 = a.trim().parse().ok()?;
+    let mm: i64 = b.trim().parse().ok()?;
+    if (0..24).contains(&hh) && (0..60).contains(&mm) {
+        Some((hh, mm))
+    } else {
+        None
+    }
+}
+
+/// 距下一个本地 `hh:mm` 还有多少秒。时区沿用 `history::format_unix_text`
+/// （它按本地时区出文本），和删除历史的日期折算同一个来源。
+fn secs_until_daily(hh: i64, mm: i64) -> u64 {
+    let text = history::format_unix_text(history::now_secs());
+    let part = |from: usize| -> i64 {
+        text.get(from..from + 2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let (cur_h, cur_m, cur_s) = (part(11), part(14), part(17));
+    let now = cur_h * 3600 + cur_m * 60 + cur_s;
+    let target = hh * 3600 + mm * 60;
+    if target > now {
+        (target - now) as u64
+    } else {
+        (86_400 - now + target) as u64
+    }
+}
+
+/// 每日到点那一趟，对齐 Go `StartPersistenceTask` 的三步：
+/// `Store.Compact()`（本实现没有字节池压缩，跳过）→ `cleanupHistory()` →
+/// `CheckAndCheckpoint()`（WAL 没超阈值就整趟不写盘）。
+fn daily_tick(s: &Service, base: &Path, wal_max: u64, has_wal: bool, retention: i64) {
+    if let Some(h) = s.history() {
+        let n = h.cleanup(retention);
+        if n > 0 {
+            eprintln!("[sfsd] 已清理 {n} 条超过 {retention} 天的删除历史");
+        }
+    }
+    if has_wal && wal_max > 0 {
+        let wal = s.wal_bytes();
+        if wal < wal_max {
+            eprintln!(
+                "[sfsd] 每日落盘检查：WAL {:.1}KB < 阈值 {:.1}MB，无需 checkpoint",
+                wal as f64 / 1024.0,
+                wal_max as f64 / 1048576.0
+            );
+            return;
+        }
+    }
+    let roots = s.roots_snapshot();
+    do_checkpoint(s, &roots, base, "每日定时");
+}
+
+fn do_checkpoint(s: &Service, roots: &[String], base: &Path, reason: &str) {
+    match s.checkpoint(roots, base) {
+        Ok(index::Checkpoint::Full(n)) => eprintln!(
+            "[sfsd] checkpoint（{reason}）：重写基线 {:.1}MB（增量链到量，旧增量已清）",
+            n as f64 / 1048576.0
+        ),
+        Ok(index::Checkpoint::Delta { seq, bytes }) => eprintln!(
+            "[sfsd] checkpoint（{reason}）：增量段 index.db.{seq}.delta 封存 {:.1}KB",
+            bytes as f64 / 1024.0
+        ),
+        Ok(index::Checkpoint::Skipped) => {}
+        Err(e) => eprintln!("[sfsd] checkpoint（{reason}）失败: {e}"),
+    }
 }
 
 fn handle_conn(app: &App, stream: TcpStream) -> std::io::Result<()> {
@@ -858,5 +954,31 @@ fn mime_of(p: &Path) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("ico") => "image/x-icon",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `checkpointAt` 的两种写法都要能解析，越界要拒绝（退回默认 03:00）。
+    #[test]
+    fn parse_checkpoint_at() {
+        assert_eq!(parse_hhmm("03:00"), Some((3, 0)));
+        assert_eq!(parse_hhmm(" 3:0 "), Some((3, 0)));
+        assert_eq!(parse_hhmm("23:59"), Some((23, 59)));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("03:60"), None);
+        assert_eq!(parse_hhmm("3"), None);
+        assert_eq!(parse_hhmm(""), None);
+    }
+
+    /// 每日倒计时落在 (0, 86400] 内：到点那一刻算「一整天后」，不会算成 0 秒。
+    #[test]
+    fn daily_countdown_range() {
+        for (h, m) in [(0i64, 0i64), (3, 0), (12, 30), (23, 59)] {
+            let s = secs_until_daily(h, m);
+            assert!(s > 0 && s <= 86_400, "{h}:{m} -> {s}");
+        }
     }
 }

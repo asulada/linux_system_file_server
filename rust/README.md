@@ -104,15 +104,16 @@ historyPath: ./deleted.db
 historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘
-snapshotInterval: 300    # 快照定时落盘（秒），0 = 只在扫盘后写一次
+snapshotInterval: 0      # 额外定时落盘（秒）。0 = 只靠 checkpointAt + walMaxBytes（默认，对齐 Go）
+checkpointAt: "03:00"    # 每天本地这个时刻检查一次：WAL 没超 walMaxBytes 就一个字节都不写
 ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数）；实际阈值 = max(上次合并时存活数×2, 这个值)，0 = 不自动合并
 ```
 
-**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后每 `snapshotInterval` 秒覆盖一次（进程没有信号处理，这是崩溃窗口的唯一兜底）。快照不可用（校验失败/版本不符/根目录不一致）一律回退扫盘，且**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
+**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。快照不可用（校验失败/版本不符/根目录不一致）一律回退扫盘，且**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
-**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。`push_node`/`touch`/`remove`/`remove_subtree` 同步写日志（删子树期间挂起日志）。`walMaxBytes`（默认 16MB）或 `snapshotInterval` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活，也不用 fsync 每条记录。
+**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。`push_node`/`touch`/`remove`/`remove_subtree` 同步写日志（删子树期间挂起日志）。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活，也不用 fsync 每条记录。
 
 实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
 

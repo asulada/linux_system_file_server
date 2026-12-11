@@ -1,0 +1,8 @@
+[sfsd] 快照已写 /opt/sfs-run/t7.db（0.0MB），0ms（WAL 清空）
+[sfsd] 索引就绪：6 节点、1 个根目录、耗时 0.00s、约 2MB
+[sfsd] 监听 127.0.0.1:9177
+[sfsd] 警告：静态目录 /opt/sfs-rust/rust 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 2 个目录
+[sfsd] 快照落盘 0.0MB：并倒排 0ms、拷副本 0ms（唯一持锁窗口）、写盘 0ms（锁外）
+[sfsd] checkpoint（WAL 超限）：重写基线 0.0MB（增量链到量，旧增量已清）
+[sfsd] 收到退出信号，已落盘，退出
