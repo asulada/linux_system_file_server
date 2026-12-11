@@ -325,12 +325,17 @@ impl Engine {
 
     /// 挂上变更日志：之后的 `push_node`/`touch`/`remove*` 都追加写盘。
     pub fn attach_wal(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.attach_wal_sized(path, crate::persist::wal::DEFAULT_BUF_CAP)
+    }
+
+    /// 同 `attach_wal`，攒批缓冲大小由配置给（`walBufBytes`）。
+    pub fn attach_wal_sized(&mut self, path: &std::path::Path, buf_cap: usize) -> std::io::Result<()> {
         // 父目录不存在就先建：冷启动时快照目录可能还没被创建，WAL 打不开就
         // 等于「崩溃丢变更」，而用户没理由为此手工 mkdir。
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        self.wal = Some(crate::persist::wal::Wal::open(path)?);
+        self.wal = Some(crate::persist::wal::Wal::open_with(path, buf_cap)?);
         Ok(())
     }
 

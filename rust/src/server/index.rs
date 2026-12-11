@@ -65,6 +65,14 @@ pub struct Service {
     pub retention_days: i64,
     /// 墓碑回收阈值：墓碑数超过「存活数 × 该比例」才回收（默认 0.2，即 20%）
     pub compact_ratio: f64,
+    /// 回收巡检周期（毫秒）
+    pub compact_check_ms: u64,
+    /// 回收前的写空窗（毫秒）
+    pub compact_idle_ms: u64,
+    /// 两次回收之间的冷却（毫秒）
+    pub compact_cooldown_ms: u64,
+    /// 墓碑占存活比例超过它就不等空窗、直接回收
+    pub compact_force: f64,
     /// 最近一次写操作（建/删/改、对账）的毫秒时间戳；回收线程据此避开写高峰
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
@@ -101,6 +109,8 @@ pub struct Persist {
     /// 倒排增量自动合并的下限（新增文件数，0 = 不自动合并）；
     /// 实际阈值 = `max(存活节点数 × 2, 这个值)`
     pub ngram_compact_min: u32,
+    /// WAL 攒批缓冲字节（配置 `walBufBytes`，默认 32KB）
+    pub wal_buf: usize,
 }
 
 /// 一次 checkpoint 的结果（只用来打日志）。
@@ -168,7 +178,7 @@ impl Service {
                         // 顺序必须是「增量段升序 → 活动日志」，否则旧变更会盖掉新的
                         let mut logs: Vec<PathBuf> = crate::persist::delta::paths(p);
                         if let Some(w) = persist.wal.as_deref() {
-                            match engine.attach_wal(w) {
+                            match engine.attach_wal_sized(w, persist.wal_buf) {
                                 Ok(()) => logs.push(w.to_path_buf()),
                                 Err(err) => {
                                     eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
@@ -215,7 +225,7 @@ impl Service {
         let mut e = me.engine.write().unwrap_or_else(|x| x.into_inner());
         // 扫盘期间没开日志（新引擎 wal 为空），写完基线再挂上
         if let Some(w) = persist.wal.as_deref() {
-            if let Err(err) = e.attach_wal(w) {
+            if let Err(err) = e.attach_wal_sized(w, persist.wal_buf) {
                 eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
             }
         }
@@ -376,6 +386,10 @@ impl Service {
             invalid: Mutex::new(HashSet::new()),
             retention_days: 30,
             compact_ratio: 0.2,
+            compact_check_ms: COMPACT_CHECK_MS,
+            compact_idle_ms: COMPACT_IDLE_MS,
+            compact_cooldown_ms: COMPACT_COOLDOWN_MS,
+            compact_force: COMPACT_FORCE_RATIO,
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
             rebuild_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1132,10 +1146,10 @@ impl Service {
             return None;
         }
         let now = now_ms();
-        let idle = now.saturating_sub(self.last_write_ms.load(Ordering::Relaxed)) >= COMPACT_IDLE_MS;
+        let idle = now.saturating_sub(self.last_write_ms.load(Ordering::Relaxed)) >= self.compact_idle_ms;
         let cooled =
-            now.saturating_sub(self.last_compact_ms.load(Ordering::Relaxed)) >= COMPACT_COOLDOWN_MS;
-        let hard = dead_ratio > COMPACT_FORCE_RATIO;
+            now.saturating_sub(self.last_compact_ms.load(Ordering::Relaxed)) >= self.compact_cooldown_ms;
+        let hard = dead_ratio > self.compact_force;
         if !hard && !(idle && cooled) {
             return None;
         }
@@ -1170,7 +1184,7 @@ impl Service {
             // 全量重建 = 换了一个新引擎：WAL 要重挂，基线要重写（旧快照与新索引不一致，
             // 留着的话下次启动会拿旧基线覆盖重建结果）
             if let Some(w) = self.persist.wal.as_deref() {
-                if let Err(err) = e.attach_wal(w) {
+                if let Err(err) = e.attach_wal_sized(w, self.persist.wal_buf) {
                     eprintln!("[sfsd] 重建后 WAL 打开失败: {err}");
                 }
             }

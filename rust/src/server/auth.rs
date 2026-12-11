@@ -29,11 +29,15 @@ fn mac(secret: &[u8], input: &[u8]) -> Vec<u8> {
 
 /// 签发 token（user_id 固定为 1，与 Go 的 `GenerateToken(1)` 一致）。
 pub fn sign(user_id: i64, secret: &[u8]) -> String {
+    sign_ttl(user_id, secret, TTL_SECS)
+}
+
+pub fn sign_ttl(user_id: i64, secret: &[u8], ttl_secs: u64) -> String {
     let iat = now_secs();
     let header = r#"{"alg":"HS256","typ":"JWT"}"#;
     let payload = format!(
         r#"{{"user_id":{user_id},"iss":"{ISSUER}","exp":{},"iat":{iat}}}"#,
-        iat + TTL_SECS
+        iat + ttl_secs
     );
     let signing_input = format!("{}.{}", B64.encode(header), B64.encode(payload));
     let sig = mac(secret, signing_input.as_bytes());

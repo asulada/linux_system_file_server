@@ -38,13 +38,13 @@ pub fn bad_request(msg: &str) -> Value {
 }
 
 /// `/filess/login`：body `{name, pwd}`。
-pub fn login(body: &Value, account: &str, password: &str, secret: &[u8]) -> Value {
+pub fn login(body: &Value, account: &str, password: &str, secret: &[u8], ttl_secs: u64) -> Value {
     let name = body.get("name").and_then(|v| v.as_str());
     let pwd = body.get("pwd").and_then(|v| v.as_str()).unwrap_or("");
     match name {
         None => envelope(400, "无效的用户名", None),
         Some(n) if n == account && pwd == password => {
-            let token = auth::sign(1, secret);
+            let token = auth::sign_ttl(1, secret, ttl_secs);
             envelope(200, "登录成功", Some(Value::String(token)))
         }
         Some(_) => envelope(401, "用户名或者密码错误", None),

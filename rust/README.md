@@ -43,6 +43,8 @@ cargo build --release   # 产出两个二进制：sfs-index（bench/check）、s
 ./target/release/sfs-index bench --nodes 1000000 --gram-max 10
 ```
 
+服务启动第一行会打印「生效参数」，把所有可调项的实际取值列一遍（默认值见下方配置表）。配置里写错层级（例如把 `walMaxBytes` 塞进 `persist:`）不会报错、只会取默认，**改完配置先看这行**。
+
 参数：`--nodes`（默认 1,000,000）、`--conc`（8）、`--rounds`（25）、`--gram-min/--gram-max`（1/10，已对齐 Go）、`--sort 0|1|2`（时间/名称/大小）、`--order 0|1`（降/升）、`--ft 0|1|2`（全部/仅文件夹/仅文件）。
 
 ```bash
@@ -106,6 +108,21 @@ mountCheckInterval: 60   # 挂载状态采样周期（秒）
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘
 snapshotInterval: 0      # 额外定时落盘（秒）。0 = 只靠 checkpointAt + walMaxBytes（默认，对齐 Go）
 checkpointAt: "03:00"    # 每天本地这个时刻检查一次：WAL 没超 walMaxBytes 就一个字节都不写
+walMaxBytes: 16777216    # WAL 超这个字节数就立刻 checkpoint 落盘
+walFlushIntervalMs: 100  # WAL 缓冲定时落盘周期（毫秒，对齐 Go 的 100ms ticker）；0 = 关掉定时落盘
+walBufBytes: 32768       # WAL 攒批缓冲字节（对齐 Go 的 bufio 32KB）
+walSync: true            # 定时落盘时是否 fdatasync（对齐 Go 的 file.Sync()）
+compactCheckMs: 60000    # 墓碑回收线程巡检周期（毫秒）
+compactIdleMs: 10000     # 巡检要求「距上次写」至少这么久才回收（毫秒）
+compactCooldownMs: 300000 # 两次回收的最小间隔（毫秒）
+compactForceRatio: 0.5   # 墓碑超存活这个比例就不等空窗强制回收
+cacheTtlSecs: 300        # 查询结果缓存有效期（秒，对齐 Go 的 CacheTTL）；0 = 不缓存
+historyFlushSilenceMs: 3000   # 删除历史攒批：安静这么久就落库
+historyFlushMaxDelayMs: 30000 # 删除历史攒批：最多等这么久
+historyMaxPending: 200000     # 删除历史攒批：内存里最多积压多少条
+historyTickMs: 200            # 删除历史落库线程的轮询周期
+httpMaxBodyBytes: 8388608     # HTTP 请求体上限（字节）
+tokenTtlSecs: 86400           # 登录 token 有效期（秒）
 ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数）；实际阈值 = max(上次合并时存活数×2, 这个值)，0 = 不自动合并
 ```
 
@@ -113,7 +130,7 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
-**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。记录先追加进 `buf: Vec<u8>`（`BUF_CAP = 32 * 1024`），攒满、`truncate`、`seal`、`discard_prefix`、`Drop` 五处才 `write_all`，**不做 fsync**；批边界是**事件批**——`watch.rs` 每读完一批 inotify 事件调一次 `Service::flush_wal()`，`api_write::delete`/`delete_invalid` 末尾各补一次（watch 关闭时没有事件批）。这与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 等价，但不另起协程。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活。
+**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。记录先追加进 `buf: Vec<u8>`（`walBufBytes`，默认 32KB），攒满、`truncate`、`seal`、`discard_prefix`、`Drop` 五处才 `write_all`；**另有独立 `wal-tick` 线程每 `walFlushIntervalMs`（默认 100ms，对齐 Go）醒一次**，缓冲非空就 `flush` 并按 `walSync`（默认 true）补一次 `fdatasync`——掉电丢失窗口与 Go 相同，都是 100ms。批边界还额外挂了**事件批**——`watch.rs` 每读完一批 inotify 事件调一次 `Service::flush_wal()`，`api_write::delete`/`delete_invalid` 末尾各补一次（watch 关闭时没有事件批）。攒批结构与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 等价，但不另起写协程（省掉通道与「排队中的记录算不算丢」这个问题）。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活。
 
 实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
 
@@ -239,6 +256,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
 | `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
 | `wal_test.sh` / `wal_tick_test.sh` + `churn_wal_test.py` | WAL 攒批与 100ms 定时落盘：事件批落盘、无事件时 0.3s 内落盘、churn CPU/文件、`kill -9` 后重放完整性 | 全绿 |
+| `gramparity.sh` | 分词口径对拍：同一 tmpfs 语料、同一批关键词，Go 与 Rust 的 `total` 逐项比对（含跨 CJK/ASCII 的关键词） | 逐项一致 |
 | `dltest.sh` / `mgtest.sh` | 增量段封存、到量合并成新基线 | 全绿 |
 | `migdelta.sh` / `migdelta202k.sh` | `sfs_migrate` 读 Go 基线 + 增量段 | 全绿（202k：530ms，探针命中） |
 | `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |

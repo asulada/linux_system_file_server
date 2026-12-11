@@ -1,0 +1,5 @@
+# 同语料（tmpfs 挂载，报表A.xlsx + d1/合同_b.pdf）两侧同一批关键词的 total
+# 结论：Go 与 Rust 逐项一致；跨 CJK/ASCII 的关键词（表A / A.x / 合同_b / 报表A.xlsx）两侧都是 0，
+#       这是 Go 的分词行为，Rust 忠实复刻。
+go  报表=1  报表A=0  表A=0  A.x=0  xlsx=1  合同=1  合同_b=0  b.pdf=0  报表A.xlsx=0
+rs  报表=1  报表A=0  表A=0  A.x=0  xlsx=1  合同=1  合同_b=0  b.pdf=0  报表A.xlsx=0

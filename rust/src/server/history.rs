@@ -30,6 +30,26 @@ const TICK: Duration = Duration::from_millis(200);
 pub const DEFAULT_LIMIT: i64 = 200;
 pub const MAX_LIMIT: i64 = 2000;
 
+/// 落库节奏（都来自配置，默认值对齐 Go：静默 3s、最长 30s、挂起上限 20 万、巡检 200ms）。
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub silence: Duration,
+    pub max_delay: Duration,
+    pub max_pending: usize,
+    pub tick: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            silence: FLUSH_SILENCE,
+            max_delay: FLUSH_MAX_DELAY,
+            max_pending: MAX_PENDING,
+            tick: TICK,
+        }
+    }
+}
+
 /// 一条待落库的删除记录（字段与表列一一对应）。
 #[derive(Clone)]
 pub struct Row {
@@ -60,6 +80,7 @@ pub struct History {
     pending: AtomicUsize,
     on: AtomicBool,
     parent_exists: ParentLookup,
+    timing: Timing,
 }
 
 impl History {
@@ -70,6 +91,16 @@ impl History {
         path: &str,
         roots: Vec<String>,
         parent_exists: ParentLookup,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::open_with(path, roots, parent_exists, Timing::default())
+    }
+
+    /// 同 `open`，但落库节奏由配置给（`historyFlushSilenceMs` 等）。
+    pub fn open_with(
+        path: &str,
+        roots: Vec<String>,
+        parent_exists: ParentLookup,
+        timing: Timing,
     ) -> Result<Option<Arc<Self>>, String> {
         if path.trim().is_empty() {
             return Ok(None);
@@ -111,6 +142,7 @@ impl History {
             pending: AtomicUsize::new(0),
             on: AtomicBool::new(true),
             parent_exists,
+            timing,
         });
         Self::spawn_flusher(Arc::clone(&h));
         Ok(Some(h))
@@ -120,11 +152,11 @@ impl History {
         std::thread::Builder::new()
             .name("sfsd-history".into())
             .spawn(move || loop {
-                std::thread::sleep(TICK);
+                std::thread::sleep(h.timing.tick);
                 if !h.on.load(Ordering::Relaxed) {
                     return;
                 }
-                let overloaded = h.pending.load(Ordering::Relaxed) >= MAX_PENDING;
+                let overloaded = h.pending.load(Ordering::Relaxed) >= h.timing.max_pending;
                 let due: Vec<String> = {
                     let g = match h.groups.lock() {
                         Ok(g) => g,
@@ -133,8 +165,8 @@ impl History {
                     g.iter()
                         .filter(|(_, grp)| {
                             overloaded
-                                || grp.first_seen.elapsed() >= FLUSH_MAX_DELAY
-                                || grp.last_push.elapsed() >= FLUSH_SILENCE
+                                || grp.first_seen.elapsed() >= h.timing.max_delay
+                                || grp.last_push.elapsed() >= h.timing.silence
                         })
                         .map(|(k, _)| k.clone())
                         .collect()

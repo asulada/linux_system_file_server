@@ -74,17 +74,24 @@ pub struct Wal {
     /// 攒，flush 发生在「攒满 / 定时 100ms / 事件批结尾 / checkpoint / 封存 / 退出」六处。
     /// 省掉一个通道、一个协程，也省掉「通道里排队的记录算不算丢」这个问题。
     buf: Vec<u8>,
+    /// 攒批上限（配置 `walBufBytes`，默认 32KB）
+    buf_cap: usize,
     /// 缓冲里有没有还没落盘的记录。给 100ms 定时线程一个**无锁**的判据，
     /// 免得每 100ms 为了看一眼空缓冲去抢写锁。
     dirty: Arc<AtomicBool>,
 }
 
 /// 攒批上限，与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 对齐。
-const BUF_CAP: usize = 32 * 1024;
+pub const DEFAULT_BUF_CAP: usize = 32 * 1024;
 
 impl Wal {
     /// 打开（或新建）日志，`create` 语义：文件不存在就写头，已存在不截断。
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, DEFAULT_BUF_CAP)
+    }
+
+    /// 同 `open`，攒批缓冲大小由配置给（`walBufBytes`，默认 32KB）。
+    pub fn open_with(path: &Path, buf_cap: usize) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -109,7 +116,8 @@ impl Wal {
             file: Some(file),
             path: path.to_path_buf(),
             bytes,
-            buf: Vec::with_capacity(BUF_CAP),
+            buf: Vec::with_capacity(buf_cap),
+            buf_cap,
             dirty: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -157,13 +165,13 @@ impl Wal {
         self.maybe_flush()
     }
 
-    /// 缓冲攒到 `BUF_CAP` 就落一次盘（对齐 Go 的 bufio 自动 flush）。
+    /// 缓冲攒到 `buf_cap` 就落一次盘（对齐 Go 的 bufio 自动 flush）。
     fn maybe_flush(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             self.dirty.store(true, Ordering::Relaxed);
         }
         self.bytes += self.buf.len() as u64;
-        if self.buf.len() >= BUF_CAP {
+        if self.buf.len() >= self.buf_cap {
             self.flush()?;
         }
         Ok(())

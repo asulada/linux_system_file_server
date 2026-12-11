@@ -1,0 +1,13 @@
+# 1) httpMaxBodyBytes: 100 —— 小请求正常，230 字节的请求被拒（连接直接关闭）
+--- 小 body:code=200 {"data":{"offset":1,"results":[],"total":0},"message":"","status":200}
+--- 大 body(约 230B):code=000
+[sfsd] 连接结束: body too large
+
+# 2) tokenTtlSecs: 2 —— 登录后等 3 秒，同一 token 变 401
+等 3s 后同一 token: 401
+# 解出来的 JWT：exp - iat = 1796982790 - 1796982788 = 2
+
+# 3) 默认参数下回归：冒烟 28 项全过、写路径对拍仍 3/18 已知差异
+PASS 未索引路径 404
+SMOKE-FAILS 0
+SEMANTIC-DIFFS 3 / 18 files

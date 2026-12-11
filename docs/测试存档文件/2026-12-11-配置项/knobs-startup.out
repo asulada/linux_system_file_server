@@ -1,0 +1,8 @@
+# 默认配置启动时打印的生效参数（/opt/k_default）
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=60000 compactIdleMs=10000 compactCooldownMs=300000 compactForceRatio=0.5 cacheTtlSecs=300 history(flushSilence=3000ms maxDelay=30000ms maxPending=200000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=86400 ngramCompactMin=500000
+
+# 覆盖 yaml 后（/opt/k_timer_off）
+[sfsd] 生效参数：walFlushIntervalMs=0 walBufBytes=4096 walSync=false walMaxBytes=16777216 compactCheckMs=1000 compactIdleMs=10000 compactCooldownMs=300000 compactForceRatio=0.3 cacheTtlSecs=0 history(flushSilence=500ms maxDelay=30000ms maxPending=1000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=60 ngramCompactMin=500000
+
+# 覆盖 yaml 追加的键（/opt/k_knob，只写三个键，其余取默认）
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=60000 ... httpMaxBodyBytes=100 tokenTtlSecs=2 ...

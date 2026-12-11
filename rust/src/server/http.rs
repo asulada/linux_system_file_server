@@ -44,7 +44,10 @@ impl Request {
 }
 
 /// 读一个请求；连接正常关闭时返回 `Ok(None)`。
-pub fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
+pub fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    max_body: usize,
+) -> io::Result<Option<Request>> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -88,7 +91,7 @@ pub fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Requ
         .header("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if len > MAX_BODY {
+    if len > max_body {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
     if len > 0 {

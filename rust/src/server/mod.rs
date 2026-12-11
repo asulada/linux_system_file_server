@@ -129,6 +129,92 @@ pub struct Config {
     /// 大库按 2 倍基线增长（1M 语料 ≈ 200 万次插入合并一次）。
     #[serde(default = "default_ngram_compact_min", rename = "ngramCompactMin")]
     pub ngram_compact_min: u32,
+    /// WAL 定时落盘间隔（毫秒，默认 100，对齐 Go 的 `time.NewTicker(100ms)`）。
+    /// **0 = 关闭定时落盘**，只靠「攒满 / 事件批结尾 / checkpoint / 退出」触发。
+    #[serde(default = "default_wal_flush_ms", rename = "walFlushIntervalMs")]
+    pub wal_flush_interval_ms: u64,
+    /// WAL 攒批缓冲字节（默认 32KB，对齐 Go 的 `bufio.NewWriterSize(w, 32*1024)`）。
+    #[serde(default = "default_wal_buf", rename = "walBufBytes")]
+    pub wal_buf_bytes: usize,
+    /// 定时落盘是否 `fdatasync`（默认 true，对齐 Go 的 `file.Sync()`）。
+    /// 关掉只写内核页缓存：快很多，但掉电会丢「上次 sync 之后」的记录。
+    #[serde(default = "default_true", rename = "walSync")]
+    pub wal_sync: bool,
+    /// 墓碑回收巡检周期（毫秒，默认 60000）。
+    #[serde(default = "default_compact_check_ms", rename = "compactCheckMs")]
+    pub compact_check_ms: u64,
+    /// 回收前要求的写空窗（毫秒，默认 10000）：这么久没人写才动手，免得和 churn 抢锁。
+    #[serde(default = "default_compact_idle_ms", rename = "compactIdleMs")]
+    pub compact_idle_ms: u64,
+    /// 两次回收之间的冷却（毫秒，默认 300000），防止反复回收把查询拖慢。
+    #[serde(default = "default_compact_cooldown_ms", rename = "compactCooldownMs")]
+    pub compact_cooldown_ms: u64,
+    /// 墓碑占存活比例超过它就不再等写空窗，直接回收（默认 0.5）。
+    /// 持续 churn 的目录永远等不到空窗，不兜底就是内存只涨不落。
+    #[serde(default = "default_compact_force", rename = "compactForceRatio")]
+    pub compact_force_ratio: f64,
+    /// 查询缓存 TTL（秒，默认 300，对齐 Go 的 `CacheTTL`）。**0 = 不缓存**。
+    #[serde(default = "default_cache_ttl", rename = "cacheTtlSecs")]
+    pub cache_ttl_secs: u64,
+    /// 删除历史：静默这么久就落库（毫秒，默认 3000，对齐 Go 的 `histFlushSilence`）。
+    #[serde(default = "default_hist_silence_ms", rename = "historyFlushSilenceMs")]
+    pub history_flush_silence_ms: u64,
+    /// 删除历史：最长攒多久必须落库（毫秒，默认 30000，对齐 Go 的 `histFlushMaxDelay`）。
+    #[serde(default = "default_hist_max_delay_ms", rename = "historyFlushMaxDelayMs")]
+    pub history_flush_max_delay_ms: u64,
+    /// 删除历史：内存挂起上限（默认 200000，对齐 Go 的 `histMaxPending`），超了就立刻落库。
+    #[serde(default = "default_hist_max_pending", rename = "historyMaxPending")]
+    pub history_max_pending: usize,
+    /// 删除历史：落库线程巡检间隔（毫秒，默认 200）。
+    #[serde(default = "default_hist_tick_ms", rename = "historyTickMs")]
+    pub history_tick_ms: u64,
+    /// 请求体上限（字节，默认 8MB），超了直接 400。
+    #[serde(default = "default_http_max_body", rename = "httpMaxBodyBytes")]
+    pub http_max_body_bytes: usize,
+    /// 登录 token 有效期（秒，默认 86400 = 24 小时）。
+    #[serde(default = "default_token_ttl", rename = "tokenTtlSecs")]
+    pub token_ttl_secs: u64,
+}
+
+fn default_wal_flush_ms() -> u64 {
+    100
+}
+fn default_wal_buf() -> usize {
+    // 32KB：与 Go 的 bufio 默认 size 一致，一批 syscall 覆盖几百条记录
+    32 * 1024
+}
+fn default_compact_check_ms() -> u64 {
+    60_000
+}
+fn default_compact_idle_ms() -> u64 {
+    10_000
+}
+fn default_compact_cooldown_ms() -> u64 {
+    300_000
+}
+fn default_compact_force() -> f64 {
+    0.5
+}
+fn default_cache_ttl() -> u64 {
+    300
+}
+fn default_hist_silence_ms() -> u64 {
+    3_000
+}
+fn default_hist_max_delay_ms() -> u64 {
+    30_000
+}
+fn default_hist_max_pending() -> usize {
+    200_000
+}
+fn default_hist_tick_ms() -> u64 {
+    200
+}
+fn default_http_max_body() -> usize {
+    8 * 1024 * 1024
+}
+fn default_token_ttl() -> u64 {
+    24 * 3600
 }
 
 fn default_ngram_compact_min() -> u32 {
@@ -225,6 +311,20 @@ impl Default for Config {
             delta_merge_ratio: default_delta_ratio(),
             max_delta_files: default_delta_max(),
             ngram_compact_min: default_ngram_compact_min(),
+            wal_flush_interval_ms: default_wal_flush_ms(),
+            wal_buf_bytes: default_wal_buf(),
+            wal_sync: default_true(),
+            compact_check_ms: default_compact_check_ms(),
+            compact_idle_ms: default_compact_idle_ms(),
+            compact_cooldown_ms: default_compact_cooldown_ms(),
+            compact_force_ratio: default_compact_force(),
+            cache_ttl_secs: default_cache_ttl(),
+            history_flush_silence_ms: default_hist_silence_ms(),
+            history_flush_max_delay_ms: default_hist_max_delay_ms(),
+            history_max_pending: default_hist_max_pending(),
+            history_tick_ms: default_hist_tick_ms(),
+            http_max_body_bytes: default_http_max_body(),
+            token_ttl_secs: default_token_ttl(),
         }
     }
 }
@@ -383,6 +483,30 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         eprintln!("[sfsd] 没有已挂载的根目录：先起服务、空索引，盘挂上后自动接上");
     }
 
+    // 生效的可调项打一行，免得「写了配置但被静默忽略」（配置项多、默认值都在代码里）。
+    eprintln!(
+        "[sfsd] 生效参数：walFlushIntervalMs={} walBufBytes={} walSync={} walMaxBytes={} \
+         compactCheckMs={} compactIdleMs={} compactCooldownMs={} compactForceRatio={} \
+         cacheTtlSecs={} history(flushSilence={}ms maxDelay={}ms maxPending={} tick={}ms) \
+         httpMaxBodyBytes={} tokenTtlSecs={} ngramCompactMin={}",
+        cfg.wal_flush_interval_ms,
+        cfg.wal_buf_bytes,
+        cfg.wal_sync,
+        cfg.wal_max_bytes,
+        cfg.compact_check_ms,
+        cfg.compact_idle_ms,
+        cfg.compact_cooldown_ms,
+        cfg.compact_force_ratio,
+        cfg.cache_ttl_secs,
+        cfg.history_flush_silence_ms,
+        cfg.history_flush_max_delay_ms,
+        cfg.history_max_pending,
+        cfg.history_tick_ms,
+        cfg.http_max_body_bytes,
+        cfg.token_ttl_secs,
+        cfg.ngram_compact_min
+    );
+
     let snapshot: Option<PathBuf> = {
         let p = cfg.snapshot_path.trim();
         if p.is_empty() {
@@ -404,6 +528,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         wal: wal.clone(),
         interval: Duration::from_secs(cfg.snapshot_interval.max(1)),
         wal_max: cfg.wal_max_bytes,
+        wal_buf: cfg.wal_buf_bytes.max(1),
         delta_ratio: cfg.delta_merge_ratio,
         delta_max: cfg.max_delta_files,
         ngram_compact_min: cfg.ngram_compact_min,
@@ -411,12 +536,16 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     let mut svc = Service::open(
         &ready_roots,
         &cfg.exclude_suffix,
-        Duration::from_secs(300), // 对齐 Go 的 CacheTTL = 5min
+        Duration::from_secs(cfg.cache_ttl_secs), // 对齐 Go 的 CacheTTL（默认 5min，0 = 不缓存）
         &persist,
     )?;
     svc.strict = cfg.strict_keywords;
     svc.retention_days = cfg.history_retention_days;
     svc.compact_ratio = cfg.compact_dead_ratio;
+    svc.compact_check_ms = cfg.compact_check_ms.max(1);
+    svc.compact_idle_ms = cfg.compact_idle_ms;
+    svc.compact_cooldown_ms = cfg.compact_cooldown_ms;
+    svc.compact_force = cfg.compact_force_ratio;
     let svc = Arc::new(svc);
 
     // 落盘调度：对齐 Go 的 `StartPersistenceTask`（`main/file_task.go:33-72`）。
@@ -482,16 +611,17 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         }
     }
 
-    // 墓碑回收线程：**不挂在删除路径上**。每 `COMPACT_CHECK_MS` 醒一次，只有
-    // 「墓碑超阈值 + 写空窗（10s 没人写）+ 冷却过期（5min）」三条同时满足才动手；
-    // 墓碑涨到存活的 50% 以上时不等空窗——持续 churn 的目录永远等不到空窗，
-    // 不兜底就是内存只涨不落。回收只重排内存，不重扫盘。
+    // 墓碑回收线程：**不挂在删除路径上**。每 `compactCheckMs` 醒一次，只有
+    // 「墓碑超阈值 + 写空窗（compactIdleMs 内没人写）+ 冷却过期（compactCooldownMs）」
+    // 三条同时满足才动手；墓碑涨到存活的 `compactForceRatio` 以上时不等空窗——持续
+    // churn 的目录永远等不到空窗，不兜底就是内存只涨不落。回收只重排内存，不重扫盘。
     {
+        let check_ms = svc.compact_check_ms;
         let weak = Arc::downgrade(&svc);
         let spawned = std::thread::Builder::new()
             .name("compact".to_string())
             .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(index::COMPACT_CHECK_MS));
+                std::thread::sleep(Duration::from_millis(check_ms));
                 let s = match weak.upgrade() {
                     Some(s) => s,
                     None => return,
@@ -549,7 +679,13 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         let weak = Arc::downgrade(&svc);
         let lookup: history::ParentLookup =
             Arc::new(move |p: &str| weak.upgrade().map(|s| s.has_path(p)).unwrap_or(false));
-        match history::History::open(&cfg.history_path, ready_roots.clone(), lookup) {
+        let timing = history::Timing {
+            silence: Duration::from_millis(cfg.history_flush_silence_ms),
+            max_delay: Duration::from_millis(cfg.history_flush_max_delay_ms),
+            max_pending: cfg.history_max_pending,
+            tick: Duration::from_millis(cfg.history_tick_ms.max(1)),
+        };
+        match history::History::open_with(&cfg.history_path, ready_roots.clone(), lookup, timing) {
             Ok(Some(h)) => {
                 svc.attach_history(Arc::clone(&h));
                 eprintln!("[sfsd] 删除历史已启用：{}", cfg.history_path);
@@ -609,21 +745,28 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     spawn_mount_sampler(Arc::clone(&svc), all_roots, mount_interval);
 
     // WAL 定时落盘：对齐 Go 的 100ms ticker + `Sync`（`main/file_save.go:735-766`）。
-    // 光靠「事件批结尾 flush」有个洞：一批事件落完盘之后再无事件，靠攒满 32KB 等不到；
-    // `watch: false` 或纯 HTTP 写的场景更是完全没有批边界。有了它，掉电最多丢 100ms。
-    {
+    // 光靠「事件批结尾 flush」有个洞：一批事件落完盘之后再无事件，靠攒满缓冲等不到；
+    // `watch: false` 或纯 HTTP 写的场景更是完全没有批边界。有了它，掉电最多丢一个 tick。
+    // `walFlushIntervalMs: 0` 关掉它。
+    if cfg.wal_flush_interval_ms > 0 {
+        let tick_ms = cfg.wal_flush_interval_ms;
+        let sync = cfg.wal_sync;
         let weak = Arc::downgrade(&svc);
         let spawned = std::thread::Builder::new()
             .name("wal-tick".to_string())
             .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(index::WAL_TICK_MS));
+                std::thread::sleep(Duration::from_millis(tick_ms));
                 let s = match weak.upgrade() {
                     Some(s) => s,
                     None => return,
                 };
-                // 先无锁看一眼：缓冲空就什么都不做，别每 100ms 去抢一次写锁
+                // 先无锁看一眼：缓冲空就什么都不做，别每个 tick 去抢一次写锁
                 if s.wal_pending() {
-                    s.flush_wal_sync();
+                    if sync {
+                        s.flush_wal_sync();
+                    } else {
+                        s.flush_wal();
+                    }
                 }
             });
         if spawned.is_err() {
@@ -766,7 +909,7 @@ fn handle_conn(app: &App, stream: TcpStream) -> std::io::Result<()> {
     let mut w = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     loop {
-        let req = match http::read_request(&mut reader)? {
+        let req = match http::read_request(&mut reader, app.cfg.http_max_body_bytes)? {
             Some(r) => r,
             None => return Ok(()),
         };
@@ -796,6 +939,7 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
             &app.cfg.account,
             &app.cfg.password,
             app.cfg.jwt_secret.as_bytes(),
+            app.cfg.token_ttl_secs,
         );
         return write_json(w, &out, keep);
     }
