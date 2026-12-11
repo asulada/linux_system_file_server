@@ -356,6 +356,19 @@ impl Engine {
         }
     }
 
+    /// WAL 缓冲里有没落盘的记录（给 100ms 定时线程用，不拿任何锁）。
+    pub fn wal_pending(&self) -> bool {
+        self.wal.as_ref().map(|w| w.pending()).unwrap_or(false)
+    }
+
+    /// 落盘并 `fdatasync`，对齐 Go 的 100ms ticker。
+    pub fn flush_wal_sync(&mut self) -> std::io::Result<()> {
+        match self.wal.as_mut() {
+            Some(w) => w.flush_sync(),
+            None => Ok(()),
+        }
+    }
+
     /// 把活动日志封存成增量段（checkpoint 的非合并路径）。返回是否真的封了一份。
     pub fn seal_wal_to(&mut self, target: &std::path::Path) -> std::io::Result<bool> {
         if self.wal_is_empty() {

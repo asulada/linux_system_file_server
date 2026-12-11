@@ -119,6 +119,8 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 攒批实测（`wal_test.sh` / `churn_wal_test.py`，6 万文件）：一批 5 个文件的事件读完立刻落 747B；`kill -9` 后重放 180888 upsert → 60353 节点（盘上 60350 文件）；churn 20s 的 CPU/文件 0.220→0.210ms（约 5%，syscall 不是瓶颈，收益在缩短写锁临界区）。崩溃最多丢「最后一次 flush 之后」的记录，上限 32KB。
 
+**定时落盘（`wal-tick` 线程）**：光靠事件批还不够——批落完之后再无事件，缓冲就永远等不到下一次触发（`watch: false` 或纯 HTTP 写根本没有批边界）。这里对齐 Go 的 `time.NewTicker(100 * time.Millisecond)`（`main/file_save.go:735-766`）：`server/mod.rs` 起 `wal-tick` 线程，每 `WAL_TICK_MS = 100` 毫秒先无锁读 `Wal.dirty`（`Arc<AtomicBool>`，append 置位、flush/truncate 清零），非空才抢写锁 `flush_wal_sync()`（`flush` + `fdatasync`）。缓冲空时零代价，所以 10Hz 检查不会跟查询抢锁。实测：建 1 个文件后**只等 0.3 秒、不产生任何后续事件**，WAL 从 12 字节变 150 字节，`kill -9` 后重放 3 upsert 恢复出该文件；churn 6 万文件 CPU/文件 0.210→0.218ms（10 次 fsync/s 约 4%）。
+
 **增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(64) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
 
 实测（`dltest.sh` / `mgtest.sh`）：202k 语料改 3 个文件只写 2312B 增量，日志「checkpoint：增量段 index.db.0.delta 封存 0.2KB」；`maxDeltaFiles: 3` 时第 3 段后「重写基线 3473B（增量链到量，旧增量已清）」；重启「重放 2 份增量 + WAL: 3 upsert / 0 delete」，新文件可搜到。
@@ -236,7 +238,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，15/18 语义一致，其余是 id 序号/目录 size 口径差） | 已跑 |
 | `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
 | `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
-| `wal_test.sh` + `churn_wal_test.py` | WAL 攒批：事件批落盘、6 万文件 churn 的 CPU/文件与 `kill -9` 后重放完整性 | 全绿 |
+| `wal_test.sh` / `wal_tick_test.sh` + `churn_wal_test.py` | WAL 攒批与 100ms 定时落盘：事件批落盘、无事件时 0.3s 内落盘、churn CPU/文件、`kill -9` 后重放完整性 | 全绿 |
 | `dltest.sh` / `mgtest.sh` | 增量段封存、到量合并成新基线 | 全绿 |
 | `migdelta.sh` / `migdelta202k.sh` | `sfs_migrate` 读 Go 基线 + 增量段 | 全绿（202k：530ms，探针命中） |
 | `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |

@@ -25,6 +25,8 @@ use super::tree;
 
 /// 回收线程多久醒一次看一眼（`mod.rs` 的后台线程用它）。
 pub const COMPACT_CHECK_MS: u64 = 60_000;
+/// WAL 定时落盘间隔，对齐 Go 的 `time.NewTicker(100 * time.Millisecond)`。
+pub const WAL_TICK_MS: u64 = 100;
 /// 距上一次写操作超过这么久，才算「写空窗」，可以动手回收。
 const COMPACT_IDLE_MS: u64 = 10_000;
 /// 两次回收之间的最小间隔（冷却）。churn 场景下墓碑占比会在阈值上下反复越线，
@@ -940,6 +942,26 @@ impl Service {
         };
         if let Err(err) = e.flush_wal() {
             eprintln!("[sfsd] WAL 落盘失败（checkpoint 时会整体重写）：{err}");
+        }
+    }
+
+    /// 缓冲里有未落盘的记录？用读锁看一眼就走，给 100ms 定时线程省一次写锁。
+    pub fn wal_pending(&self) -> bool {
+        let e = match self.engine.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        e.wal_pending()
+    }
+
+    /// 定时落盘：`flush` + `fdatasync`，对齐 Go 的 100ms ticker（`main/file_save.go:735`）。
+    pub fn flush_wal_sync(&self) {
+        let mut e = match self.engine.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Err(err) = e.flush_wal_sync() {
+            eprintln!("[sfsd] WAL 定时落盘失败（checkpoint 时会整体重写）：{err}");
         }
     }
 

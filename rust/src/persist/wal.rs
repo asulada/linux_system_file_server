@@ -34,6 +34,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"SFSWAL01";
 /// 增量段的魔数：格式与 WAL 相同，只是「已封存、不再追加」。
@@ -69,9 +71,12 @@ pub struct Wal {
     /// `bufio` 32KB）。攒满一次 `write_all`，崩溃最多丢这一批——和 Go 同量级。
     ///
     /// 与 Go 的差别只有一个：Go 用独立协程 + 通道异步写，这里在**调用方线程**里
-    /// 攒，flush 发生在「攒满 / checkpoint / 封存 / 进程退出」四处。省掉一个通道、
-    /// 一个协程，也省掉「通道里排队的记录算不算丢」这个问题。
+    /// 攒，flush 发生在「攒满 / 定时 100ms / 事件批结尾 / checkpoint / 封存 / 退出」六处。
+    /// 省掉一个通道、一个协程，也省掉「通道里排队的记录算不算丢」这个问题。
     buf: Vec<u8>,
+    /// 缓冲里有没有还没落盘的记录。给 100ms 定时线程一个**无锁**的判据，
+    /// 免得每 100ms 为了看一眼空缓冲去抢写锁。
+    dirty: Arc<AtomicBool>,
 }
 
 /// 攒批上限，与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 对齐。
@@ -105,7 +110,13 @@ impl Wal {
             path: path.to_path_buf(),
             bytes,
             buf: Vec::with_capacity(BUF_CAP),
+            dirty: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// 缓冲里有未落盘的记录？定时线程先看这个再决定要不要抢写锁。
+    pub fn pending(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
     }
 
     /// 当前日志字节数（含头）。checkpoint 判据用它。
@@ -148,6 +159,9 @@ impl Wal {
 
     /// 缓冲攒到 `BUF_CAP` 就落一次盘（对齐 Go 的 bufio 自动 flush）。
     fn maybe_flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         self.bytes += self.buf.len() as u64;
         if self.buf.len() >= BUF_CAP {
             self.flush()?;
@@ -158,6 +172,7 @@ impl Wal {
     /// 把缓冲里的记录落到文件（不等 fsync，Go 也只是 `Flush()` 到内核）。
     pub fn flush(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
+            self.dirty.store(false, Ordering::Relaxed);
             return Ok(());
         }
         let f = self
@@ -166,6 +181,18 @@ impl Wal {
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "WAL 句柄已关闭"))?;
         f.write_all(&self.buf)?;
         self.buf.clear();
+        self.dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 落盘并 `fdatasync`。对齐 Go 的 100ms ticker（`main/file_save.go:739-766`
+    /// 那里 `Flush()` 之后紧跟 `file.Sync()`）：批粒度不 fsync，定时抓一次，
+    /// 掉电最多丢 100ms 的变更。
+    pub fn flush_sync(&mut self) -> io::Result<()> {
+        self.flush()?;
+        if let Some(f) = self.file.as_mut() {
+            f.sync_data()?;
+        }
         Ok(())
     }
 
@@ -173,6 +200,7 @@ impl Wal {
     pub fn truncate(&mut self) -> io::Result<()> {
         // 整份日志都要清，缓冲里的记录也一起丢（它们是即将被快照覆盖的那部分）
         self.buf.clear();
+        self.dirty.store(false, Ordering::Relaxed);
         let f = self
             .file
             .as_mut()

@@ -19,7 +19,7 @@ rm -f t10.db t10.db.*
 ./sfsd10 -c go10.yaml > t10.out 2>&1 &
 echo $! > t10.pid
 sleep 3
-python3 /opt/sfs-run/churn_wal_test.py
+python3 /opt/sfs-run/churn_wal_test.py /opt/sfs-run/t10.pid
 echo "== tail log"
 tail -3 t10.out
 kill -9 $(cat t10.pid)

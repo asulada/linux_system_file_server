@@ -608,6 +608,29 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     // 巡检不依赖监听：盘挂上时至少能把索引接起来（重挂 watch 只在监听线程里做）
     spawn_mount_sampler(Arc::clone(&svc), all_roots, mount_interval);
 
+    // WAL 定时落盘：对齐 Go 的 100ms ticker + `Sync`（`main/file_save.go:735-766`）。
+    // 光靠「事件批结尾 flush」有个洞：一批事件落完盘之后再无事件，靠攒满 32KB 等不到；
+    // `watch: false` 或纯 HTTP 写的场景更是完全没有批边界。有了它，掉电最多丢 100ms。
+    {
+        let weak = Arc::downgrade(&svc);
+        let spawned = std::thread::Builder::new()
+            .name("wal-tick".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(index::WAL_TICK_MS));
+                let s = match weak.upgrade() {
+                    Some(s) => s,
+                    None => return,
+                };
+                // 先无锁看一眼：缓冲空就什么都不做，别每 100ms 去抢一次写锁
+                if s.wal_pending() {
+                    s.flush_wal_sync();
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("[sfsd] WAL 定时线程启动失败，崩溃最多丢最后一批 32KB");
+        }
+    }
+
     let app = Arc::new(App { cfg, svc });
     let (tx, rx) = mpsc::channel::<TcpStream>();
     let rx = Arc::new(std::sync::Mutex::new(rx));

@@ -1,0 +1,8 @@
+rm: 无法删除 '/opt/t1b/wal': 设备或资源忙
+--- 启动后 WAL=12
+--- 建 1 个文件、只等 0.3s（无后续事件）：WAL=150
+/opt/t1b/t.sh: 第 25 行：2135695 已杀死               $B -c /opt/t1b/go.yaml > /opt/t1b/run.log 2>&1
+[sfsd] 快照加载成功: 2 节点 / 17 gram，0ms（跳过扫盘）
+[sfsd] 重放 1 份增量 + WAL: 3 upsert / 0 delete，0ms
+[sfsd] 索引就绪：3 节点、1 个根目录、耗时 0.00s、约 0MB
+
