@@ -219,7 +219,6 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                     format!("{dir}/{name}")
                 };
                 let isdir = ev.mask & libc::IN_ISDIR != 0;
-
                 if ev.mask & libc::IN_MOVED_FROM != 0 {
                     pending_moves.insert(ev.cookie, (full, Instant::now()));
                     continue;
@@ -278,6 +277,13 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                     svc.event_upsert(&full);
                 }
             }
+        }
+
+        // 一次 `read` 返回的事件 = 一批变更（防抖窗口内往往几十上百个）。
+        // 这批的 WAL 记录一起落盘一次，相当于 Go 那边 bufio 攒满才写；不同处是我们
+        // 的批边界是「事件批」而不是 32KB，所以 churn 再高也不会攒到下一轮才丢。
+        if n > 0 {
+            svc.flush_wal();
         }
 
         // 100ms 还没配上 MOVED_TO 的 MOVED_FROM：判为「搬出监控区」，按 moved_out 删掉

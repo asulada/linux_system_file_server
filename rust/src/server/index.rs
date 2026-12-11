@@ -670,6 +670,12 @@ impl Service {
             }
         }
 
+        // 一轮对账（一个防抖窗口的批量变更）到此结束：把 WAL 缓冲一次性落盘。
+        // 窗口内上百个文件变更 = 一次 `write_all`，而不是上百次 syscall。
+        if let Err(err) = e.flush_wal() {
+            eprintln!("[sfsd] WAL 落盘失败（下次 checkpoint 会再试）: {err}");
+        }
+
         if st.changed > 0 {
             e.rebuild_sort_arrays();
             drop(e);
@@ -921,6 +927,19 @@ impl Service {
         };
         if !g.iter().any(|r| r == root) {
             g.push(root.to_string());
+        }
+    }
+
+    /// 把 WAL 缓冲区里攒的记录落盘。调用时机 = 一次写 burst 结束：
+    /// 监听线程每读完一批 inotify 事件调一次，把「一批变更」合并成一次 `write_all`。
+    /// 失败只打日志，不回滚——checkpoint 时还会再写一遍整份索引。
+    pub fn flush_wal(&self) {
+        let mut e = match self.engine.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Err(err) = e.flush_wal() {
+            eprintln!("[sfsd] WAL 落盘失败（checkpoint 时会整体重写）：{err}");
         }
     }
 

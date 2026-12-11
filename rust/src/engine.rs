@@ -344,6 +344,18 @@ impl Engine {
         self.wal.as_ref().map(|w| w.is_empty()).unwrap_or(true)
     }
 
+    /// 把 WAL 的攒批缓冲落到文件。
+    ///
+    /// 调用时机是「一次写 bursts 结束」——目前是对账（`reconcile_reasoned`）收尾：
+    /// 一个 500ms 防抖窗口里可能有上百个文件变更，攒成一次 `write_all` 落盘，
+    /// 既有 Go 的批写效果，又不会像 32KB 缓冲那样在 kill -9 时丢掉「一整批零散改动」。
+    pub fn flush_wal(&mut self) -> std::io::Result<()> {
+        match self.wal.as_mut() {
+            Some(w) => w.flush(),
+            None => Ok(()),
+        }
+    }
+
     /// 把活动日志封存成增量段（checkpoint 的非合并路径）。返回是否真的封了一份。
     pub fn seal_wal_to(&mut self, target: &std::path::Path) -> std::io::Result<bool> {
         if self.wal_is_empty() {

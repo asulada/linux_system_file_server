@@ -127,6 +127,9 @@ pub fn delete(svc: &Service, body: &serde_json::Value) -> Reply {
     // 直接把这一条从索引里摘掉（O(1)）：不再对账整个父目录——4000 条的 readdir+stat
     // 要 80–110ms，是大目录下删除慢的唯一原因。之后到达的 IN_DELETE 会发现节点已删，空转一次。
     svc.event_remove(&path, "deleted");
+    // 单条 HTTP 删除没有 inotify 批量兜底（watch 关掉时更是一条事件都没有），
+    // 这里立刻把 WAL 缓冲落一次，别等攒满 32KB
+    svc.flush_wal();
     // 墓碑回收交给后台线程（写空窗 + 冷却），这里只记一次「有人写过」
     svc.touch_write();
     (200, envelope(200, "删除成功", None))
@@ -170,6 +173,7 @@ pub fn delete_invalid(svc: &Service, body: &serde_json::Value) -> Reply {
         }
         svc.cache.invalidate_ids(&[id]);
     }
+    svc.flush_wal();
     svc.touch_write();
     (200, envelope(200, "删除成功", None))
 }

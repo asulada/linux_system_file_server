@@ -65,7 +65,17 @@ pub struct Wal {
     file: Option<File>,
     path: PathBuf,
     bytes: u64,
+    /// 攒批缓冲，对齐 Go 的 `WALAsyncWriter`（`main/file_save.go:720` 那套
+    /// `bufio` 32KB）。攒满一次 `write_all`，崩溃最多丢这一批——和 Go 同量级。
+    ///
+    /// 与 Go 的差别只有一个：Go 用独立协程 + 通道异步写，这里在**调用方线程**里
+    /// 攒，flush 发生在「攒满 / checkpoint / 封存 / 进程退出」四处。省掉一个通道、
+    /// 一个协程，也省掉「通道里排队的记录算不算丢」这个问题。
+    buf: Vec<u8>,
 }
+
+/// 攒批上限，与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 对齐。
+const BUF_CAP: usize = 32 * 1024;
 
 impl Wal {
     /// 打开（或新建）日志，`create` 语义：文件不存在就写头，已存在不截断。
@@ -90,7 +100,12 @@ impl Wal {
             file.seek(SeekFrom::End(0))?;
             len
         };
-        Ok(Wal { file: Some(file), path: path.to_path_buf(), bytes })
+        Ok(Wal {
+            file: Some(file),
+            path: path.to_path_buf(),
+            bytes,
+            buf: Vec::with_capacity(BUF_CAP),
+        })
     }
 
     /// 当前日志字节数（含头）。checkpoint 判据用它。
@@ -114,37 +129,50 @@ impl Wal {
         is_dir: bool,
     ) -> io::Result<()> {
         let name = name.as_bytes();
-        let mut buf = Vec::with_capacity(1 + 8 * 3 + 8 + 1 + 4 + name.len());
-        buf.push(OP_UPSERT);
-        buf.extend_from_slice(&stable.to_le_bytes());
-        buf.extend_from_slice(&parent_stable.to_le_bytes());
-        buf.extend_from_slice(&size.to_le_bytes());
-        buf.extend_from_slice(&mtime.to_le_bytes());
-        buf.push(is_dir as u8);
-        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        buf.extend_from_slice(name);
-        match self.file.as_mut() {
-            Some(f) => f.write_all(&buf)?,
-            None => return Err(io::Error::new(io::ErrorKind::Other, "WAL 句柄已关闭")),
-        }
-        self.bytes += buf.len() as u64;
-        Ok(())
+        self.buf.push(OP_UPSERT);
+        self.buf.extend_from_slice(&stable.to_le_bytes());
+        self.buf.extend_from_slice(&parent_stable.to_le_bytes());
+        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf.extend_from_slice(&mtime.to_le_bytes());
+        self.buf.push(is_dir as u8);
+        self.buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(name);
+        self.maybe_flush()
     }
 
     pub fn append_delete(&mut self, stable: u64) -> io::Result<()> {
-        let mut buf = [0u8; 9];
-        buf[0] = OP_DELETE;
-        buf[1..].copy_from_slice(&stable.to_le_bytes());
-        match self.file.as_mut() {
-            Some(f) => f.write_all(&buf)?,
-            None => return Err(io::Error::new(io::ErrorKind::Other, "WAL 句柄已关闭")),
+        self.buf.push(OP_DELETE);
+        self.buf.extend_from_slice(&stable.to_le_bytes());
+        self.maybe_flush()
+    }
+
+    /// 缓冲攒到 `BUF_CAP` 就落一次盘（对齐 Go 的 bufio 自动 flush）。
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        self.bytes += self.buf.len() as u64;
+        if self.buf.len() >= BUF_CAP {
+            self.flush()?;
         }
-        self.bytes += 9;
+        Ok(())
+    }
+
+    /// 把缓冲里的记录落到文件（不等 fsync，Go 也只是 `Flush()` 到内核）。
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "WAL 句柄已关闭"))?;
+        f.write_all(&self.buf)?;
+        self.buf.clear();
         Ok(())
     }
 
     /// checkpoint 成功后调用：只留下文件头（等价于清空）。
     pub fn truncate(&mut self) -> io::Result<()> {
+        // 整份日志都要清，缓冲里的记录也一起丢（它们是即将被快照覆盖的那部分）
+        self.buf.clear();
         let f = self
             .file
             .as_mut()
@@ -165,6 +193,8 @@ impl Wal {
     /// 只做「flush → 关句柄 → 改魔数 → rename → 重开」，不解析不重编码，
     /// 所以 16MB 日志封存也是毫秒级。失败时原日志仍然可用（返回错误，调用方保留 WAL）。
     pub fn seal(&mut self, target: &Path) -> io::Result<()> {
+        // 缓冲里的记录必须先落到文件，否则封存出来的增量段会缺尾巴
+        self.flush()?;
         let mut f = self
             .file
             .take()
@@ -209,6 +239,7 @@ impl Wal {
     /// `offset` 必须是帧边界：`bytes()` 只在整帧写完之后推进，调用方直接用它即可。
     /// 做法是「读回整份 → 写文件头 + 尾部」，日志本身很小，重写一次可以接受。
     pub fn discard_prefix(&mut self, offset: u64) -> io::Result<()> {
+        self.flush()?;
         let all = std::fs::read(&self.path)?;
         if all.len() as u64 <= offset {
             return self.truncate();
@@ -234,6 +265,14 @@ impl Wal {
     /// 日志文件路径。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for Wal {
+    /// 进程退出/引擎析构时把缓冲里剩下的记录落下去。
+    /// 走正常退出路径（checkpoint → `seal`/`truncate`）时缓冲已经是空的，这里只兜底。
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 

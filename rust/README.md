@@ -113,9 +113,11 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
-**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。`push_node`/`touch`/`remove`/`remove_subtree` 同步写日志（删子树期间挂起日志）。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活，也不用 fsync 每条记录。
+**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。记录先追加进 `buf: Vec<u8>`（`BUF_CAP = 32 * 1024`），攒满、`truncate`、`seal`、`discard_prefix`、`Drop` 五处才 `write_all`，**不做 fsync**；批边界是**事件批**——`watch.rs` 每读完一批 inotify 事件调一次 `Service::flush_wal()`，`api_write::delete`/`delete_invalid` 末尾各补一次（watch 关闭时没有事件批）。这与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 等价，但不另起协程。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活。
 
 实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
+
+攒批实测（`wal_test.sh` / `churn_wal_test.py`，6 万文件）：一批 5 个文件的事件读完立刻落 747B；`kill -9` 后重放 180888 upsert → 60353 节点（盘上 60350 文件）；churn 20s 的 CPU/文件 0.220→0.210ms（约 5%，syscall 不是瓶颈，收益在缩短写锁临界区）。崩溃最多丢「最后一次 flush 之后」的记录，上限 32KB。
 
 **增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(64) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
 
@@ -234,6 +236,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，15/18 语义一致，其余是 id 序号/目录 size 口径差） | 已跑 |
 | `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
 | `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
+| `wal_test.sh` + `churn_wal_test.py` | WAL 攒批：事件批落盘、6 万文件 churn 的 CPU/文件与 `kill -9` 后重放完整性 | 全绿 |
 | `dltest.sh` / `mgtest.sh` | 增量段封存、到量合并成新基线 | 全绿 |
 | `migdelta.sh` / `migdelta202k.sh` | `sfs_migrate` 读 Go 基线 + 增量段 | 全绿（202k：530ms，探针命中） |
 | `s3diff.py` | 字段级 diff（`s3.sh` 两套输出对不上时用） | 已跑 |
