@@ -17,7 +17,7 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 9,2
 | CSR 倒排后端 | `main/file_index_csr.go` | 647 | `rust/src/ngram.rs`（同一份实现，无后端切换） | 部分（无 PFor 位宽压缩） |
 | SQLite 倒排后端 | `main/ngram_sqlite.go` | 1,152 | 无 | **未做**（主动不搬） |
 | 快照落盘/加载 | `main/file_save.go` | 877 | `rust/src/persist/snapshot.rs`（389） | 已实现（自有 `SFSIDX01` 格式；Go 的 `IDXGO126` 由 `sfs_migrate` 转换） |
-| WAL 与 checkpoint | 快照重写即持久化，无独立 WAL | — | `rust/src/persist/wal.rs`（310，自有 `SFSWAL01`）+ `mod.rs:392` checkpoint 线程 | 已实现（Rust 独有；Go 侧崩溃只丢到上次落盘） |
+| WAL 与 checkpoint | `main/file_save.go`（`SubmitWAL`/`ReplayWAL`/`CheckpointNow`）、`main/file_task.go`（凌晨 3 点定时） | 877+87 | `rust/src/persist/wal.rs`（310）+ `mod.rs:392` checkpoint 线程（定时 `snapshotInterval` / WAL 超 `walMaxBytes`） | 已实现（**两边都有**；记录粒度与触发时点不同，见 §2） |
 | 增量快照（脏/删集合） | `main/file_delta.go` | 442 | `rust/src/persist/delta.rs`（100） | 已实现（`SFSDLT01`，与 WAL 同一套帧格式；Go 的 `DLTGO001` 只在迁移时读） |
 | 定时持久化任务 | `main/file_task.go` | 87 | `mod.rs:392` checkpoint 线程（定时 / WAL 超限两条判据） | 已实现 |
 | 删除历史库 | `main/file_history.go` | 574 | `rust/src/server/history.rs`（637，`rusqlite`） | 已实现 |
@@ -43,7 +43,7 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 9,2
 | 目录 Size | 预先累计存在节点字段 | 同样维护累计值（`roll_subtree_sizes`/`ancestors_add`），建树时上卷 | 对齐 Go，避免查询时求和 | 语义一致，已对拍 |
 | 排序同值时 | `sort.Slice` 不稳定，同值顺序不确定 | 同值按 id 兜底 | 结果可复现 | 对拍时出现过 1 处顺序差异，属可接受 |
 | 事件监听 | `fsnotify` | 裸 `libc::inotify` + 自管 `wd ↔ 路径` 表 | 少一层依赖，能自己处理 `IN_Q_OVERFLOW` / `IN_UNMOUNT` | 溢出只打一行日志、不自动重建（按用户要求不兜底），重启或手动重建才修 |
-| 崩溃恢复 | 上次快照之后全丢 | WAL 记 stable id 的 upsert/delete，重启按「快照 → 增量段升序 → WAL」重放 | 内存索引 + 已落盘基线，窗口缩到一次 checkpoint | kill -9 实测 0 丢失；WAL 空转 33B/小时；WAL 写失败只忽略该条（内存已生效，最坏丢这段重放），不阻断业务 |
+| 崩溃恢复 | WAL 记 6 种 op（upsert/update/delete/rename/invalid），异步通道 + 32KB bufio 批量落盘；checkpoint 用 `SaveDelta` **重写**增量文件 | WAL 只有 upsert/delete 两种、全按 stable id（改名=换 parent 的 upsert），每行同步 `write_all`；checkpoint 把 WAL 字节**封存**成 `index.db.N.delta` | stable id 下改名只是一次父指针变更，不需要独立 op；封存省一次序列化 | 恢复顺序相同（快照 → 增量段升序 → WAL）；崩溃窗口同为「上次 checkpoint 之后」 |
 | HTTP 栈 | gin | 自写 HTTP/1.1（`http.rs`），固定线程池 + 队列 | 免拉依赖、免反射路由 | 不支持 chunked/HTTP2，仅服务自身前端 |
 | 搜索缓存键 | 关键词+排序+分页拼接 | 同（`cache.rs`），带 TTL 与总量上限 | 一致 | 已对拍 |
 
@@ -77,7 +77,7 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 9,2
 |---|---|---|
 | P0 对外 id 稳定 | **完成（2026-12-10）** | `NodeStore` 加 `stable`/`by_stable`：对外 id 是 u64 自增 + 目录高位，与 Go 的 `Nodes` 键同语义；`compact()` 重排下标不动 id；HTTP 层 `id`/`nextId`/无效集合全部改用 stable id。快照载入后 id 与落盘时逐位相同（1M 首屏 50 条 id/size/path 一致）。 |
 | P1 快照落盘 | **完成（2026-12-10）** | `rust/src/persist/snapshot.rs`：列式二进制 `SFSIDX01`（不接受 Go 的 `IDXGO126`，Go 索引走 `sfs_migrate` 转换）+ FNV-1a 校验 + `.tmp`/`rename`；`snapshotPath`/`snapshotInterval` 配置。1M 冷启动 14.6s → 热启动 **1.28s**（快照 351.9MB，加载 1.13s），七关键词与首屏 50 条逐行一致；损坏/根不一致/未挂载时退回扫盘且不覆盖旧快照。 |
-| P2 WAL | **完成（2026-12-10）** | `rust/src/persist/wal.rs`：`SFSWAL01` + 12B 文件头（magic+version）；upsert 帧 = 类型 1B + stable/parent/size/mtime 各 8B + is_dir 1B + 名字长度 4B + 名字，delete 帧 = 类型 1B + stable 8B；upsert/delete 都按 stable id。写失败只忽略该条（内存已生效、最坏丢这段重放），不阻断业务。kill -9 实测：重放 1,732 个节点/1,559B、与盘上逐条对齐、0 丢失不回来；空转 1 小时 WAL 33B。 |
+| P2 WAL | **完成（2026-12-10）** | Go 侧本来就有 WAL（`main/file_save.go` 的 `SubmitWAL`/`ReplayWAL`/`CheckpointNow` + `main/file_task.go` 凌晨 3 点），Rust 侧是补上同一层并换格式：`rust/src/persist/wal.rs` 用 `SFSWAL01` + 12B 文件头（magic+version）；upsert 帧 = 类型 1B + stable/parent/size/mtime 各 8B + is_dir 1B + 名字长度 4B + 名字，delete 帧 = 类型 1B + stable 8B；两种都按 stable id。写失败只忽略该条（内存已生效、最坏丢这段重放），不阻断业务。kill -9 实测：重放 1,732 个节点/1,559B、与盘上逐条对齐、0 丢失不回来；空转 1 小时 WAL 33B。 |
 | P2 增量段 | **完成（2026-12-10）** | `rust/src/persist/delta.rs`：checkpoint 把 WAL 内容封存成 `index.db.<seq>.delta`（`SFSDLT01`，与 WAL 同一套帧格式，只是不再追加），合并判据 `总量 > 基线/4` 或 `份数 ≥ maxDeltaFiles`；多轮实测增量 2,312B/次、合并 3,473B、迁移 202k 带增量 570ms。 |
 | Go 快照迁移 | **完成（2026-12-10）** | `sfs_migrate --go-snapshot … [--with-delta …] --out …`：读 Go `index.db` + 增量链，重建父路径（修掉 basename 拼接 bug 后逐条一致）。202k 530ms、1M 662ms；1M 抽查七关键词与 138 条记录全部对齐。 |
 | 墓碑回收（挪出写锁） | **完成（2026-12-10）** | `compact_plan`（读锁，构造新数组）+ `compact_apply`（写锁只换指针，比对 `gen` 防丢写）：1M 删 30% 后锁外 337ms / 锁内 3ms（原 496ms 全在锁内），代价峰值 RSS 294→509MB；由回收线程按「墓碑 > 存活×0.2 + 写空窗 10s + 冷却 5min」触发。 |
