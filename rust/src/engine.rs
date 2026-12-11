@@ -159,6 +159,9 @@ pub struct Engine {
     pub store: NodeStore,
     pub pool: NamePool,
     pub ngram: NgramIndex,
+    /// 倒排增量自动合并的**下限**（新增文件数）。实际阈值 = `max(存活节点数 × 2, 这个值)`，
+    /// 0 表示关掉自动合并（只能靠回收/换盘/手动重建来并增量）。见 `docs/current/索引与搜索.md`。
+    pub ngram_compact_min: u32,
     pub sort: SortIndexes,
     /// 所有目录 id 的位图（约 1M 节点的 1% 时 ~2KB）
     pub dirs: RoaringBitmap,
@@ -204,6 +207,7 @@ impl Engine {
             store,
             pool,
             ngram: NgramIndex::new(1, 10),
+            ngram_compact_min: 500_000,
             sort: SortIndexes {
                 by_time: vec![0],
                 by_name: vec![0],
@@ -236,9 +240,29 @@ impl Engine {
     pub fn insert(&mut self, name: &str, parent: u32, size: u64, mtime: i64, is_dir: bool) -> u32 {
         let id = self.push_node(name, parent, size, mtime, is_dir);
         self.ngram.add(name, id);
-        // 增量超过阈值就整体重建一次（几何增长，摊到每次插入是 O(1)）
-        if self.ngram.needs_compact() {
-            self.ngram.compact();
+        // 增量超过阈值就整体重建一次。阈值 = max(存活数 × 2, 配置下限)：
+        // 乘以 2 让重建次数是 O(log N)、摊到每次插入是 O(1)；下限护住小库，
+        // 免得 churn 起来几百次全量重写（历史上写死 400 万，小库永不合并、大库堆到 1GB）。
+        if self.ngram_compact_min > 0 {
+            let at = self
+                .ngram
+                .files_at_merge()
+                .saturating_mul(2)
+                .max(self.ngram_compact_min);
+            if self.ngram.needs_compact(at) {
+                let t0 = std::time::Instant::now();
+                self.ngram.compact();
+                let live = self.store.live() as u32;
+                self.ngram.set_files_at_merge(live);
+                // 合并要重写整份倒排（1M 约几百毫秒起），线上看到这行就知道查询会抖一下
+                eprintln!(
+                    "[sfsd] 倒排增量合并: 基线 {} 条 / 存活 {} 文件 / {}ms（阈值 {}）",
+                    self.ngram.posting_len(),
+                    live,
+                    t0.elapsed().as_millis(),
+                    at
+                );
+            }
         }
         id
     }
@@ -276,6 +300,8 @@ impl Engine {
             )
         });
         self.sort = SortIndexes::build(&self.store, &self.pool);
+        // 建库收尾：基线就是全部语料，下一次自动合并要等到「再插两倍」
+        self.ngram.set_files_at_merge(self.store.live() as u32);
     }
 
     /// 逻辑删除：打墓碑即可，倒排与排序数组都不动（查询时按 `alive` 过滤）。
@@ -585,6 +611,8 @@ impl Engine {
         self.sort = plan.sort;
         self.dirs = plan.dirs;
         self.ngram = plan.ngram;
+        // 回收后基线缩了，阈值按新的存活数重算
+        self.ngram.set_files_at_merge(self.store.live() as u32);
         plan.map
     }
 
@@ -1005,6 +1033,7 @@ impl Engine {
             store,
             pool,
             ngram,
+            ngram_compact_min: 500_000,
             sort,
             dirs,
             sizes_rolled: true,
@@ -1071,4 +1100,38 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod compact_threshold_tests {
+    use super::*;
+    use crate::ngram::GramScratch;
+
+    /// 20 个文件都叫「文件N.txt」：小库先靠下限护住增量层，压低下限后才合并；
+    /// 合并后倒排仍要能数出全部文件——这是「阈值从写死常量改成自适应」的回归点。
+    #[test]
+    fn adaptive_threshold_merges_and_keeps_postings() {
+        let mut e = Engine::new(64);
+        e.ngram_compact_min = 500_000;
+        for i in 0..20 {
+            e.insert(&format!("文件{i}.txt"), 0, 1, 0, false);
+        }
+        assert_eq!(e.ngram.delta_ids(), 20, "下限 50 万时不该合并");
+        assert_eq!(e.ngram.gram_count(), 0);
+
+        e.ngram_compact_min = 1;
+        let mut i = 20u32;
+        while e.ngram.delta_ids() > 0 {
+            e.insert(&format!("文件{i}.txt"), 0, 1, 0, false);
+            i += 1;
+            assert!(i < 500, "阈值到了却没合并");
+        }
+        assert!(e.ngram.gram_count() > 0, "合并后基线里应该有 gram");
+
+        let mut hs = Vec::new();
+        let mut sc = GramScratch::new();
+        e.ngram.keyword_hashes("文", &mut sc, &mut hs);
+        let total: u32 = hs.iter().map(|&h| e.ngram.count_hash(h)).sum();
+        assert_eq!(total, i, "合并后倒排应能列出全部 {i} 个文件");
+    }
 }

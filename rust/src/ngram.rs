@@ -118,6 +118,8 @@ pub struct NgramIndex {
     delta: FxMap<u64, Vec<u32>>,
     base_ids: u32,
     delta_ids: u32,
+    /// 上次合并/建库/加载时的存活文件数：自动合并阈值按它翻倍算
+    files_at_merge: u32,
 }
 
 impl NgramIndex {
@@ -131,6 +133,7 @@ impl NgramIndex {
             delta: FxMap::default(),
             base_ids: 0,
             delta_ids: 0,
+            files_at_merge: 0,
         }
     }
 
@@ -365,10 +368,10 @@ impl NgramIndex {
         self.delta_ids += 1;
     }
 
-    pub fn needs_compact(&self) -> bool {
-        // 阈值取「基线规模」本身（翻倍式增长），重建次数是 O(log N)，
-        // 摊到每次插入 O(1)；取 5% 会在建库阶段触发上百次全量重写。
-        self.delta_ids > 4_000_000
+    /// 增量层是否该并回基线。`at` 由调用方算（`max(存活数 × 2, 配置下限)`），
+    /// 这里只比数字——常量写在本模块里会跟语料规模脱钩。
+    pub fn needs_compact(&self, at: u32) -> bool {
+        at > 0 && self.delta_ids > at
     }
 
     /// 把增量并进基线（一次顺序重写，O(总数)）。
@@ -472,6 +475,7 @@ impl NgramIndex {
             delta,
             base_ids,
             delta_ids,
+            files_at_merge: 0,
         }
     }
 
@@ -582,6 +586,15 @@ impl NgramIndex {
         self.delta_ids
     }
 
+    /// 上次合并（或建库/加载）时的存活文件数；自动合并阈值 = max(它 × 2, 配置下限)。
+    pub fn files_at_merge(&self) -> u32 {
+        self.files_at_merge
+    }
+
+    pub fn set_files_at_merge(&mut self, n: u32) {
+        self.files_at_merge = n;
+    }
+
     pub fn footprint(&self) -> usize {
         self.keys.len() * 8 + self.ent.len() * std::mem::size_of::<Ent>() + self.postings.len() * 4
     }
@@ -615,6 +628,7 @@ impl NgramIndex {
             delta: FxMap::default(),
             base_ids,
             delta_ids: 0,
+            files_at_merge: 0,
         }
     }
 

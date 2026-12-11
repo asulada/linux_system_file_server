@@ -1,0 +1,6 @@
+[sfsd] 快照已写 /tmp/tiny-idx.db（0.0MB），0ms（WAL 清空）
+[sfsd] 索引就绪：12 节点、1 个根目录、耗时 0.00s、约 2MB
+[sfsd] 监听 0.0.0.0:9311
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 1 个目录
+[sfsd] 倒排增量合并: 基线 855 条 / 存活 63 文件 / 0ms（阈值 50）

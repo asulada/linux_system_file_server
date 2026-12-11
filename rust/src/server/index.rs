@@ -96,6 +96,9 @@ pub struct Persist {
     pub delta_ratio: u32,
     /// 增量段份数安全阀（对齐 Go 的 `maxDeltaFiles`）
     pub delta_max: usize,
+    /// 倒排增量自动合并的下限（新增文件数，0 = 不自动合并）；
+    /// 实际阈值 = `max(存活节点数 × 2, 这个值)`
+    pub ngram_compact_min: u32,
 }
 
 /// 一次 checkpoint 的结果（只用来打日志）。
@@ -182,6 +185,9 @@ impl Service {
                                 Err(err) => eprintln!("[sfsd] 重放失败（索引可能落后）: {err}"),
                             }
                         }
+                        engine.ngram_compact_min = persist.ngram_compact_min;
+                        // 快照 = 基线：把合并基准对齐到加载后的存活数，否则阈值会按 0 算
+                        engine.ngram.set_files_at_merge(engine.store.live() as u32);
                         let mut me = Self::with_engine(engine, roots, exclude_suffix, cache_ttl);
                         me.persist = persist.clone();
                         return Ok(me);
@@ -193,6 +199,11 @@ impl Service {
         }
         let mut me = Self::build(roots, exclude_suffix, cache_ttl)?;
         me.persist = persist.clone();
+        if let Ok(mut e) = me.engine.write() {
+            e.ngram_compact_min = persist.ngram_compact_min;
+            let live = e.store.live() as u32;
+            e.ngram.set_files_at_merge(live);
+        }
         // 一个根都没挂上时写快照等于把「空索引」盖到好快照上（下次启动就读到 119 字节的
         // 空文件，白丢一次全量扫盘），所以这种情况直接不写。
         if roots.is_empty() {
@@ -1114,6 +1125,7 @@ impl Service {
                 Err(p) => p.into_inner(),
             };
             *e = new_engine;
+            e.ngram_compact_min = self.persist.ngram_compact_min;
             // 全量重建 = 换了一个新引擎：WAL 要重挂，基线要重写（旧快照与新索引不一致，
             // 留着的话下次启动会拿旧基线覆盖重建结果）
             if let Some(w) = self.persist.wal.as_deref() {

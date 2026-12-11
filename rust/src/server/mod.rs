@@ -116,6 +116,17 @@ pub struct Config {
     /// 它不参与「何时合并」的主判据，只在体积判据一直不触发时兜底。
     #[serde(default = "default_delta_max", rename = "maxDeltaFiles")]
     pub max_delta_files: usize,
+    /// 倒排增量自动合并的下限（新增文件数，默认 50 万；0 = 不自动合并）。
+    /// 实际阈值 = `max(存活节点数 × 2, 这个值)`：小库靠这个下限兜住，
+    /// 大库按 2 倍基线增长（1M 语料 ≈ 200 万次插入合并一次）。
+    #[serde(default = "default_ngram_compact_min", rename = "ngramCompactMin")]
+    pub ngram_compact_min: u32,
+}
+
+fn default_ngram_compact_min() -> u32 {
+    // 50 万：200k 语料下等价于「新增两轮多文件」才合并，避免 churn 时反复全量重写；
+    // 设 0 会关掉自动合并，增量层（每文件约 60 条 posting）会一直涨，只能靠回收/换盘/手动重建兜。
+    500_000
 }
 
 fn default_delta_ratio() -> u32 {
@@ -198,6 +209,7 @@ impl Default for Config {
             wal_max_bytes: default_wal_max(),
             delta_merge_ratio: default_delta_ratio(),
             max_delta_files: default_delta_max(),
+            ngram_compact_min: default_ngram_compact_min(),
         }
     }
 }
@@ -379,6 +391,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         wal_max: cfg.wal_max_bytes,
         delta_ratio: cfg.delta_merge_ratio,
         delta_max: cfg.max_delta_files,
+        ngram_compact_min: cfg.ngram_compact_min,
     };
     let mut svc = Service::open(
         &ready_roots,

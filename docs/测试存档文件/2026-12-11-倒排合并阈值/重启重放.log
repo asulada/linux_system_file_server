@@ -1,0 +1,6 @@
+[sfsd] 快照加载成功: 12 节点 / 54 gram，0ms（跳过扫盘）
+[sfsd] 重放 1 份增量 + WAL: 180 upsert / 0 delete，0ms
+[sfsd] 索引就绪：72 节点、1 个根目录、耗时 0.00s、约 0MB
+[sfsd] 监听 0.0.0.0:9311
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 1 个目录

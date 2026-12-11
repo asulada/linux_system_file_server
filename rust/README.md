@@ -105,6 +105,7 @@ historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘
 snapshotInterval: 300    # 快照定时落盘（秒），0 = 只在扫盘后写一次
+ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数）；实际阈值 = max(上次合并时存活数×2, 这个值)，0 = 不自动合并
 ```
 
 **索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后每 `snapshotInterval` 秒覆盖一次（进程没有信号处理，这是崩溃窗口的唯一兜底）。快照不可用（校验失败/版本不符/根目录不一致）一律回退扫盘，且**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
