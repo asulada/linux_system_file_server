@@ -17,9 +17,9 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 9,2
 | CSR 倒排后端 | `main/file_index_csr.go` | 647 | `rust/src/ngram.rs`（同一份实现，无后端切换） | 部分（无 PFor 位宽压缩） |
 | SQLite 倒排后端 | `main/ngram_sqlite.go` | 1,152 | 无 | **未做**（主动不搬） |
 | 快照落盘/加载 | `main/file_save.go` | 877 | `rust/src/persist/snapshot.rs`（389） | 已实现（自有 `SFSIDX01` 格式；Go 的 `IDXGO126` 由 `sfs_migrate` 转换） |
-| WAL 与 checkpoint | `main/file_save.go`（`SubmitWAL`/`ReplayWAL`/`CheckpointNow`）、`main/file_task.go`（凌晨 3 点定时） | 877+87 | `rust/src/persist/wal.rs`（310）+ `mod.rs:392` checkpoint 线程（定时 `snapshotInterval` / WAL 超 `walMaxBytes`） | 已实现（**两边都有**；记录粒度与触发时点不同，见 §2） |
+| WAL 与 checkpoint | `main/file_save.go`（`SubmitWAL`/`ReplayWAL`/`CheckpointNow`）、`main/file_task.go`（凌晨 3 点定时） | 877+87 | `rust/src/persist/wal.rs`（310）+ `mod.rs` checkpoint 调度（每天 `checkpointAt` 03:00 / WAL 超 `walMaxBytes` / 退出信号） | 已实现（**两边都有**；记录粒度与触发时点不同，见 §2） |
 | 增量快照（脏/删集合） | `main/file_delta.go` | 442 | `rust/src/persist/delta.rs`（100） | 已实现（`SFSDLT01`，与 WAL 同一套帧格式；Go 的 `DLTGO001` 只在迁移时读） |
-| 定时持久化任务 | `main/file_task.go` | 87 | `mod.rs:392` checkpoint 线程（定时 / WAL 超限两条判据） | 已实现 |
+| 定时持久化任务 | `main/file_task.go` | 87 | `mod.rs` checkpoint 调度（每日定点 / WAL 超限 / 退出信号三条判据） | 已实现 |
 | 删除历史库 | `main/file_history.go` | 574 | `rust/src/server/history.rs`（637，`rusqlite`） | 已实现 |
 | 配置/路由/中间件 | `main/main.go` | 549 | `rust/src/server/mod.rs`（847）、`http.rs`、`auth.rs` | 已实现（自写 HTTP/1.1，无 gin） |
 | 列表/摘要/变更查询 | `main/file_tree.go`、`main/file_change.go` | 473、372 | `rust/src/server/tree.rs`（807） | 已实现 |
@@ -76,7 +76,7 @@ Go 侧 `main/*.go` 共 8,902 行（不含测试），Rust 侧 `rust/src` 共 9,2
 | 事项 | 状态 | 说明 |
 |---|---|---|
 | P0 对外 id 稳定 | **完成（2026-12-10）** | `NodeStore` 加 `stable`/`by_stable`：对外 id 是 u64 自增 + 目录高位，与 Go 的 `Nodes` 键同语义；`compact()` 重排下标不动 id；HTTP 层 `id`/`nextId`/无效集合全部改用 stable id。快照载入后 id 与落盘时逐位相同（1M 首屏 50 条 id/size/path 一致）。 |
-| P1 快照落盘 | **完成（2026-12-10）** | `rust/src/persist/snapshot.rs`：列式二进制 `SFSIDX01`（不接受 Go 的 `IDXGO126`，Go 索引走 `sfs_migrate` 转换）+ FNV-1a 校验 + `.tmp`/`rename`；`snapshotPath`/`snapshotInterval` 配置。1M 冷启动 14.6s → 热启动 **1.28s**（快照 351.9MB，加载 1.13s），七关键词与首屏 50 条逐行一致；损坏/根不一致/未挂载时退回扫盘且不覆盖旧快照。 |
+| P1 快照落盘 | **完成（2026-12-10）** | `rust/src/persist/snapshot.rs`：列式二进制 `SFSIDX01`（不接受 Go 的 `IDXGO126`，Go 索引走 `sfs_migrate` 转换）+ FNV-1a 校验 + `.tmp`/`rename`；`snapshotPath`/`checkpointAt`/`walMaxBytes` 配置（2026-12-11 起落盘调度对齐 Go：每日定点 + WAL 超限，`snapshotInterval` 默认 0）。1M 冷启动 14.6s → 热启动 **1.28s**（快照 351.9MB，加载 1.13s），七关键词与首屏 50 条逐行一致；损坏/根不一致/未挂载时退回扫盘且不覆盖旧快照。 |
 | P2 WAL | **完成（2026-12-10）** | Go 侧本来就有 WAL（`main/file_save.go` 的 `SubmitWAL`/`ReplayWAL`/`CheckpointNow` + `main/file_task.go` 凌晨 3 点），Rust 侧是补上同一层并换格式：`rust/src/persist/wal.rs` 用 `SFSWAL01` + 12B 文件头（magic+version）；upsert 帧 = 类型 1B + stable/parent/size/mtime 各 8B + is_dir 1B + 名字长度 4B + 名字，delete 帧 = 类型 1B + stable 8B；两种都按 stable id。写失败只忽略该条（内存已生效、最坏丢这段重放），不阻断业务。kill -9 实测：重放 1,732 个节点/1,559B、与盘上逐条对齐、0 丢失不回来；空转 1 小时 WAL 33B。 |
 | P2 增量段 | **完成（2026-12-10）** | `rust/src/persist/delta.rs`：checkpoint 把 WAL 内容封存成 `index.db.<seq>.delta`（`SFSDLT01`，与 WAL 同一套帧格式，只是不再追加），合并判据 `总量 > 基线/4` 或 `份数 ≥ maxDeltaFiles`；多轮实测增量 2,312B/次、合并 3,473B、迁移 202k 带增量 570ms。 |
 | Go 快照迁移 | **完成（2026-12-10）** | `sfs_migrate --go-snapshot … [--with-delta …] --out …`：读 Go `index.db` + 增量链，重建父路径（修掉 basename 拼接 bug 后逐条一致）。202k 530ms、1M 662ms；1M 抽查七关键词与 138 条记录全部对齐。 |
