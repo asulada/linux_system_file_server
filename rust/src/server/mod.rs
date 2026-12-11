@@ -112,7 +112,7 @@ pub struct Config {
     /// 调大 = 容忍更长的增量链（合并更少）；调小 = 合并更频繁。
     #[serde(default = "default_delta_ratio", rename = "deltaMergeRatio")]
     pub delta_merge_ratio: u32,
-    /// 增量段份数安全阀（对齐 Go 的 `maxDeltaFiles`，默认 64）。
+    /// 增量段份数安全阀（对齐 Go 的 `maxDeltaFiles`，默认 256）。
     /// 它不参与「何时合并」的主判据，只在体积判据一直不触发时兜底。
     #[serde(default = "default_delta_max", rename = "maxDeltaFiles")]
     pub max_delta_files: usize,
@@ -123,7 +123,9 @@ fn default_delta_ratio() -> u32 {
 }
 
 fn default_delta_max() -> usize {
-    64
+    // 256：份数只是「体积判据长期不达标」时的安全阀，合并一次要重写整份基线
+    // （1M 约 352MB），代价与 delta 体积挂钩而和份数无关，所以宁可多留几份。
+    256
 }
 
 fn default_snapshot_interval() -> u64 {

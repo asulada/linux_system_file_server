@@ -32,11 +32,69 @@ use crate::sortidx::SortIndexes;
 const MAGIC: &[u8; 8] = b"SFSIDX01";
 const VERSION: u32 = 1;
 
-/// 快照大小（字节），用于日志。
-pub fn save(engine: &mut Engine, roots: &[String], path: &Path) -> io::Result<u64> {
-    // 增量段先并进基线，快照里只有一份倒排
-    engine.ngram.merge_delta();
+/// 一次 checkpoint 的数据副本：**在读锁里拷出来，写盘时不再持任何锁**。
+///
+/// 拷完就与内存解耦：写盘期间发生的变更都会进 WAL（按 stable id 记），
+/// 落盘成功后由调用方只丢掉快照已覆盖的那段 WAL 前缀，顺序不会乱。
+pub struct Snapshot {
+    pub min_len: u32,
+    pub max_len: u32,
+    pub next_stable: u64,
+    pub roots: Vec<String>,
+    pub alive: Vec<bool>,
+    pub name_off: Vec<u32>,
+    pub name_len: Vec<u32>,
+    pub parent: Vec<u32>,
+    pub first_child: Vec<u32>,
+    pub next_sibling: Vec<u32>,
+    pub size: Vec<u64>,
+    pub mtime: Vec<i64>,
+    pub is_dir: Vec<bool>,
+    pub stable: Vec<u64>,
+    pub pool: Vec<u8>,
+    pub keys: Vec<u64>,
+    pub ent: Vec<Ent>,
+    pub postings: Vec<u32>,
+    pub by_time: Vec<u32>,
+    pub by_name: Vec<u32>,
+    pub by_size: Vec<u32>,
+}
 
+impl Snapshot {
+    /// 只读拷一份（1M 规模约 300MB memcpy，几十毫秒；峰值内存同期上涨同样多）。
+    pub fn capture(engine: &Engine, roots: &[String]) -> Snapshot {
+        let (alive, name_off, name_len, parent, first_child, next_sibling, size, mtime, is_dir, stable, next_stable) =
+            engine.store.columns();
+        let (keys, ent, postings) = engine.ngram.parts();
+        let (min_len, max_len) = engine.ngram.lens();
+        Snapshot {
+            min_len: min_len as u32,
+            max_len: max_len as u32,
+            next_stable,
+            roots: roots.to_vec(),
+            alive: alive.to_vec(),
+            name_off: name_off.to_vec(),
+            name_len: name_len.to_vec(),
+            parent: parent.to_vec(),
+            first_child: first_child.to_vec(),
+            next_sibling: next_sibling.to_vec(),
+            size: size.to_vec(),
+            mtime: mtime.to_vec(),
+            is_dir: is_dir.to_vec(),
+            stable: stable.to_vec(),
+            pool: engine.pool.as_bytes().to_vec(),
+            keys: keys.to_vec(),
+            ent: ent.to_vec(),
+            postings: postings.to_vec(),
+            by_time: engine.sort.by_time.clone(),
+            by_name: engine.sort.by_name.clone(),
+            by_size: engine.sort.by_size.clone(),
+        }
+    }
+}
+
+/// 把副本写成快照文件（`.tmp` + `rename`；不碰引擎，不持锁）。
+pub fn write(s: &Snapshot, path: &Path) -> io::Result<u64> {
     let tmp = tmp_path(path);
     if let Some(dir) = tmp.parent() {
         fs::create_dir_all(dir)?;
@@ -45,51 +103,45 @@ pub fn save(engine: &mut Engine, roots: &[String], path: &Path) -> io::Result<u6
         let file = File::create(&tmp)?;
         let mut w = HashedWriter::new(BufWriter::with_capacity(1 << 20, file));
 
-        let (alive, name_off, name_len, parent, first_child, next_sibling, size, mtime, is_dir, stable, next_stable) =
-            engine.store.columns();
-        let (keys, ent, postings) = engine.ngram.parts();
-        let (min_len, max_len) = engine.ngram.lens();
-        let pool = engine.pool.as_bytes();
-
         w.bytes(MAGIC)?;
         w.u32(VERSION)?;
-        w.u32(min_len as u32)?;
-        w.u32(max_len as u32)?;
-        w.u64(next_stable)?;
-        w.u32(engine.store.len() as u32)?;
-        w.u32(keys.len() as u32)?;
-        w.u32(postings.len() as u32)?;
-        w.u64(pool.len() as u64)?;
+        w.u32(s.min_len)?;
+        w.u32(s.max_len)?;
+        w.u64(s.next_stable)?;
+        w.u32(s.alive.len() as u32)?;
+        w.u32(s.keys.len() as u32)?;
+        w.u32(s.postings.len() as u32)?;
+        w.u64(s.pool.len() as u64)?;
 
-        w.u32(roots.len() as u32)?;
-        for r in roots {
+        w.u32(s.roots.len() as u32)?;
+        for r in &s.roots {
             w.u32(r.len() as u32)?;
             w.bytes(r.as_bytes())?;
         }
 
-        w.bools(alive)?;
-        w.u32s(name_off)?;
-        w.u32s(name_len)?;
-        w.u32s(parent)?;
-        w.u32s(first_child)?;
-        w.u32s(next_sibling)?;
-        w.u64s(size)?;
-        w.i64s(mtime)?;
-        w.bools(is_dir)?;
-        w.u64s(stable)?;
+        w.bools(&s.alive)?;
+        w.u32s(&s.name_off)?;
+        w.u32s(&s.name_len)?;
+        w.u32s(&s.parent)?;
+        w.u32s(&s.first_child)?;
+        w.u32s(&s.next_sibling)?;
+        w.u64s(&s.size)?;
+        w.i64s(&s.mtime)?;
+        w.bools(&s.is_dir)?;
+        w.u64s(&s.stable)?;
 
-        w.bytes(pool)?;
+        w.bytes(&s.pool)?;
 
-        w.u64s(keys)?;
-        for e in ent {
+        w.u64s(&s.keys)?;
+        for e in &s.ent {
             w.u32(e.start)?;
             w.u32(e.count)?;
         }
-        w.u32s(postings)?;
+        w.u32s(&s.postings)?;
 
-        w.u32s(&engine.sort.by_time)?;
-        w.u32s(&engine.sort.by_name)?;
-        w.u32s(&engine.sort.by_size)?;
+        w.u32s(&s.by_time)?;
+        w.u32s(&s.by_name)?;
+        w.u32s(&s.by_size)?;
 
         let sum = w.finish()?;
         w.into_inner().flush()?;
@@ -100,6 +152,14 @@ pub fn save(engine: &mut Engine, roots: &[String], path: &Path) -> io::Result<u6
     }
     fs::rename(&tmp, path)?;
     Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+}
+
+/// 快照大小（字节），用于日志。
+pub fn save(engine: &mut Engine, roots: &[String], path: &Path) -> io::Result<u64> {
+    // 增量段先并进基线，快照里只有一份倒排
+    engine.ngram.merge_delta();
+    let snap = Snapshot::capture(engine, roots);
+    write(&snap, path)
 }
 
 /// 加载快照。文件不存在返回 `Ok(None)`；根目录不一致 / 版本不对 / 校验失败

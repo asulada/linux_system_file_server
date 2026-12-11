@@ -44,6 +44,8 @@ struct GoNode {
     parent: u64,
     size: i64,
     mtime_s: i64,
+    /// Go 快照里的纳秒级 mtime：迁移时不需要（只落秒级），留着是为了对齐 50 字节头。
+    #[allow(dead_code)]
     mtime_ns: i64,
     is_dir: bool,
     invalid: bool,

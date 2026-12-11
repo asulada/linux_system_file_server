@@ -237,26 +237,58 @@ impl Service {
 
     /// 把当前索引写成**全量快照**并清空日志与所有增量段（冷启动、合并、手动 force）。
     ///
-    /// 写盘期间持写锁（1M 规模约 1–2 秒），期间查询会排队；这是「全量落盘」的固有代价。
+    /// 拆成四步，把最贵的「写 350MB」挪出锁：① 短写锁并倒排增量 + 记 WAL 边界；
+    /// ② 读锁里拷一份副本（1M 约几十毫秒，这是唯一挡住写操作的窗口）；
+    /// ③ 锁外写盘 + rename；④ 写锁里只丢掉快照已覆盖的 WAL 前缀（拷贝之后的新记录必须留下）。
     pub fn save_snapshot(&self, roots: &[String], path: &Path) -> io::Result<u64> {
         if roots.is_empty() {
             return Ok(0);
         }
-        let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
-        let n = crate::persist::snapshot::save(&mut e, roots, path)?;
-        // 顺序很重要：快照先 rename 成功，再清 WAL。中间崩了也不怕——重放是幂等的
-        // （upsert 命中已存在节点只更新元数据，delete 命中已删节点是空操作）。
-        if let Some(w) = e.wal.as_mut() {
-            if let Err(err) = w.truncate() {
-                eprintln!("[sfsd] WAL 清空失败（下次启动会重放旧记录，结果不变）: {err}");
+        let (wal_offset, merge_ms) = {
+            let t = std::time::Instant::now();
+            let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
+            e.ngram.merge_delta();
+            (e.wal_bytes(), t.elapsed().as_millis())
+        };
+        let t_copy = std::time::Instant::now();
+        let snap = {
+            let e = self.engine.read().unwrap_or_else(|p| p.into_inner());
+            crate::persist::snapshot::Snapshot::capture(&e, roots)
+        };
+        let copy_ms = t_copy.elapsed().as_millis();
+        let t_write = std::time::Instant::now();
+        let n = crate::persist::snapshot::write(&snap, path)?;
+        let write_ms = t_write.elapsed().as_millis();
+        drop(snap);
+        {
+            let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(w) = e.wal.as_mut() {
+                let now = w.bytes();
+                // 快照只覆盖到 `wal_offset`；之后追加的记录（拷贝/写盘期间的新变更）
+                // 必须先于清空判断，直接 truncate 会把它们丢掉。
+                if now > wal_offset {
+                    if let Err(err) = w.discard_prefix(wal_offset) {
+                        eprintln!(
+                            "[sfsd] WAL 前缀回收失败（下次启动会多重放 {wal_offset}B，结果不变）: {err}"
+                        );
+                    }
+                } else if let Err(err) = w.truncate() {
+                    eprintln!("[sfsd] WAL 清空失败（下次启动会重放旧记录，结果不变）: {err}");
+                }
             }
         }
-        drop(e);
         // 新基线已经包含全部节点，旧增量段必须扔掉，否则会被重复重放（幂等，但白读）
         if let Err(err) = crate::persist::delta::remove_all(path) {
             eprintln!("[sfsd] 清理旧增量段失败: {err}");
         }
         self.cache.clear_all();
+        eprintln!(
+            "[sfsd] 快照落盘 {:.1}MB：并倒排 {}ms、拷副本 {}ms（唯一持锁窗口）、写盘 {}ms（锁外）",
+            n as f64 / 1048576.0,
+            merge_ms,
+            copy_ms,
+            write_ms
+        );
         Ok(n)
     }
 

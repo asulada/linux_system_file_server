@@ -204,6 +204,33 @@ impl Wal {
         Ok(())
     }
 
+    /// 丢掉前 `offset` 字节（这部分已经进了快照），保留其后的记录。
+    ///
+    /// `offset` 必须是帧边界：`bytes()` 只在整帧写完之后推进，调用方直接用它即可。
+    /// 做法是「读回整份 → 写文件头 + 尾部」，日志本身很小，重写一次可以接受。
+    pub fn discard_prefix(&mut self, offset: u64) -> io::Result<()> {
+        let all = std::fs::read(&self.path)?;
+        if all.len() as u64 <= offset {
+            return self.truncate();
+        }
+        let tail = &all[offset as usize..];
+        let mut buf = Vec::with_capacity(12 + tail.len());
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(tail);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            f.write_all(&buf)?;
+            f.sync_data()?;
+        }
+        self.file = Some(OpenOptions::new().append(true).read(true).open(&self.path)?);
+        self.bytes = buf.len() as u64;
+        Ok(())
+    }
+
     /// 日志文件路径。
     pub fn path(&self) -> &Path {
         &self.path
