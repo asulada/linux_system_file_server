@@ -85,7 +85,7 @@ impl Snapshot {
             pool: engine.pool.as_bytes().to_vec(),
             keys: keys.to_vec(),
             ent: ent.to_vec(),
-            postings: postings.to_vec(),
+            postings,
             by_time: engine.sort.by_time.clone(),
             by_name: engine.sort.by_name.clone(),
             by_size: engine.sort.by_size.clone(),
@@ -162,12 +162,52 @@ pub fn save(engine: &mut Engine, roots: &[String], path: &Path) -> io::Result<u6
     write(&snap, path)
 }
 
-/// 加载快照。文件不存在返回 `Ok(None)`；根目录不一致 / 版本不对 / 校验失败
-/// 都返回 `Err(原因)`，调用方应当回退到全量扫盘。
-pub fn load(path: &Path, expect_roots: &[String]) -> Result<Option<Engine>, String> {
-    if !path.exists() {
-        return Ok(None);
+/// 快照打不开的原因。**调用方必须区分这两类**：
+///
+/// - `Missing` / `RootsChanged`：属于「可以自动扫盘」——首次部署没有快照只能扫，
+///   roots 是用户改的配置，跟着重建符合预期；
+/// - `Corrupt`：索引本身坏了（magic/版本/校验和/越界），扫盘会静默抹掉证据并耗时
+///   十几秒，按硬规定必须由人执行 `sfsd --rescan`（见 decisions/2026-12.md）。
+#[derive(Debug, Clone)]
+pub enum LoadError {
+    /// 文件不存在：首次部署或快照被人工删掉。
+    Missing,
+    /// 快照记录的根目录与配置不一致（用户改了 `roots`）。`message` 里带两侧的列表。
+    RootsChanged { message: String },
+    /// 快照损坏或版本不兼容：不自动重扫。
+    Corrupt(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Missing => write!(f, "快照文件不存在"),
+            LoadError::RootsChanged { message } => write!(f, "{message}"),
+            LoadError::Corrupt(why) => write!(f, "{why}"),
+        }
     }
+}
+
+impl std::error::Error for LoadError {}
+
+/// `load_inner` 用这个前缀把「roots 变了」和「索引坏了」区分开：
+/// 内部各步都用 `String` 报错，这里只在边界做一次分类，不为此改十几个 `?`。
+const ROOTS_TAG: &str = "roots-changed:";
+
+/// 加载快照。三种失败原因由 [`LoadError`] 区分，见上面的说明。
+pub fn load(path: &Path, expect_roots: &[String]) -> Result<Engine, LoadError> {
+    if !path.exists() {
+        return Err(LoadError::Missing);
+    }
+    load_inner(path, expect_roots).map_err(|e| match e.strip_prefix(ROOTS_TAG) {
+        Some(rest) => LoadError::RootsChanged {
+            message: rest.to_string(),
+        },
+        None => LoadError::Corrupt(e),
+    })
+}
+
+fn load_inner(path: &Path, expect_roots: &[String]) -> Result<Engine, String> {
     let file = File::open(path).map_err(|e| format!("打开快照失败: {e}"))?;
     let total = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if total < 16 {
@@ -213,7 +253,7 @@ pub fn load(path: &Path, expect_roots: &[String]) -> Result<Option<Engine>, Stri
         roots.push(String::from_utf8(r.bytes(l)?.to_vec()).map_err(|_| "根目录不是 UTF-8")?);
     }
     if roots != expect_roots {
-        return Err(format!("快照的根目录 {roots:?} 与配置 {expect_roots:?} 不一致"));
+        return Err(format!("{ROOTS_TAG}快照的根目录 {roots:?} 与配置 {expect_roots:?} 不一致"));
     }
 
     let alive = r.bools(n_nodes)?;
@@ -281,7 +321,7 @@ pub fn load(path: &Path, expect_roots: &[String]) -> Result<Option<Engine>, Stri
         by_name,
         by_size,
     };
-    Ok(Some(Engine::from_parts(store, pool, ngram, sort)))
+    Ok(Engine::from_parts(store, pool, ngram, sort))
 }
 
 fn tmp_path(path: &Path) -> std::path::PathBuf {
@@ -447,3 +487,4 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 }
+

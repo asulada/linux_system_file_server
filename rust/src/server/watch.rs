@@ -153,7 +153,6 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
     let mut buf = vec![0u8; 64 * 1024];
     // cookie → (旧全路径, 时刻)。MOVED_FROM 后 100ms 内配不到 MOVED_TO 就是「搬出监控区」
     let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new();
-    let mut overflow_warned = false;
 
     loop {
         let n = unsafe {
@@ -174,15 +173,11 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                 let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
                 let name = String::from_utf8_lossy(&raw[..end]).to_string();
 
-                // 内核队列溢出：丢的是「哪些路径变了」，索引与磁盘从此可能不一致。
-                // 这里只报一次，不自动重建——重建要重扫整盘，期间事件继续堆，永远追不上。
+                // 内核队列溢出：被丢的那批事件里有哪些路径，内核不会告诉我们。
+                // 按路径归并救不了这一档（丢的是事件本身），只能标记「需要人工重扫」。
+                // 硬规定：程序不自己去扫盘，这里只落标记 + 报一次日志。
                 if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-                    if !overflow_warned {
-                        overflow_warned = true;
-                        eprintln!(
-                            "[sfsd] inotify 队列溢出：已丢弃部分事件，索引可能与磁盘不一致（重启可全量重建）"
-                        );
-                    }
+                    svc.mark_rescan_needed("inotify 队列溢出，事件已丢弃");
                     continue;
                 }
                 if ev.mask & libc::IN_UNMOUNT != 0 {

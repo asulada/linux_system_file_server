@@ -17,6 +17,7 @@ fn usage() {
   -l, --listen <addr>   监听地址，覆盖配置，默认 0.0.0.0:19102
   -r, --root <dir>      索引根目录，可重复，覆盖配置里的 roots
   -t, --threads <n>     工作线程数，默认 8
+  --rescan              人工全盘重扫：删掉快照与增量段后冷启动扫一遍（唯一的重扫入口）
   -h, --help            显示本帮助"
     );
 }
@@ -27,6 +28,7 @@ fn main() {
     let mut roots: Vec<String> = Vec::new();
     let mut threads: Option<usize> = None;
     let mut loose = false;
+    let mut rescan = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -48,6 +50,7 @@ fn main() {
                 threads = args.next().and_then(|v| v.parse().ok());
             }
             "--loose" => loose = true,
+            "--rescan" => rescan = true,
             "-h" | "--help" => {
                 usage();
                 return;
@@ -85,6 +88,7 @@ fn main() {
     if loose {
         cfg.strict_keywords = false;
     }
+    cfg.rescan = rescan;
     if cfg.roots.is_empty() {
         eprintln!("没有配置索引根目录（go.yaml 的 roots 或 -r 参数）");
         exit(1);

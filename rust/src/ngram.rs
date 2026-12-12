@@ -17,6 +17,7 @@
 //! 8 字节、比较变成一次 `u64` 比较，代价是理论上可能碰撞：530 万键落到 2^64
 //! 空间的碰撞概率约 8e-7（生日问题），Go 侧同样用 64 位哈希，接受同一风险。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -70,15 +71,18 @@ pub fn gram_hash(bytes: &[u8]) -> u64 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ent {
+    /// 该 gram 的**首块号**（块表下标）；`count == 0` 时为 0。
     pub start: u32,
+    /// 该 gram 的 id 条数。
     pub count: u32,
 }
 
-impl Ent {
-    #[inline]
-    fn slice<'a>(&self, postings: &'a [u32]) -> &'a [u32] {
-        &postings[self.start as usize..(self.start + self.count) as usize]
-    }
+/// 块大小：一块内的 id 共享一个起始值和一个字节宽度。
+pub const BLK: usize = 64;
+
+thread_local! {
+    /// 解码复用缓冲：把打包块还原成 u32 用，稳态零分配。
+    static DEC: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 查询期复用缓冲（线程本地）。所有字段都在 `clear()` 后保留容量，
@@ -114,7 +118,16 @@ pub struct NgramIndex {
     max_len: u8,
     keys: Vec<u64>,
     ent: Vec<Ent>,
-    postings: Vec<u32>,
+    /// 打包后的 id 字节流：每块内是「id - 块首」的差值，宽度 1/2/4 字节。
+    data: Vec<u8>,
+    /// 每块在 `data` 里的字节偏移。
+    blk_off: Vec<u32>,
+    /// 每块的起始 id（块内第一个 id）。
+    blk_base: Vec<u32>,
+    /// 每块的差值宽度（字节）。
+    blk_w: Vec<u8>,
+    /// 建库/合并期间的平铺区；打包完立刻清空，稳态不占内存。
+    flat: Vec<u32>,
     delta: FxMap<u64, Vec<u32>>,
     base_ids: u32,
     delta_ids: u32,
@@ -129,11 +142,115 @@ impl NgramIndex {
             max_len: max_len.max(1).min(64) as u8,
             keys: Vec::new(),
             ent: Vec::new(),
-            postings: Vec::new(),
+            data: Vec::new(),
+            blk_off: Vec::new(),
+            blk_base: Vec::new(),
+            blk_w: Vec::new(),
+            flat: Vec::new(),
             delta: FxMap::default(),
             base_ids: 0,
             delta_ids: 0,
             files_at_merge: 0,
+        }
+    }
+
+    // ---------- 打包 / 解码 ----------
+
+    /// 把平铺区按 `ent[i].count` 切成 64 条一块，写成块内 delta 字节流。
+    ///
+    /// 宽度按块内最大差值定：< 256 → 1 字节，< 65536 → 2 字节，否则 4 字节。
+    /// 长 gram（id 密集）自然落 1 字节，短 gram（几条但跨度大）落 4 字节但条数少。
+    /// `flat[i]` 必须是升序、且 `ent[i].count` 之和等于 `flat.len()`。
+    fn pack(&mut self, flat: &[u32]) {
+        self.data.clear();
+        self.blk_off.clear();
+        self.blk_base.clear();
+        self.blk_w.clear();
+        let mut off = 0usize;
+        let mut p = 0usize;
+        for i in 0..self.ent.len() {
+            let cnt = self.ent[i].count as usize;
+            self.ent[i].start = self.blk_off.len() as u32;
+            let mut a = 0usize;
+            while a < cnt {
+                let b = (cnt - a).min(BLK);
+                let base = flat[p + a];
+                let last = flat[p + a + b - 1];
+                let maxd = last.wrapping_sub(base);
+                let w: u8 = if maxd < 256 {
+                    1
+                } else if maxd < 65536 {
+                    2
+                } else {
+                    4
+                };
+                self.blk_off.push(off as u32);
+                self.blk_base.push(base);
+                self.blk_w.push(w);
+                self.data.reserve(b * w as usize);
+                for k in 0..b {
+                    let d = flat[p + a + k] - base;
+                    match w {
+                        1 => self.data.push(d as u8),
+                        2 => self.data.extend_from_slice(&(d as u16).to_le_bytes()),
+                        _ => self.data.extend_from_slice(&d.to_le_bytes()),
+                    }
+                }
+                off += b * w as usize;
+                a += b;
+            }
+            p += cnt;
+        }
+    }
+
+    /// 取平铺区（建库/合并结束前）并打包，然后释放平铺区。
+    fn pack_flat(&mut self) {
+        let flat = std::mem::take(&mut self.flat);
+        self.pack(&flat);
+    }
+
+    /// 把第 `i` 个 gram 的全部 id 解码进 `out`（先清空，保留容量）。
+    fn decode_into(&self, i: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let cnt = self.ent[i].count as usize;
+        if cnt == 0 {
+            return;
+        }
+        out.reserve(cnt);
+        let mut done = 0usize;
+        let mut blk = self.ent[i].start as usize;
+        while done < cnt {
+            let b = (cnt - done).min(BLK);
+            let base = self.blk_base[blk];
+            let w = self.blk_w[blk] as usize;
+            let o = self.blk_off[blk] as usize;
+            match w {
+                1 => {
+                    for k in 0..b {
+                        out.push(base + self.data[o + k] as u32);
+                    }
+                }
+                2 => {
+                    for k in 0..b {
+                        let d = u16::from_le_bytes([self.data[o + 2 * k], self.data[o + 2 * k + 1]]);
+                        out.push(base + d as u32);
+                    }
+                }
+                _ => {
+                    for k in 0..b {
+                        let j = o + 4 * k;
+                        let d = u32::from_le_bytes([
+                            self.data[j],
+                            self.data[j + 1],
+                            self.data[j + 2],
+                            self.data[j + 3],
+                        ]);
+                        out.push(base.wrapping_add(d));
+                    }
+                }
+            }
+            done += b;
+            blk += 1;
         }
     }
 
@@ -278,7 +395,7 @@ impl NgramIndex {
 
         self.keys = Vec::with_capacity(kv.len());
         self.ent = Vec::with_capacity(kv.len());
-        self.postings = vec![0u32; total];
+        self.flat = vec![0u32; total];
         let mut cursor: Vec<u32> = Vec::with_capacity(kv.len());
         let mut at: u32 = 0;
         let mut idx: FxMap<u64, u32> = FxMap::default();
@@ -307,7 +424,7 @@ impl NgramIndex {
                 }
                 last[i] = id;
                 let c = cursor[i] as usize;
-                self.postings[c] = id;
+                self.flat[c] = id;
                 cursor[i] = (c + 1) as u32;
             }
         }
@@ -319,14 +436,16 @@ impl NgramIndex {
             let start = self.ent[i].start as usize;
             let written = cursor[i] as usize - start;
             if wp != start {
-                self.postings.copy_within(start..start + written, wp);
+                self.flat.copy_within(start..start + written, wp);
             }
             self.ent[i].start = wp as u32;
             self.ent[i].count = written as u32;
             wp += written;
         }
-        self.postings.truncate(wp);
-        self.postings.shrink_to_fit();
+        self.flat.truncate(wp);
+
+        // ---- 第四遍：按 64 条一块打包成字节流，随即释放平铺区 ----
+        self.pack_flat();
 
         self.base_ids = wp as u32;
         self.delta_ids = 0;
@@ -382,10 +501,11 @@ impl NgramIndex {
         let mut d: Vec<(u64, Vec<u32>)> = self.delta.drain().collect();
         d.sort_unstable_by_key(|x| x.0);
 
-        let total: usize = self.postings.len() + d.iter().map(|x| x.1.len()).sum::<usize>();
+        let total: usize = self.base_ids as usize + d.iter().map(|x| x.1.len()).sum::<usize>();
         let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len() + d.len());
         let mut ent: Vec<Ent> = Vec::with_capacity(self.keys.len() + d.len());
         let mut post: Vec<u32> = Vec::with_capacity(total);
+        let mut buf: Vec<u32> = Vec::new();
 
         let (mut i, mut j) = (0usize, 0usize);
         while i < self.keys.len() || j < d.len() {
@@ -402,12 +522,14 @@ impl NgramIndex {
                 j += 1;
             } else if j < d.len() && self.keys[i] == d[j].0 {
                 keys.push(self.keys[i]);
-                merge_two(self.ent[i].slice(&self.postings), &d[j].1, &mut post);
+                self.decode_into(i, &mut buf);
+                merge_two(&buf, &d[j].1, &mut post);
                 i += 1;
                 j += 1;
             } else {
                 keys.push(self.keys[i]);
-                merge_two(self.ent[i].slice(&self.postings), &[], &mut post);
+                self.decode_into(i, &mut buf);
+                merge_two(&buf, &[], &mut post);
                 i += 1;
             }
             ent.push(Ent {
@@ -418,11 +540,20 @@ impl NgramIndex {
 
         self.keys = keys;
         self.ent = ent;
-        self.postings = post;
-        self.base_ids = self.postings.len() as u32;
+        self.flat = post;
+        self.keys = keys;
+        self.ent = ent;
+        self.flat = post;
+        self.pack_flat();
+        self.base_ids = self.base_ids_from_ent();
         self.delta_ids = 0;
         self.delta.clear();
         self.delta.shrink_to(0);
+    }
+
+    /// 基线段 id 总数（= 各 gram `count` 之和）。
+    fn base_ids_from_ent(&self) -> u32 {
+        self.ent.iter().map(|e| e.count).sum()
     }
 
     /// 按 id 重映射表重写倒排（`map[旧id] = 新id`，墓碑写 `NO_NODE`）。
@@ -435,10 +566,12 @@ impl NgramIndex {
     pub fn remapped(&self, map: &[u32]) -> NgramIndex {
         let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len());
         let mut ent: Vec<Ent> = Vec::with_capacity(self.ent.len());
-        let mut post: Vec<u32> = Vec::with_capacity(self.postings.len());
+        let mut post: Vec<u32> = Vec::with_capacity(self.base_ids as usize);
+        let mut buf: Vec<u32> = Vec::new();
         for (i, &k) in self.keys.iter().enumerate() {
             let start = post.len() as u32;
-            for &id in self.ent[i].slice(&self.postings) {
+            self.decode_into(i, &mut buf);
+            for &id in buf.iter() {
                 let nid = map.get(id as usize).copied().unwrap_or(crate::node::NO_NODE);
                 if nid != crate::node::NO_NODE {
                     post.push(nid);
@@ -466,26 +599,35 @@ impl NgramIndex {
             }
         }
         let base_ids = post.len() as u32;
-        NgramIndex {
+        let mut idx = NgramIndex {
             min_len: self.min_len,
             max_len: self.max_len,
             keys,
             ent,
-            postings: post,
+            data: Vec::new(),
+            blk_off: Vec::new(),
+            blk_base: Vec::new(),
+            blk_w: Vec::new(),
+            flat: post,
             delta,
             base_ids,
             delta_ids,
             files_at_merge: 0,
-        }
+        };
+        idx.pack_flat();
+        idx.base_ids = idx.base_ids_from_ent();
+        idx
     }
 
     pub fn remap(&mut self, map: &[u32]) {
         let mut keys: Vec<u64> = Vec::with_capacity(self.keys.len());
         let mut ent: Vec<Ent> = Vec::with_capacity(self.ent.len());
-        let mut post: Vec<u32> = Vec::with_capacity(self.postings.len());
+        let mut post: Vec<u32> = Vec::with_capacity(self.base_ids as usize);
+        let mut buf: Vec<u32> = Vec::new();
         for (i, &k) in self.keys.iter().enumerate() {
             let start = post.len() as u32;
-            for &id in self.ent[i].slice(&self.postings) {
+            self.decode_into(i, &mut buf);
+            for &id in buf.iter() {
                 let nid = map.get(id as usize).copied().unwrap_or(crate::node::NO_NODE);
                 if nid != crate::node::NO_NODE {
                     post.push(nid);
@@ -499,8 +641,9 @@ impl NgramIndex {
         }
         self.keys = keys;
         self.ent = ent;
-        self.postings = post;
-        self.base_ids = self.postings.len() as u32;
+        self.flat = post;
+        self.pack_flat();
+        self.base_ids = self.base_ids_from_ent();
 
         // 增量段同样重映射，空的键直接丢
         let mut delta_ids = 0u32;
@@ -542,7 +685,11 @@ impl NgramIndex {
     pub fn fill_hash(&self, out: &mut Vec<u32>, h: u64) {
         out.clear();
         if let Some(i) = self.find_hash(h) {
-            out.extend_from_slice(self.ent[i].slice(&self.postings));
+            DEC.with(|d| {
+                let mut buf = d.borrow_mut();
+                self.decode_into(i, &mut *buf);
+                out.extend_from_slice(&buf[..]);
+            });
         }
         if let Some(d) = self.delta.get(&h) {
             if out.is_empty() {
@@ -559,7 +706,11 @@ impl NgramIndex {
     pub fn intersect_hash(&self, cur: &mut Vec<u32>, h: u64) -> u32 {
         let mut n = 0;
         if let Some(i) = self.find_hash(h) {
-            n += intersect_sorted(cur, self.ent[i].slice(&self.postings));
+            DEC.with(|d| {
+                let mut buf = d.borrow_mut();
+                self.decode_into(i, &mut *buf);
+                n += intersect_sorted(cur, &buf[..]);
+            });
             if cur.is_empty() {
                 return 0;
             }
@@ -575,7 +726,7 @@ impl NgramIndex {
     }
 
     pub fn posting_len(&self) -> usize {
-        self.postings.len()
+        self.base_ids as usize
     }
 
     pub fn base_ids(&self) -> u32 {
@@ -596,40 +747,64 @@ impl NgramIndex {
     }
 
     pub fn footprint(&self) -> usize {
-        self.keys.len() * 8 + self.ent.len() * std::mem::size_of::<Ent>() + self.postings.len() * 4
+        self.keys.len() * 8
+            + self.ent.len() * std::mem::size_of::<Ent>()
+            + self.data.len()
+            + self.blk_off.len() * 4
+            + self.blk_base.len() * 4
+            + self.blk_w.len()
     }
 
     // ---------- 快照存取 ----------
 
-    /// 快照用的三段原始数据（`keys` 升序、`ent[i]` 指向 `postings` 的区间）。
-    pub fn parts(&self) -> (&[u64], &[Ent], &[u32]) {
-        (&self.keys, &self.ent, &self.postings)
+    /// 快照用的三段原始数据：`keys` 升序、`ent[i].count` 是该 gram 的 id 数、
+    /// 第三段是**解码后的平铺 id**（快照格式仍是 u32 平铺，便于与旧档互读）。
+    pub fn parts(&self) -> (&[u64], &[Ent], Vec<u32>) {
+        let mut flat: Vec<u32> = Vec::with_capacity(self.base_ids as usize);
+        for i in 0..self.ent.len() {
+            let mut buf = Vec::new();
+            self.decode_into(i, &mut buf);
+            flat.extend_from_slice(&buf);
+        }
+        (&self.keys, &self.ent, flat)
     }
 
     pub fn lens(&self) -> (u8, u8) {
         (self.min_len, self.max_len)
     }
 
-    /// 从快照恢复（增量段为空）。
+    /// 从快照恢复（增量段为空）。`ent[i].start` 忽略，按 `count` 之和重算并打包。
     pub fn from_parts(
         min_len: u8,
         max_len: u8,
         keys: Vec<u64>,
-        ent: Vec<Ent>,
+        mut ent: Vec<Ent>,
         postings: Vec<u32>,
     ) -> Self {
         let base_ids = postings.len() as u32;
-        NgramIndex {
+        let mut at = 0usize;
+        for e in ent.iter_mut() {
+            e.start = at as u32;
+            at += e.count as usize;
+        }
+        let mut idx = NgramIndex {
             min_len,
             max_len,
             keys,
             ent,
-            postings,
+            data: Vec::new(),
+            blk_off: Vec::new(),
+            blk_base: Vec::new(),
+            blk_w: Vec::new(),
+            flat: postings,
             delta: FxMap::default(),
             base_ids,
             delta_ids: 0,
             files_at_merge: 0,
-        }
+        };
+        idx.pack_flat();
+        idx.base_ids = idx.base_ids_from_ent();
+        idx
     }
 
     /// 落盘前把增量段并进基线，保证快照里只有一份数据。

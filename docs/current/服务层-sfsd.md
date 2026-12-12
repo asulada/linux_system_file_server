@@ -6,6 +6,7 @@
 - 路由与 Go 版逐条对齐：`/filess/login`、`search`、`list`、`digest`、`changed`、`history`、`create`、`delete`、`deleteInvalid`、`exportInvalid`、`openUrl`，加 `/`、`/static/*`、其余 404 `{"message":"Page not found"}`。
 - **Go 的 `/filess/log`（前端日志上报）未实现**，前端调用会拿到 404；Go 版部署时可切回。
 - 认证：除 `login` 外全部要求头 `token`，HS256 验签；失败回**裸 401**（无 body）。
+- **全盘重扫只能人工触发**：`sfsd --rescan`（启动时删快照 + 增量段 + `.needs-rescan` 标记，走冷启动扫盘）。程序自己不扫盘——inotify 事件丢失只落 `<快照>.needs-rescan` 标记并报一次日志，启动时若看到标记会提示人工执行 `--rescan`。
 
 ## 与 Go 的响应差异（对拍已确认的）
 

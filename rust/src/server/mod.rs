@@ -113,6 +113,10 @@ pub struct Config {
     /// 只在配了 `snapshotPath` 时有意义：崩溃最多丢「上次落盘 → 崩溃」这一窗。
     #[serde(default, rename = "walPath")]
     pub wal_path: String,
+    /// 人工重扫开关（只来自命令行 `--rescan`，配置文件里不接受）。
+    /// 置位时启动阶段删掉快照与增量段，走一次冷启动全量扫盘。
+    #[serde(skip)]
+    pub rescan: bool,
     /// WAL 超过这么多字节就强制 checkpoint（默认 16MB，对齐 Go 的 walSize 思路）。
     #[serde(default = "default_wal_max", rename = "walMaxBytes")]
     pub wal_max_bytes: u64,
@@ -307,6 +311,7 @@ impl Default for Config {
             snapshot_interval: default_snapshot_interval(),
             checkpoint_at: default_checkpoint_at(),
             wal_path: String::new(),
+            rescan: false,
             wal_max_bytes: default_wal_max(),
             delta_merge_ratio: default_delta_ratio(),
             max_delta_files: default_delta_max(),
@@ -523,6 +528,30 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             Some(PathBuf::from(p))
         }
     };
+    // 人工重扫（唯一的全盘重扫入口）：删掉快照与增量段，本次启动就是冷启动扫盘。
+    // 程序自己从不走这条路——事件丢失只落标记，由人决定什么时候付这次代价。
+    if cfg.rescan {
+        if let Some(p) = snapshot.as_deref() {
+            let mut freed: u64 = 0;
+            if let Ok(m) = std::fs::metadata(p) {
+                freed += m.len();
+            }
+            let _ = std::fs::remove_file(p);
+            for d in crate::persist::delta::paths(p) {
+                if let Ok(m) = std::fs::metadata(&d) {
+                    freed += m.len();
+                }
+                let _ = std::fs::remove_file(&d);
+            }
+            let _ = std::fs::remove_file(p.with_extension("needs-rescan"));
+            eprintln!(
+                "[sfsd] --rescan：已删除快照与增量段（{:.1}MB），本次全量扫盘",
+                freed as f64 / 1048576.0
+            );
+        } else {
+            eprintln!("[sfsd] --rescan：未配置 snapshotPath，冷启动本来就会全量扫盘");
+        }
+    }
     let persist = index::Persist {
         snapshot: snapshot.clone(),
         wal: wal.clone(),
@@ -640,37 +669,16 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         }
     }
 
-    // 重建线程：inotify 溢出时监听线程只置标志，重扫盘的活在这里做。
-    // 放在监听线程里做的话，14.6s@1M 期间事件继续堆、下轮又溢出，永远追不上。
-    {
-        let weak = Arc::downgrade(&svc);
-        let spawned = std::thread::Builder::new()
-            .name("rebuild".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(200));
-                let s = match weak.upgrade() {
-                    Some(s) => s,
-                    None => return,
-                };
-                if !s.take_rebuild_request() {
-                    continue;
-                }
-                eprintln!("[sfsd] 开始全量重建（事件溢出兜底）");
-                match s.rebuild_blocking() {
-                    Some(ms) => {
-                        // 重建期间监听线程暂停对账，脏目录留着；这里补一轮
-                        let roots = s.roots_snapshot();
-                        let st = s.reconcile_reasoned(&roots, &std::collections::HashMap::new());
-                        eprintln!(
-                            "[sfsd] 全量重建完成：{:.0}ms，补一轮对账：{} 个目录、增 {} 删 {} 改 {}、{:.0}ms",
-                            ms, st.dirs, st.added, st.removed, st.touched, st.elapsed_ms
-                        );
-                    }
-                    None => eprintln!("[sfsd] 全量重建失败"),
-                }
-            });
-        if spawned.is_err() {
-            eprintln!("[sfsd] 重建线程启动失败，inotify 溢出的兜底会退回监听线程同步执行");
+    // 没有「溢出后自动重建」的线程了：硬规定是全盘重扫只能由人触发。
+    // 上次运行丢过事件时，这里只提醒一句，扫不扫由人决定。
+    if let Some(p) = snapshot.as_deref() {
+        let marker = p.with_extension("needs-rescan");
+        if marker.exists() {
+            eprintln!(
+                "[sfsd] 注意：上次运行发生过事件丢失（{}），本次仍按快照加载、**没有**重扫。",
+                marker.display()
+            );
+            eprintln!("[sfsd] 要与磁盘完全一致请人工执行一次：sfsd --rescan -c <配置>（会全量扫盘）");
         }
     }
 

@@ -18,6 +18,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::engine::{Engine, Query, SORT_BY_NAME, SORT_BY_SIZE, SORT_BY_TIME};
 use crate::node::NO_NODE;
+use crate::persist::snapshot::LoadError;
 
 use super::cache::SearchCache;
 use super::history::{self, History, Row};
@@ -77,11 +78,9 @@ pub struct Service {
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
     pub last_compact_ms: AtomicU64,
-    /// 有人要求全量重建（inotify 队列溢出 / 挂上新盘）：置位后由独立线程执行，
-    /// 监听线程不再当场做那 14.6s@1M 的重扫。
-    pub rebuild_pending: std::sync::atomic::AtomicBool,
-    /// 正在全量重建：期间监听线程先不对账（脏目录留着，重建完再补一轮）
-    pub rebuilding: std::sync::atomic::AtomicBool,
+    /// 索引可能需要人工重扫（事件丢失）：已落标记文件并在日志里报过一次。
+    /// **硬规定：程序自己不做全盘重扫**，这里只负责把「重扫」这件事交给人。
+    pub rescan_flagged: std::sync::atomic::AtomicBool,
     /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
     pub persist: Persist,
     /// 根的挂载状态与「是不是同一块盘」：巡检线程（`mod.rs`）与事件线程
@@ -164,48 +163,64 @@ impl Service {
         persist: &Persist,
     ) -> io::Result<Self> {
         if let Some(p) = persist.snapshot.as_deref() {
-            if p.exists() {
-                let t0 = std::time::Instant::now();
-                match crate::persist::snapshot::load(p, roots) {
-                    Ok(Some(mut engine)) => {
-                        eprintln!(
-                            "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘）",
-                            engine.store.len(),
-                            engine.ngram.parts().0.len(),
-                            t0.elapsed().as_millis()
-                        );
-                        // 快照 = 基线；增量段 = 基线之后几次 checkpoint 的封存；WAL = 最后一次之后
-                        // 顺序必须是「增量段升序 → 活动日志」，否则旧变更会盖掉新的
-                        let mut logs: Vec<PathBuf> = crate::persist::delta::paths(p);
-                        if let Some(w) = persist.wal.as_deref() {
-                            match engine.attach_wal_sized(w, persist.wal_buf) {
-                                Ok(()) => logs.push(w.to_path_buf()),
-                                Err(err) => {
-                                    eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
-                                }
+            let t0 = std::time::Instant::now();
+            match crate::persist::snapshot::load(p, roots) {
+                Ok(mut engine) => {
+                    eprintln!(
+                        "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘）",
+                        engine.store.len(),
+                        engine.ngram.gram_count(),
+                        t0.elapsed().as_millis()
+                    );
+                    // 快照 = 基线；增量段 = 基线之后几次 checkpoint 的封存；WAL = 最后一次之后
+                    // 顺序必须是「增量段升序 → 活动日志」，否则旧变更会盖掉新的
+                    let mut logs: Vec<PathBuf> = crate::persist::delta::paths(p);
+                    if let Some(w) = persist.wal.as_deref() {
+                        match engine.attach_wal_sized(w, persist.wal_buf) {
+                            Ok(()) => logs.push(w.to_path_buf()),
+                            Err(err) => {
+                                eprintln!("[sfsd] WAL 打开失败（崩溃会丢未落盘的变更）: {err}");
                             }
                         }
-                        if !logs.is_empty() {
-                            let t1 = std::time::Instant::now();
-                            match engine.replay_logs(&logs) {
-                                Ok((up, del)) if up + del > 0 => eprintln!(
-                                    "[sfsd] 重放 {} 份增量 + WAL: {up} upsert / {del} delete，{}ms",
-                                    logs.len(),
-                                    t1.elapsed().as_millis()
-                                ),
-                                Ok(_) => {}
-                                Err(err) => eprintln!("[sfsd] 重放失败（索引可能落后）: {err}"),
-                            }
-                        }
-                        engine.ngram_compact_min = persist.ngram_compact_min;
-                        // 快照 = 基线：把合并基准对齐到加载后的存活数，否则阈值会按 0 算
-                        engine.ngram.set_files_at_merge(engine.store.live() as u32);
-                        let mut me = Self::with_engine(engine, roots, exclude_suffix, cache_ttl);
-                        me.persist = persist.clone();
-                        return Ok(me);
                     }
-                    Ok(None) => {}
-                    Err(why) => eprintln!("[sfsd] 快照不可用，改为扫盘: {why}"),
+                    if !logs.is_empty() {
+                        let t1 = std::time::Instant::now();
+                        match engine.replay_logs(&logs) {
+                            Ok((up, del)) if up + del > 0 => eprintln!(
+                                "[sfsd] 重放 {} 份增量 + WAL: {up} upsert / {del} delete，{}ms",
+                                logs.len(),
+                                t1.elapsed().as_millis()
+                            ),
+                            Ok(_) => {}
+                            Err(err) => eprintln!("[sfsd] 重放失败（索引可能落后）: {err}"),
+                        }
+                    }
+                    engine.ngram_compact_min = persist.ngram_compact_min;
+                    // 快照 = 基线：把合并基准对齐到加载后的存活数，否则阈值会按 0 算
+                    engine.ngram.set_files_at_merge(engine.store.live() as u32);
+                    let mut me = Self::with_engine(engine, roots, exclude_suffix, cache_ttl);
+                    me.persist = persist.clone();
+                    return Ok(me);
+                }
+                Err(LoadError::Missing) => {
+                    // 文件不存在：首次部署。这是唯一「不需要人点头」的冷启动扫盘，
+                    // 因为不扫就一个节点都没有，服务也就没有任何内容可提供。
+                    eprintln!("[sfsd] 没有快照文件，首次建库：全量扫盘");
+                }
+                Err(LoadError::RootsChanged { message }) => {
+                    // 配置里的 roots 变了：这是用户改的配置，可以跟着重建
+                    eprintln!("[sfsd] 配置的根目录变了（{message}）：按新配置全量扫盘");
+                }
+                Err(LoadError::Corrupt(why)) => {
+                    // 索引坏了（magic/版本/校验和/过短）：不自动重扫，交给人
+                    eprintln!("[sfsd] 快照不可用：{why}");
+                    eprintln!(
+                        "[sfsd] 硬规定：索引本身坏了不自动重扫。确认后执行 `sfsd --rescan`（删快照 + 全量扫盘）"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("快照不可用，需人工 --rescan：{why}"),
+                    ));
                 }
             }
         }
@@ -392,8 +407,7 @@ impl Service {
             compact_force: COMPACT_FORCE_RATIO,
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
-            rebuild_pending: std::sync::atomic::AtomicBool::new(false),
-            rebuilding: std::sync::atomic::AtomicBool::new(false),
+            rescan_flagged: std::sync::atomic::AtomicBool::new(false),
             persist: Persist::default(),
             mount: Mutex::new(super::mount::MountTracker::new(None)),
             watch_resync: Mutex::new(Vec::new()),
@@ -852,13 +866,74 @@ impl Service {
         }
     }
 
-    /// 新挂上来的根目录：拼进根列表后全量重建，语义等同 Go 的「盘挂回来后接上索引」。
+    /// 新挂上来的根目录：**只扫这一个根**，其余根一个字节都不碰。
+    ///
+    /// 不能调 `rebuild_all(&all)`：那会把每个根都从头扫一遍（1M 14.6s），既违反
+    /// 「程序自己不触发全盘重扫」，又让没换盘的根白扫。这里等价于 Go 的
+    /// 「盘挂回来后接上索引」：摘掉这个根的旧子树 → 把这一个根重新扫进来。
     pub fn adopt_root(&self, root: &str) -> ReconcileStats {
-        let mut all = self.roots_snapshot();
-        if !all.iter().any(|r| r == root) {
-            all.push(root.to_string());
+        let begin = std::time::Instant::now();
+        let p_clean = tree::clean_path(root);
+        {
+            let mut all = self.roots_snapshot();
+            if !all.iter().any(|r| r == root) {
+                all.push(root.to_string());
+            }
+            if let Ok(mut g) = self.roots.lock() {
+                *g = all;
+            }
         }
-        self.rebuild_all(&all)
+        let mut st = ReconcileStats {
+            dirs: 1,
+            ..Default::default()
+        };
+        if !Path::new(root).is_dir() {
+            st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
+            return st;
+        }
+        let known = {
+            let e = match self.engine.read() {
+                Ok(e) => e,
+                Err(po) => po.into_inner(),
+            };
+            tree::resolve(&e, &p_clean).is_some()
+        };
+        if known {
+            // 换盘/重挂：旧子树已经不代表磁盘，先摘掉（只动索引），再从根节点往下扫回来
+            st.removed = self.purge_root(root);
+            let r = self.rescan_root(root);
+            st.added = r.added;
+            st.changed = r.changed;
+        } else {
+            // 第一次接入这个根：建根节点（与 `build()` 同形状，id 0 是虚拟根 "/"），
+            // 再按增量插入的方式走一遍——这样每插一个就带倒排，不用重建整个引擎
+            let mut new_dirs: Vec<String> = Vec::new();
+            {
+                let mut e = match self.engine.write() {
+                    Ok(e) => e,
+                    Err(po) => po.into_inner(),
+                };
+                self.touch_write();
+                let root_id = e.push_node(root, 0, 0, 0, true);
+                if walk_insert_out(&mut e, Path::new(root), root_id, &self.exclude, &mut new_dirs)
+                    .is_ok()
+                {
+                    e.roll_subtree_sizes(root_id);
+                }
+            }
+            st.added = new_dirs.len();
+            st.changed = 1;
+            if !new_dirs.is_empty() {
+                if let Ok(mut g) = self.watch_resync.lock() {
+                    g.extend(new_dirs);
+                }
+            }
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.clear_all();
+        }
+        st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
+        st
     }
 
     /// 换盘时把这个根下的节点整棵清掉（对齐 Go 的 `purgeRoot`）：清的是
@@ -1026,7 +1101,6 @@ impl Service {
         out
     }
 
-    /// 全量重建（内核事件队列溢出时用），语义等同 Go 的 rescan。
     /// (存活, 墓碑) 节点数。
     pub fn size_counts(&self) -> (usize, usize) {
         let e = self.engine.read().unwrap_or_else(|p| p.into_inner());
@@ -1097,29 +1171,57 @@ impl Service {
         self.last_write_ms.store(now_ms(), Ordering::Relaxed);
     }
 
-    /// 请求一次全量重建。**只置位，不执行**：真正重扫盘的活由 `mod.rs` 的后台线程干，
-    /// 监听线程置完位立刻回去读事件（否则 14.6s@1M 内 inotify 队列会继续堆）。
-    pub fn request_rebuild(&self) {
-        if !self.is_rebuilding() {
-            self.rebuild_pending.store(true, Ordering::Relaxed);
+    /// 标记「索引可能缺变更，需要人工重扫」。**只落标记 + 报一次日志**，
+    /// 程序绝不自己去扫盘（硬规定：全盘重扫只能由人触发，见 decisions/2026-12.md）。
+    ///
+    /// 调用点只有一个：`watch.rs` 收到 `IN_Q_OVERFLOW`——那批事件被内核丢了，
+    /// 丢掉的路径我们永远不知道，除了人重新扫一遍没有别的办法。
+    pub fn mark_rescan_needed(&self, why: &str) {
+        if self.rescan_flagged.swap(true, Ordering::Relaxed) {
+            return; // 只报一次，避免溢出时刷屏
         }
+        let marker = self.rescan_marker();
+        if let Some(p) = marker.as_deref() {
+            // 写标记不校验结果：写不进去也只影响「重启时还记不记得这件事」
+            let _ = std::fs::write(
+                p,
+                format!(
+                    "{why}\n时间：{}\n处理：停服后删掉快照文件（或按文档用 --rescan）再启动\n",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ),
+            );
+        }
+        eprintln!("[sfsd] 索引可能不完整：{why}");
+        eprintln!(
+            "[sfsd] 程序不会自己去重扫（全盘重扫只能人工触发）。人工处理：{}",
+            match marker {
+                Some(p) => format!(
+                    "停服后删除 {} 并重启，或执行 `sfsd --rescan`（会重扫全盘）",
+                    p.display()
+                ),
+                None => "未配置快照文件，重启即全量重扫".to_string(),
+            }
+        );
     }
 
-    /// 取走重建请求（有则清位）。后台线程用。
-    pub fn take_rebuild_request(&self) -> bool {
-        self.rebuild_pending.swap(false, Ordering::Relaxed)
+    /// 「需要人工重扫」标记文件：与快照同目录（无快照时退回 WAL 旁）。
+    fn rescan_marker(&self) -> Option<PathBuf> {
+        let base = self
+            .persist
+            .snapshot
+            .as_ref()
+            .or(self.persist.wal.as_ref())?;
+        Some(base.with_extension("needs-rescan"))
     }
 
-    pub fn is_rebuilding(&self) -> bool {
-        self.rebuilding.load(Ordering::Relaxed)
-    }
-
-    /// 后台线程执行一次全量重建：期间置 `rebuilding`，监听线程据此暂停对账。
+    /// 运维手动入口：全量重建。**没有任何自动调用点**，只能由人或外部工具调。
+    #[allow(dead_code)]
     pub fn rebuild_blocking(&self) -> Option<f64> {
-        self.rebuilding.store(true, Ordering::Relaxed);
         let roots = self.roots_snapshot();
         let st = self.rebuild_all(&roots);
-        self.rebuilding.store(false, Ordering::Relaxed);
         self.touch_write();
         Some(st.elapsed_ms)
     }
@@ -1161,6 +1263,11 @@ impl Service {
         self.compact(false)
     }
 
+    /// 全盘重扫：把所有根从头建一个新的引擎（1M 约 14.6s）。
+    ///
+    /// **唯一的合法调用点是人**：`sfsd --rescan` 走的是"删快照 + 冷启动"，不经过这里；
+    /// 这里只留给运维工具/测试（`#[allow(dead_code)]` 的 `rebuild_blocking` 包装）。
+    /// 事件丢失、队列溢出、挂载恢复都**不**调它——挂载恢复走 `adopt_root`，只扫一个根。
     pub fn rebuild_all(&self, roots: &[String]) -> ReconcileStats {
         let begin = std::time::Instant::now();
         let mut st = ReconcileStats::default();
