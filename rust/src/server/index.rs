@@ -558,14 +558,17 @@ impl Service {
             };
         }
         let key = SearchCache::key(keywords, sort_by, sort_order);
-        let cached = match self.cache.get(&key) {
-            Some(c) => c,
-            None => {
-                let (d, f) = self.collect(keywords, sort_by, sort_order);
-                self.cache.put(key, d, f)
-            }
-        };
-        let (total, page) = paginate(&cached.dirs, &cached.files, file_type, offset, limit);
+        if let Some(c) = self.cache.get(&key) {
+            let (total, page) = paginate(&c.dirs, &c.files, file_type, offset, limit);
+            return SearchPage { ids: page, total };
+        }
+        // 未命中：**先取代际号**（必须在读索引之前），算完再尝试回填。号在算的过程中
+        // 变了说明索引被改过，`put` 会把这份结果丢掉——否则「计算 < 清空 < 回填」的
+        // 交错会让旧结果活满整个 TTL（见 cache.rs 的 `gen` 注释）。
+        let gen = self.cache.generation();
+        let (d, f) = self.collect(keywords, sort_by, sort_order);
+        let (total, page) = paginate(&d, &f, file_type, offset, limit);
+        self.cache.put(key, d, f, gen);
         SearchPage { ids: page, total }
     }
 

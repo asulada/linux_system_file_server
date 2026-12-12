@@ -8,6 +8,7 @@
 //! 阶段 1 还没有写路径，`invalidate_ids` 先给阶段 2 的 watcher 备着。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,10 @@ struct Inner {
 pub struct SearchCache {
     ttl: Duration,
     inner: Mutex<Inner>,
+    /// 失效代际号：每次 `clear_all`/`invalidate_*` 自增。查询在**读索引之前**取号，
+    /// 回填时比对——号变了说明「算的过程中索引变过」，这条结果直接丢掉，不进缓存。
+    /// 不做这一步的后果：`计算 < 清空 < 回填` 的交错会让旧结果活满整个 TTL（实测 300s）。
+    gen: AtomicU64,
 }
 
 impl SearchCache {
@@ -39,7 +44,14 @@ impl SearchCache {
                 by_id: HashMap::new(),
                 last_clean: Instant::now(),
             }),
+            gen: AtomicU64::new(0),
         }
+    }
+
+    /// 当前失效代际号。**必须在读索引之前取**：之后任何一次失效都会让它变，
+    /// `put` 据此丢弃「算到一半索引被改过」的结果。
+    pub fn generation(&self) -> u64 {
+        self.gen.load(Ordering::Relaxed)
     }
 
     /// 与 Go `searchCacheKey` 相同：每个关键词后跟 `|`，再接 `sortBy|sortOrder`。
@@ -65,7 +77,18 @@ impl SearchCache {
         }
     }
 
-    pub fn put(&self, key: String, dirs: Vec<u32>, files: Vec<u32>) -> Arc<Cached> {
+    pub fn put(
+        &self,
+        key: String,
+        dirs: Vec<u32>,
+        files: Vec<u32>,
+        gen: u64,
+    ) -> Option<Arc<Cached>> {
+        // 代际号变了：这份结果是在「索引已经被改过」之前算的，丢掉不入缓存。
+        // 注意比较放在拿锁之前——失效路径是先自增 gen 再拿锁，所以这里看到的值只会更旧。
+        if self.gen.load(Ordering::Relaxed) != gen {
+            return None;
+        }
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -96,11 +119,13 @@ impl SearchCache {
             g.by_id.entry(id).or_default().insert(key.clone());
         }
         g.map.insert(key, Arc::clone(&cached));
-        cached
+        Some(cached)
     }
 
     /// 写路径：删掉包含这些 id 的所有缓存项（对齐 Go 的 `InvalidateByIDs`）。
     pub fn invalidate_ids(&self, ids: &[u32]) {
+        // 先换代再清：正在算的查询看到旧号，回填时会被丢弃
+        self.gen.fetch_add(1, Ordering::Relaxed);
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -117,6 +142,8 @@ impl SearchCache {
     }
 
     pub fn clear_all(&self) {
+        // 先换代再清：正在算的查询看到旧号，回填时会被丢弃
+        self.gen.fetch_add(1, Ordering::Relaxed);
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -128,6 +155,8 @@ impl SearchCache {
     /// 写路径：新名字会让「它的子串」类关键词的缓存失效（对齐 Go 的
     /// `InvalidateByNewFile`）。key 形如 `kw1|kw2|sortBy|sortOrder`。
     pub fn invalidate_by_new_file(&self, name: &str) {
+        // 先换代再清：正在算的查询看到旧号，回填时会被丢弃
+        self.gen.fetch_add(1, Ordering::Relaxed);
         let name = name.to_lowercase();
         let mut g = match self.inner.lock() {
             Ok(g) => g,
