@@ -541,11 +541,7 @@ impl NgramIndex {
         self.keys = keys;
         self.ent = ent;
         self.flat = post;
-        self.keys = keys;
-        self.ent = ent;
-        self.flat = post;
         self.pack_flat();
-        self.base_ids = self.base_ids_from_ent();
         self.delta_ids = 0;
         self.delta.clear();
         self.delta.shrink_to(0);

@@ -153,6 +153,10 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
     let mut buf = vec![0u8; 64 * 1024];
     // cookie → (旧全路径, 时刻)。MOVED_FROM 后 100ms 内配不到 MOVED_TO 就是「搬出监控区」
     let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new();
+    // 新挂上监听的目录：`event_upsert` 建节点时扫过一遍，但「建目录 → 我们的 watch 生效」
+    // 之间写进去的文件收不到事件（解压、rsync 落整棵树时是常态）。这批目录在事件处理完
+    // 之后补对账一次，把窗口期内漏掉的条目补上。
+    let mut recheck_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         let n = unsafe {
@@ -228,8 +232,10 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                             // 旧路径没在索引里（比如搬之前就没索引到）：按新节点补
                             if !svc.event_rename(&old, &full) {
                                 if isdir {
+                                    recheck_dirs.insert(full.clone());
                                     ws.add(&full);
                                     for d in svc.event_upsert(&full) {
+                                        recheck_dirs.insert(d.clone());
                                         ws.add(&d);
                                     }
                                 } else {
@@ -240,8 +246,10 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                         None => {
                             // 从监控区外搬进来：当新节点处理（目录还要补扫子树）
                             if isdir {
+                                recheck_dirs.insert(full.clone());
                                 ws.add(&full);
                                 for d in svc.event_upsert(&full) {
+                                    recheck_dirs.insert(d.clone());
                                     ws.add(&d);
                                 }
                             } else {
@@ -257,8 +265,10 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                 }
                 if ev.mask & libc::IN_CREATE != 0 {
                     if isdir {
+                        recheck_dirs.insert(full.clone());
                         ws.add(&full);
                         for d in svc.event_upsert(&full) {
+                            recheck_dirs.insert(d.clone());
                             ws.add(&d);
                         }
                     } else {
@@ -279,6 +289,19 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
         // 的批边界是「事件批」而不是 32KB，所以 churn 再高也不会攒到下一轮才丢。
         if n > 0 {
             svc.flush_wal();
+        // 新监听的目录补一次对账：把「watch 生效前写进去的文件」补进索引。
+        // 逐目录调用（每次自己放锁），所以即便一次解压出几百个目录，也不会攥着一把锁扫全程。
+        if !recheck_dirs.is_empty() {
+            let dirs: Vec<String> = recheck_dirs.drain().collect();
+            let mut added = 0usize;
+            for d in &dirs {
+                let st = svc.reconcile(std::slice::from_ref(d));
+                added += st.added;
+            }
+            if added > 0 {
+                eprintln!("[sfsd] 新目录补扫：{} 个目录、补进 {added} 项", dirs.len());
+            }
+        }
         }
 
         // 100ms 还没配上 MOVED_TO 的 MOVED_FROM：判为「搬出监控区」，按 moved_out 删掉

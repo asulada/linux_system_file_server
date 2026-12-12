@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -81,6 +81,8 @@ pub struct Service {
     /// 索引可能需要人工重扫（事件丢失）：已落标记文件并在日志里报过一次。
     /// **硬规定：程序自己不做全盘重扫**，这里只负责把「重扫」这件事交给人。
     pub rescan_flagged: std::sync::atomic::AtomicBool,
+    /// 正在分批插/删的线程数：大于 0 时**禁止墓碑回收**（回收会重排 id，批间持有的 id 就废了）
+    pub walking: AtomicUsize,
     /// 持久化配置（快照 + WAL），定时线程靠它判断要不要 checkpoint
     pub persist: Persist,
     /// 根的挂载状态与「是不是同一块盘」：巡检线程（`mod.rs`）与事件线程
@@ -162,7 +164,26 @@ impl Service {
         cache_ttl: std::time::Duration,
         persist: &Persist,
     ) -> io::Result<Self> {
-        if let Some(p) = persist.snapshot.as_deref() {
+        // 「上次运行内核丢了事件」的标记（`mark_rescan_needed` 落的）：重启就是文档写给
+        // 人的处理动作。有标记就不看快照，直接冷启动全量扫盘，扫完把标记删掉——
+        // 否则带着一份「已知可能不一致」的快照继续跑，等于把人工处理的机会也丢了。
+        let forced_rescan = match persist.snapshot.as_deref() {
+            Some(p) => {
+                let marker = p.with_extension("needs-rescan");
+                if marker.exists() {
+                    eprintln!(
+                        "[sfsd] 发现重扫标记 {}：本次启动不加载快照，全量扫盘",
+                        marker.display()
+                    );
+                    let _ = std::fs::remove_file(&marker);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if let Some(p) = persist.snapshot.as_deref().filter(|_| !forced_rescan) {
             let t0 = std::time::Instant::now();
             match crate::persist::snapshot::load(p, roots) {
                 Ok(mut engine) => {
@@ -254,7 +275,7 @@ impl Service {
                         n as f64 / 1048576.0,
                         t0.elapsed().as_millis()
                     );
-                    if let Some(w) = e.wal.as_mut() {
+                    if let Some(mut w) = e.wal_lock() {
                         if let Err(err) = w.truncate() {
                             eprintln!("[sfsd] WAL 清空失败: {err}");
                         }
@@ -298,21 +319,20 @@ impl Service {
         let n = crate::persist::snapshot::write(&snap, path)?;
         let write_ms = t_write.elapsed().as_millis();
         drop(snap);
-        {
-            let mut e = self.engine.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(w) = e.wal.as_mut() {
-                let now = w.bytes();
-                // 快照只覆盖到 `wal_offset`；之后追加的记录（拷贝/写盘期间的新变更）
-                // 必须先于清空判断，直接 truncate 会把它们丢掉。
-                if now > wal_offset {
-                    if let Err(err) = w.discard_prefix(wal_offset) {
-                        eprintln!(
-                            "[sfsd] WAL 前缀回收失败（下次启动会多重放 {wal_offset}B，结果不变）: {err}"
-                        );
-                    }
-                } else if let Err(err) = w.truncate() {
-                    eprintln!("[sfsd] WAL 清空失败（下次启动会重放旧记录，结果不变）: {err}");
+        // 只锁 WAL，不锁引擎：截断/回收是纯 IO，引擎写锁此刻该放给查询
+        if let Some(wh) = self.wal_handle() {
+            let mut w = wh.lock().unwrap_or_else(|p| p.into_inner());
+            let now = w.bytes();
+            // 快照只覆盖到 `wal_offset`；之后追加的记录（拷贝/写盘期间的新变更）
+            // 必须先于清空判断，直接 truncate 会把它们丢掉。
+            if now > wal_offset {
+                if let Err(err) = w.discard_prefix(wal_offset) {
+                    eprintln!(
+                        "[sfsd] WAL 前缀回收失败（下次启动会多重放 {wal_offset}B，结果不变）: {err}"
+                    );
                 }
+            } else if let Err(err) = w.truncate() {
+                eprintln!("[sfsd] WAL 清空失败（下次启动会重放旧记录，结果不变）: {err}");
             }
         }
         // 新基线已经包含全部节点，旧增量段必须扔掉，否则会被重复重放（幂等，但白读）
@@ -408,6 +428,7 @@ impl Service {
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
             rescan_flagged: std::sync::atomic::AtomicBool::new(false),
+            walking: AtomicUsize::new(0),
             persist: Persist::default(),
             mount: Mutex::new(super::mount::MountTracker::new(None)),
             watch_resync: Mutex::new(Vec::new()),
@@ -574,6 +595,9 @@ impl Service {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
+        // 整棵子树消失（`rm -rf` 大目录、目录被删）不在这里当场删：删除要 O(子树)，
+        // 会把写锁攥住整段时间。先记下来，等这一批对账的锁放掉后按批删（`remove_subtree_batched`）。
+        let mut deferred_removals: Vec<u32> = Vec::new();
         for d in dirs {
             let p = tree::clean_path(d);
             let dir_id = match tree::resolve(&e, &p) {
@@ -668,7 +692,7 @@ impl Service {
                 Err(_) => {
                     // 目录已经消失（或无权读）：整棵当删除
                     self.record_removal(&e, dir_id, reason_for(&p));
-                    e.remove_subtree(dir_id);
+                    deferred_removals.push(dir_id);
                     st.removed += 1;
                     st.changed += 1;
                     continue;
@@ -694,7 +718,7 @@ impl Service {
             for id in stale {
                 let full = Service::path_of(&e, id);
                 self.record_removal(&e, id, reason_for(&full));
-                e.remove_subtree(id);
+                deferred_removals.push(id);
                 st.removed += 1;
                 st.changed += 1;
             }
@@ -708,11 +732,18 @@ impl Service {
 
         if st.changed > 0 {
             e.rebuild_sort_arrays();
-            drop(e);
             // 任何结构/属性变化都会让缓存的 id 列表过期：直接清空最省事（重建很便宜）
             self.cache.clear_all();
             self.sort_dirty
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(e);
+        // 锁放掉之后再删整棵子树：每个删除内部按 `WALK_BATCH` 个节点一批放锁，
+        // 所以 `rm -rf` 一个 10 万节点的目录最多让查询等一批（2–4ms），而不是全程。
+        if !deferred_removals.is_empty() {
+            for id in deferred_removals {
+                self.remove_subtree_batched(id);
+            }
         }
         st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
         st
@@ -780,14 +811,30 @@ impl Service {
         let id = e.insert(&name, parent, size, mtime, is_dir);
         let mut dirs = Vec::new();
         if is_dir {
-            dirs.push(p.clone());
-            let _ = walk_insert_out(&mut e, Path::new(&p), id, &self.exclude, &mut dirs);
-            e.roll_subtree_sizes(id);
-            let bytes = e.store.size[id as usize] as i64;
-            if bytes > 0 {
-                e.ancestors_add(id, bytes);
+            // 子树可能很大（解压、rsync 落整个目录）：插入按批放锁，见 `insert_subtree_batched`。
+            drop(e);
+            let nested = self.insert_subtree_batched(&p);
+            let mut e = match self.engine.write() {
+                Ok(e) => e,
+                Err(x) => x.into_inner(),
+            };
+            // 重新按路径取 id：批间可能被别的线程重排过（`walking` 只挡回收，不挡插入）
+            if let Some(id) = tree::resolve(&e, &p) {
+                e.roll_subtree_sizes(id);
+                let bytes = e.store.size[id as usize] as i64;
+                if bytes > 0 {
+                    e.ancestors_add(id, bytes);
+                }
             }
-        } else if size > 0 {
+            drop(e);
+            dirs.push(p.clone());
+            dirs.extend(nested);
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.invalidate_by_new_file(&name);
+            return dirs;
+        }
+        if size > 0 {
             e.ancestors_add(id, size as i64);
         }
         drop(e);
@@ -814,13 +861,9 @@ impl Service {
         }
         // 删除历史要在摘链接之前记（`path_of` 走父指针，删完就拼不出来了）
         self.record_removal(&e, id, reason);
-        let n = e.remove_subtree(id);
         drop(e);
-        if n > 0 {
-            self.sort_dirty
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.cache.clear_all();
-        }
+        // 子树删除按批放锁（`rm -rf` 大目录时查询不再停 1.4 秒）
+        let n = self.remove_subtree_batched(id);
         n > 0
     }
 
@@ -906,18 +949,23 @@ impl Service {
             st.changed = r.changed;
         } else {
             // 第一次接入这个根：建根节点（与 `build()` 同形状，id 0 是虚拟根 "/"），
-            // 再按增量插入的方式走一遍——这样每插一个就带倒排，不用重建整个引擎
-            let mut new_dirs: Vec<String> = Vec::new();
+            // 再按增量插入的方式走一遍——这样每插一个就带倒排，不用重建整个引擎。
+            // 子树插入按批放锁（`insert_subtree_batched`），所以根节点先单独建好。
             {
                 let mut e = match self.engine.write() {
                     Ok(e) => e,
                     Err(po) => po.into_inner(),
                 };
                 self.touch_write();
-                let root_id = e.push_node(root, 0, 0, 0, true);
-                if walk_insert_out(&mut e, Path::new(root), root_id, &self.exclude, &mut new_dirs)
-                    .is_ok()
-                {
+                e.push_node(root, 0, 0, 0, true);
+            }
+            let new_dirs = self.insert_subtree_batched(root);
+            {
+                let mut e = match self.engine.write() {
+                    Ok(e) => e,
+                    Err(po) => po.into_inner(),
+                };
+                if let Some(root_id) = tree::resolve(&e, root) {
                     e.roll_subtree_sizes(root_id);
                 }
             }
@@ -959,14 +1007,67 @@ impl Service {
             kids.push(c);
             c = e.store.next_sibling[c as usize];
         }
-        let n: usize = kids.into_iter().map(|k| e.remove_subtree(k)).sum();
         drop(e);
+        // 子树按批删（每 `WALK_BATCH` 个节点放一次写锁）：去掉根的子节点不会一次停 1.4 秒
+        let n: usize = kids.into_iter().map(|k| self.remove_subtree_batched(k)).sum();
         if n > 0 {
             self.sort_dirty
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.cache.clear_all();
         }
         n
+    }
+
+    /// 删整棵子树，**每 `WALK_BATCH` 个节点放一次写锁**（`rm -rf` 大目录时查询不再是"停 1.4 秒"）。
+    ///
+    /// 与 `Engine::remove_subtree` 的语义完全一致：逐节点打墓碑、跳过已删、
+    /// 整棵子树只写一条 delete 记录、字节数从祖先扣一次。差别只是锁的粒度。
+    /// 批间缓存的是 id，靠 `walking` 挡住墓碑回收（回收会重排 id）。
+    pub fn remove_subtree_batched(&self, id: u32) -> usize {
+        let (root_alive, root_stable, live) = {
+            let e = match self.engine.read() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            (
+                e.store.alive.get(id as usize).copied().unwrap_or(false),
+                e.store.stable_of(id),
+                e.store.live(),
+            )
+        };
+        if !root_alive || live == 0 {
+            return 0;
+        }
+        let mut stack = vec![id];
+        let mut total = 0usize;
+        let mut bytes = 0i64;
+        self.walking.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let mut e = match self.engine.write() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            // 块内关日志：整棵子树只要一条 delete，逐节点记会写出十万条
+            e.suspend_log();
+            let (n, b) = e.remove_subtree_chunk(&mut stack, WALK_BATCH);
+            e.resume_log();
+            total += n;
+            bytes += b;
+            if stack.is_empty() {
+                // 收尾也在这把锁里：祖先字节扣减 + 一条 delete 记录
+                e.finish_remove_subtree(id, root_stable, root_alive, bytes);
+                break;
+            }
+            drop(e);
+            self.touch_write();
+        }
+        self.walking.fetch_sub(1, Ordering::Relaxed);
+        if total > 0 {
+            self.sort_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cache.clear_all();
+        }
+        total
     }
 
     /// 只重扫**一个**根，把节点接回已有的根节点下（对齐 Go 的 `scanAndWatchRoot`）。
@@ -978,17 +1079,24 @@ impl Service {
         let p = tree::clean_path(root);
         let mut st = ReconcileStats::default();
         {
+            // 根不在索引里就什么都不用扫（对账的上游已经处理过“还没接入”的情况）
+            let e = match self.engine.read() {
+                Ok(e) => e,
+                Err(x) => x.into_inner(),
+            };
+            if tree::resolve(&e, &p).is_none() {
+                return st;
+            }
+        }
+        // 子树插入按批放锁：一个大根（100 万节点）最坏也只是每批 2–4ms 的停顿
+        self.touch_write();
+        let new_dirs = self.insert_subtree_batched(&p);
+        {
             let mut e = match self.engine.write() {
                 Ok(e) => e,
                 Err(x) => x.into_inner(),
             };
-            let Some(id) = tree::resolve(&e, &p) else {
-                return st;
-            };
-            let mut new_dirs = Vec::new();
-            let ok = walk_insert_out(&mut e, Path::new(&p), id, &self.exclude, &mut new_dirs)
-                .is_ok();
-            if ok {
+            if let Some(id) = tree::resolve(&e, &p) {
                 e.roll_subtree_sizes(id);
                 let bytes = e.store.size[id as usize] as i64;
                 if bytes > 0 {
@@ -1021,35 +1129,57 @@ impl Service {
         }
     }
 
+    /// 拿 WAL 句柄：只取一次 `engine` **读锁**克隆 `Arc`，不参与写锁排队。
+    fn wal_handle(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::persist::wal::Wal>>> {
+        match self.engine.read() {
+            Ok(e) => e.wal_handle(),
+            Err(p) => p.into_inner().wal_handle(),
+        }
+    }
+
     /// 把 WAL 缓冲区里攒的记录落盘。调用时机 = 一次写 burst 结束：
     /// 监听线程每读完一批 inotify 事件调一次，把「一批变更」合并成一次 `write_all`。
     /// 失败只打日志，不回滚——checkpoint 时还会再写一遍整份索引。
+    ///
+    /// **不占 `engine` 写锁**：写锁可能在 28ms 的子树插入里，落盘没必要排在它后面；
+    /// 锁的是 WAL 自己的 Mutex（见 `Engine.wal` 的说明）。
     pub fn flush_wal(&self) {
-        let mut e = match self.engine.write() {
+        let Some(h) = self.wal_handle() else { return };
+        let mut w = match h.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if let Err(err) = e.flush_wal() {
+        if !w.pending() {
+            return;
+        }
+        if let Err(err) = w.flush() {
             eprintln!("[sfsd] WAL 落盘失败（checkpoint 时会整体重写）：{err}");
         }
     }
 
-    /// 缓冲里有未落盘的记录？用读锁看一眼就走，给 100ms 定时线程省一次写锁。
+    /// 缓冲里有未落盘的记录？同样只碰 WAL 自己的锁。
     pub fn wal_pending(&self) -> bool {
-        let e = match self.engine.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let Some(h) = self.wal_handle() else { return false };
+        let pending = match h.lock() {
+            Ok(g) => g.pending(),
+            Err(p) => p.into_inner().pending(),
         };
-        e.wal_pending()
+        pending
     }
 
     /// 定时落盘：`flush` + `fdatasync`，对齐 Go 的 100ms ticker（`main/file_save.go:735`）。
     pub fn flush_wal_sync(&self) {
-        let mut e = match self.engine.write() {
+        let Some(h) = self.wal_handle() else { return };
+        let mut w = match h.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if let Err(err) = e.flush_wal_sync() {
+        if !w.pending() {
+            return;
+        }
+        if let Err(err) = w.flush_sync() {
             eprintln!("[sfsd] WAL 定时落盘失败（checkpoint 时会整体重写）：{err}");
         }
     }
@@ -1186,7 +1316,7 @@ impl Service {
             let _ = std::fs::write(
                 p,
                 format!(
-                    "{why}\n时间：{}\n处理：停服后删掉快照文件（或按文档用 --rescan）再启动\n",
+                    "{why}\n时间：{}\n处理：重启即全量扫盘（本次启动会跳过快照），或 `sfsd --rescan`\n",
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -1199,7 +1329,7 @@ impl Service {
             "[sfsd] 程序不会自己去重扫（全盘重扫只能人工触发）。人工处理：{}",
             match marker {
                 Some(p) => format!(
-                    "停服后删除 {} 并重启，或执行 `sfsd --rescan`（会重扫全盘）",
+                    "重启即可（有标记时启动直接跳过 {} 做全量扫盘），或执行 `sfsd --rescan`",
                     p.display()
                 ),
                 None => "未配置快照文件，重启即全量重扫".to_string(),
@@ -1237,6 +1367,11 @@ impl Service {
     pub fn recycle_tombstones(&self) -> Option<(usize, usize)> {
         let (live, dead) = self.size_counts();
         if dead == 0 {
+            return None;
+        }
+        // 有线程正在分批插/删（`insert_subtree_batched` / `remove_subtree_batched`），
+        // 它们的批间缓存着 id；回收会重排 id 把这些缓存变成野指针，所以让它先跑完。
+        if self.walking.load(Ordering::Relaxed) != 0 {
             return None;
         }
         let dead_ratio = if live == 0 {
@@ -1304,7 +1439,7 @@ impl Service {
                             n as f64 / 1048576.0,
                             t0.elapsed().as_millis()
                         );
-                        if let Some(w) = e.wal.as_mut() {
+                        if let Some(mut w) = e.wal_lock() {
                             let _ = w.truncate();
                         }
                     }
@@ -1422,6 +1557,152 @@ fn paginate(dirs: &[u32], files: &[u32], file_type: u8, offset: usize, limit: us
         }
     }
     (total, page)
+}
+
+/// 一批插入/删除多少个节点后放一次写锁。
+///
+/// 2000 是折中：一批在 1M 语料上约 2–4ms（`stat` 已经在锁外做完），查询最多等这么久
+/// 就能插队；再小的话锁切换本身（重新排队、缓存失效）会变成新的开销。
+pub(crate) const WALK_BATCH: usize = 2000;
+
+/// 扁平化后的一个待插入条目（`insert_subtree_batched` 用）。
+struct NewEntry {
+    name: String,
+    /// 父目录的**绝对路径**：批间靠它重解析父 id，这样即使 id 重排也不会错位
+    parent: String,
+    abs: String,
+    size: u64,
+    mtime: i64,
+    is_dir: bool,
+}
+
+/// 读一个目录、按名字排序、剔掉排除后缀。**不碰索引**，所以可以在锁外调用。
+fn list_sorted(dir: &Path, exclude: &[String]) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ents: Vec<(Vec<u8>, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if exclude.iter().any(|s| name.ends_with(s.as_str())) {
+                return None;
+            }
+            Some((name.as_bytes().to_vec(), name, ent.path()))
+        })
+        .collect();
+    ents.sort_by(|a, b| a.0.cmp(&b.0));
+    ents.into_iter().map(|(_, n, p)| (n, p)).collect()
+}
+
+impl Service {
+    /// 锁外把 `root` 的整棵子树读成扁平列表（DFS 先序，与 `walk_insert_out` 的插入顺序一致）。
+    fn scan_tree_flat(&self, root: &str) -> Vec<NewEntry> {
+        struct Frame {
+            dir: PathBuf,
+            kids: Vec<(String, PathBuf)>,
+            idx: usize,
+        }
+        let mut flat: Vec<NewEntry> = Vec::new();
+        let mut frames: Vec<Frame> = vec![Frame {
+            dir: PathBuf::from(root),
+            kids: list_sorted(Path::new(root), &self.exclude),
+            idx: 0,
+        }];
+        loop {
+            // 先算出「这一步做什么」再动 `frames`：`last_mut` 的借用不能跨到 `pop`
+            let step = match frames.last_mut() {
+                None => None,
+                Some(f) => {
+                    if f.idx >= f.kids.len() {
+                        Some(None)
+                    } else {
+                        let (name, path) = f.kids[f.idx].clone();
+                        f.idx += 1;
+                        Some(Some((name, path, f.dir.clone())))
+                    }
+                }
+            };
+            let (name, path, parent_dir) = match step {
+                None => break,
+                Some(None) => {
+                    frames.pop();
+                    continue;
+                }
+                Some(Some(t)) => t,
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let is_dir = meta.is_dir();
+            flat.push(NewEntry {
+                name,
+                parent: parent_dir.to_string_lossy().into_owned(),
+                abs: path.to_string_lossy().into_owned(),
+                size: if is_dir { 0 } else { meta.len() },
+                mtime,
+                is_dir,
+            });
+            if is_dir {
+                frames.push(Frame {
+                    kids: list_sorted(&path, &self.exclude),
+                    dir: path,
+                    idx: 0,
+                });
+            }
+        }
+        flat
+    }
+
+    /// 把磁盘上有、索引里还没有的条目插进索引，**每 `WALK_BATCH` 个节点放一次写锁**。
+    ///
+    /// 与 `walk_insert_out` 的差别只有两点：① 目录读取与 `stat` 全在锁外做完；
+    /// ② 每 2000 个节点丢一次锁让查询插队。插入顺序完全一致（DFS 先序、同层按名字），
+    /// 父节点按「父路径 → id」在**本批的锁内**解析，所以批间有别的写入也不会错位。
+    ///
+    /// 返回这次新插进来的目录（调用方要给它们挂 inotify）。
+    fn insert_subtree_batched(&self, root: &str) -> Vec<String> {
+        let flat = self.scan_tree_flat(root);
+        if flat.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        self.walking.fetch_add(1, Ordering::Relaxed);
+        self.touch_write();
+        let mut guard = match self.engine.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut since = 0usize;
+        for ent in &flat {
+            if since >= WALK_BATCH {
+                drop(guard);
+                guard = match self.engine.write() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                since = 0;
+            }
+            let Some(parent) = tree::resolve(&guard, &ent.parent) else {
+                continue;
+            };
+            guard.insert(&ent.name, parent, ent.size, ent.mtime, ent.is_dir);
+            if ent.is_dir {
+                out.push(ent.abs.clone());
+            }
+            since += 1;
+        }
+        drop(guard);
+        self.walking.fetch_sub(1, Ordering::Relaxed);
+        self.sort_dirty.store(true, Ordering::Relaxed);
+        out
+    }
 }
 
 /// 增量场景专用补扫：和 `walk` 一样按字典序插入，但走 **`Engine::insert`**

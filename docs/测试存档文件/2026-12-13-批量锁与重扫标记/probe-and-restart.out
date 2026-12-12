@@ -1,0 +1,10 @@
+N=4913 err=429 p50=2.8 p95=89.8 p99=97.5 max=99.0
+---
+srv5.log:[sfsd] 发现重扫标记 /opt/sfs-run/soak/idx.needs-rescan：本次启动不加载快照，全量扫盘
+srv5.log:[sfsd] 快照已写 /opt/sfs-run/soak/idx.snapshot（30.8MB），117ms（WAL 清空）
+srv5.log:[sfsd] 索引就绪：202094 节点、1 个根目录、耗时 1.76s、约 16MB
+srv5.log:[sfsd] inotify 就绪：监听 2085 个目录
+srv2.log:[sfsd] 索引就绪：222295 节点、1 个根目录、耗时 1.79s、约 16MB
+srv2.log:[sfsd] inotify 就绪：监听 2286 个目录
+srv2.log:[sfsd] 索引可能不完整：inotify 队列溢出，事件已丢弃
+srv2.log:[sfsd] 程序不会自己去重扫（全盘重扫只能人工触发）。人工处理：未配置快照文件，重启即全量重扫

@@ -14,6 +14,7 @@
 //! 反复触发，munmap 又要做 TLB shootdown。
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::ngram::{gram_hash, intersect_sorted, GramScratch, NgramIndex};
 use crate::node::{NodeStore, NO_NODE};
@@ -168,7 +169,12 @@ pub struct Engine {
     /// 目录累计大小是否已经卷算过（`finish_build` 幂等用）
     pub sizes_rolled: bool,
     /// 变更日志（`persist::wal`）；`None` = 不落盘（单机 bench、只读副本）。
-    pub wal: Option<crate::persist::wal::Wal>,
+    ///
+    /// 放在**自己的 `Arc<Mutex<_>>` 里而不是裸结构体**：落盘（`flush`/`flush_sync`）
+    /// 只碰 WAL 的文件缓冲、不动索引，让它们去拿 `engine` 写锁等于把一个几十微秒的
+    /// `write_all` 摊到所有查询和插入头上。现在 `Service::flush_wal` 只需读锁克隆
+    /// 这个 `Arc`（或直接用缓存的句柄），真正的锁是 WAL 自己的。
+    pub wal: Option<Arc<Mutex<crate::persist::wal::Wal>>>,
     /// 重放/建库期间关日志：否则会把「加载」当成「变更」，日志自我繁殖
     /// （对应 Go 的 `dirtyEnabled` / `replaying` 两个开关）。
     log_suspended: bool,
@@ -335,18 +341,33 @@ impl Engine {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        self.wal = Some(crate::persist::wal::Wal::open_with(path, buf_cap)?);
+        self.wal = Some(Arc::new(Mutex::new(crate::persist::wal::Wal::open_with(
+            path, buf_cap,
+        )?)));
         Ok(())
+    }
+
+    /// 取 WAL 的锁。中毒（别的线程在持锁期间 panic）也照用里面的数据：
+    /// 日志丢了等于丢变更，不能因为一次 panic 就再也不落盘。
+    pub(crate) fn wal_lock(&self) -> Option<MutexGuard<'_, crate::persist::wal::Wal>> {
+        self.wal
+            .as_ref()
+            .map(|w| w.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// WAL 句柄的克隆（给 `Service` 缓存，避免每次落盘都抢一次 `engine` 读锁）。
+    pub fn wal_handle(&self) -> Option<Arc<Mutex<crate::persist::wal::Wal>>> {
+        self.wal.clone()
     }
 
     /// 当前日志字节数（定时 checkpoint 的判据）。
     pub fn wal_bytes(&self) -> u64 {
-        self.wal.as_ref().map(|w| w.bytes()).unwrap_or(0)
+        self.wal_lock().map(|w| w.bytes()).unwrap_or(0)
     }
 
     /// 日志是否只有文件头（没东西可封存）。
     pub fn wal_is_empty(&self) -> bool {
-        self.wal.as_ref().map(|w| w.is_empty()).unwrap_or(true)
+        self.wal_lock().map(|w| w.is_empty()).unwrap_or(true)
     }
 
     /// 把 WAL 的攒批缓冲落到文件。
@@ -355,21 +376,21 @@ impl Engine {
     /// 一个 500ms 防抖窗口里可能有上百个文件变更，攒成一次 `write_all` 落盘，
     /// 既有 Go 的批写效果，又不会像 32KB 缓冲那样在 kill -9 时丢掉「一整批零散改动」。
     pub fn flush_wal(&mut self) -> std::io::Result<()> {
-        match self.wal.as_mut() {
-            Some(w) => w.flush(),
+        match self.wal_lock() {
+            Some(mut w) => w.flush(),
             None => Ok(()),
         }
     }
 
     /// WAL 缓冲里有没落盘的记录（给 100ms 定时线程用，不拿任何锁）。
     pub fn wal_pending(&self) -> bool {
-        self.wal.as_ref().map(|w| w.pending()).unwrap_or(false)
+        self.wal_lock().map(|w| w.pending()).unwrap_or(false)
     }
 
     /// 落盘并 `fdatasync`，对齐 Go 的 100ms ticker。
     pub fn flush_wal_sync(&mut self) -> std::io::Result<()> {
-        match self.wal.as_mut() {
-            Some(w) => w.flush_sync(),
+        match self.wal_lock() {
+            Some(mut w) => w.flush_sync(),
             None => Ok(()),
         }
     }
@@ -382,8 +403,8 @@ impl Engine {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match self.wal.as_mut() {
-            Some(w) => w.seal(target).map(|_| true),
+        match self.wal_lock() {
+            Some(mut w) => w.seal(target).map(|_| true),
             None => Ok(false),
         }
     }
@@ -405,7 +426,7 @@ impl Engine {
         let parent = self.store.parent[id as usize];
         let parent_stable = if parent == NO_NODE { 0 } else { self.store.stable_of(parent) };
         let stable = self.store.stable_of(id);
-        if let Some(w) = self.wal.as_mut() {
+        if let Some(mut w) = self.wal_lock() {
             // 日志写失败不阻断业务：内存索引已经生效，最坏丢这一段重放
             let _ = w.append_upsert(stable, parent_stable, name, size, mtime, is_dir);
         }
@@ -415,7 +436,7 @@ impl Engine {
         if self.log_suspended || self.wal.is_none() {
             return;
         }
-        if let Some(w) = self.wal.as_mut() {
+        if let Some(mut w) = self.wal_lock() {
             let _ = w.append_delete(stable);
         }
     }
@@ -783,6 +804,45 @@ impl Engine {
             self.log_delete(root_stable);
         }
         n
+    }
+
+    /// 分批删除的一「块」：从 `stack` 弹出最多 `budget` 个节点删掉，子节点压回 `stack`。
+    /// 返回 (删掉的节点数, 这一块里文件的字节数)。
+    ///
+    /// 语义与 `remove_subtree` 的单块一致（逐个打墓碑、跳过已删），差别只有
+    /// **不在这里上卷祖先字节、也不写 delete 记录**——那两件事留给
+    /// `finish_remove_subtree` 在所有块跑完后一次做完，否则删 10 万节点的目录
+    /// 会写出 10 万条日志。
+    pub fn remove_subtree_chunk(&mut self, stack: &mut Vec<u32>, budget: usize) -> (usize, i64) {
+        let mut n = 0usize;
+        let mut bytes = 0i64;
+        while n < budget {
+            let Some(cur) = stack.pop() else { break };
+            if !self.store.alive[cur as usize] {
+                continue;
+            }
+            n += 1;
+            if !self.store.is_dir[cur as usize] {
+                bytes += self.store.size[cur as usize] as i64;
+            }
+            let mut c = self.store.first_child[cur as usize];
+            while c != NO_NODE {
+                stack.push(c);
+                c = self.store.next_sibling[c as usize];
+            }
+            self.remove(cur);
+        }
+        (n, bytes)
+    }
+
+    /// 分批删除的收尾：把子树字节数从祖先扣掉，并为整棵子树写**一条** delete 记录。
+    pub fn finish_remove_subtree(&mut self, root: u32, root_stable: u64, root_alive: bool, bytes: i64) {
+        if bytes != 0 {
+            self.ancestors_add(root, -bytes);
+        }
+        if root_alive {
+            self.log_delete(root_stable);
+        }
     }
 
     /// 一条关键词的候选 id（升序）写入 `out`，返回是否非空。
