@@ -561,6 +561,9 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         delta_ratio: cfg.delta_merge_ratio,
         delta_max: cfg.max_delta_files,
         ngram_compact_min: cfg.ngram_compact_min,
+        wal_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        wal_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        wal_max_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let mut svc = Service::open(
         &ready_roots,
@@ -966,6 +969,14 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
         };
         let out = api::search(&app.svc, &body);
         return write_json(w, &out, keep);
+    }
+
+    // 2.5) 运维指标：GET /filess/stats（索引规模 / 缓存规模 / WAL 落盘耗时）
+    if method == "GET" && path == "/filess/stats" {
+        if !authorized(app, req) {
+            return http::write_unauthorized(w, keep);
+        }
+        return write_json(w, &api::stats(&app.svc), keep);
     }
 
     // 3) 目录查询：list / digest / changed（阶段 2）

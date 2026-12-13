@@ -48,6 +48,23 @@ impl SearchCache {
         }
     }
 
+    /// 缓存规模：(条目数, 估算占用字节)。
+    ///
+    /// 估算口径：每条 `dirs`/`files` 各 4 字节 + `Vec` 头 + `Arc`/`HashMap` 槽位约 96 字节。
+    /// 用来回答「缓存是不是变成了隐性内存上限」——大数据集下最坏情况是
+    /// 「关键词条数 × 命中集大小 × 4 字节」。
+    pub fn stats(&self) -> (usize, usize) {
+        let g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut bytes = 0usize;
+        for (k, v) in g.map.iter() {
+            bytes += k.len() + 96 + (v.dirs.len() + v.files.len()) * 4;
+        }
+        (g.map.len(), bytes)
+    }
+
     /// 当前失效代际号。**必须在读索引之前取**：之后任何一次失效都会让它变，
     /// `put` 据此丢弃「算到一半索引被改过」的结果。
     pub fn generation(&self) -> u64 {

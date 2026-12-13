@@ -112,6 +112,25 @@ pub struct Persist {
     pub ngram_compact_min: u32,
     /// WAL 攒批缓冲字节（配置 `walBufBytes`，默认 32KB）
     pub wal_buf: usize,
+    /// WAL 落盘累计耗时（纳秒）、次数、单次最长（纳秒）——回答「churn 期的 p99 里
+    /// 有多少是等磁盘」，只在 `flush`/`flush_sync` 里累加，读侧无锁。
+    pub wal_ns: std::sync::Arc<AtomicU64>,
+    pub wal_count: std::sync::Arc<AtomicU64>,
+    pub wal_max_ns: std::sync::Arc<AtomicU64>,
+}
+
+/// `/filess/stats` 的指标快照（只读一次，不含锁）。
+pub struct Stats {
+    pub nodes: usize,
+    pub grams: usize,
+    pub cache_entries: usize,
+    pub cache_bytes: usize,
+    pub wal_count: u64,
+    pub wal_ns: u64,
+    pub wal_max_ns: u64,
+    pub wal_pending: bool,
+    pub history_pending: usize,
+    pub invalid: usize,
 }
 
 /// 一次 checkpoint 的结果（只用来打日志）。
@@ -462,7 +481,7 @@ impl Service {
     }
 
     /// 记一条删除历史（调用方已释放/不必持有写锁语义，这里只取需要的字段）。
-    pub fn record_removal(&self, e: &Engine, id: u32, reason: &'static str) {
+    pub fn record_removal(&self, e: &mut Engine, id: u32, reason: &'static str) {
         let h = match self.history() {
             Some(h) => h,
             None => return,
@@ -475,11 +494,14 @@ impl Service {
         };
         let mtime = e.store.mtime[id as usize];
         let is_dir = e.store.is_dir[id as usize];
-        // 目录的 `size` 这里记的是**当前累计值**。Go 侧这个字段取决于事件顺序：
-        // `rm -rf dir` 时子项先被删、每删一个从目录 Size 里扣掉，目录自己删时可能
-        // 已经是 0；如果目录节点先被记进历史则还是累计值（实测同一天两种结果都出现过）。
-        // 两种都对得上其中一半，所以直接记当前值，不做特判。
-        let size = e.store.size[id as usize] as i64;
+        // 目录的 `size` 记「当前累计值 + 已被删掉的子孙字节数」。
+        // 后者是必须补的：`rm -rf dir` 的 inotify 顺序是子先父后，每删一个子项都会把
+        // 目录的 size 扣到 0，等到目录自己被删时直接记当前值就成了 0（Go 用
+        // `noteDirShrink`/`takeDirShrink` 把这笔账补回来，这里对齐它）。
+        let mut size = e.store.size[id as usize] as i64;
+        if is_dir {
+            size += e.take_dir_shrink(id);
+        }
         h.record(Row {
             path,
             name: e.name_of(id).to_string(),
@@ -594,6 +616,48 @@ impl Service {
         };
         // 对账就是写路径：记一笔，回收线程看到「刚有人写过」就不会在这个窗口动手
         self.touch_write();
+
+        // 阶段 1（**不持锁**）：把所有脏目录的 readdir + stat 先全做完。
+        // churn 负载下这一步每个文件一次 stat，是整个对账里最贵的部分；
+        // 拿着写锁做就等于让所有查询陪它等 I/O（2026-12-13 压测：churn 期 p50 66.6ms vs Go 27.9ms）。
+        let mut scans: Vec<(String, Option<Vec<(String, u64, i64, bool)>>)> =
+            Vec::with_capacity(dirs.len());
+        for d in dirs {
+            let p = tree::clean_path(d);
+            let rd = std::fs::read_dir(&p);
+            let mut entries: Vec<(String, u64, i64, bool)> = Vec::new();
+            let mut scanned = false;
+            if let Ok(rd) = rd {
+                scanned = true;
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if self.exclude.iter().any(|s| name.ends_with(s.as_str())) {
+                        continue;
+                    }
+                    let full = if p.ends_with('/') {
+                        format!("{p}{name}")
+                    } else {
+                        format!("{p}/{name}")
+                    };
+                    let meta = match std::fs::metadata(&full) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let is_dir = meta.is_dir();
+                    let size = if is_dir { 0 } else { meta.len() };
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|x| x.as_secs() as i64)
+                        .unwrap_or(0);
+                    entries.push((name, size, mtime, is_dir));
+                }
+            }
+            scans.push((p, if scanned { Some(entries) } else { None }));
+        }
+
+        // 阶段 2（短写锁）：只做内存比对与插入/删除，这一段里不再有 syscall。
         let mut e = match self.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
@@ -601,8 +665,7 @@ impl Service {
         // 整棵子树消失（`rm -rf` 大目录、目录被删）不在这里当场删：删除要 O(子树)，
         // 会把写锁攥住整段时间。先记下来，等这一批对账的锁放掉后按批删（`remove_subtree_batched`）。
         let mut deferred_removals: Vec<u32> = Vec::new();
-        for d in dirs {
-            let p = tree::clean_path(d);
+        for (p, maybe_entries) in scans {
             let dir_id = match tree::resolve(&e, &p) {
                 Some(id) => id,
                 // 目录本身不在索引里：它的父目录也在脏列表里，会在那一轮补上
@@ -616,33 +679,26 @@ impl Service {
                 reasons.get(full).copied().unwrap_or("reconcile")
             };
 
-            let rd = std::fs::read_dir(&p);
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            match rd {
-                Ok(rd) => {
-                    for ent in rd.flatten() {
-                        let name = ent.file_name().to_string_lossy().to_string();
-                        if self.exclude.iter().any(|s| name.ends_with(s.as_str())) {
-                            continue;
-                        }
-                        let full = if p.ends_with('/') {
-                            format!("{p}{name}")
-                        } else {
-                            format!("{p}/{name}")
-                        };
-                        let meta = match std::fs::metadata(&full) {
-                            Ok(m) => m,
-                            Err(_) => continue,
-                        };
-                        let is_dir = meta.is_dir();
-                        let size = if is_dir { 0 } else { meta.len() };
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|x| x.as_secs() as i64)
-                            .unwrap_or(0);
-                        seen.insert(name.clone());
+            let entries = match maybe_entries {
+                // 目录已经消失（或无权读）：整棵当删除
+                None => {
+                    self.record_removal(&mut e, dir_id, reason_for(&p));
+                    deferred_removals.push(dir_id);
+                    st.removed += 1;
+                    st.changed += 1;
+                    continue;
+                }
+                Some(v) => v,
+            };
+            let mut seen: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(entries.len());
+            for (name, size, mtime, is_dir) in entries {
+                let full = if p.ends_with('/') {
+                    format!("{p}{name}")
+                } else {
+                    format!("{p}/{name}")
+                };
+                seen.insert(name.clone());
 
                         match e.find_child(dir_id, &name) {
                             None => {
@@ -690,16 +746,6 @@ impl Service {
                                 }
                             }
                         }
-                    }
-                }
-                Err(_) => {
-                    // 目录已经消失（或无权读）：整棵当删除
-                    self.record_removal(&e, dir_id, reason_for(&p));
-                    deferred_removals.push(dir_id);
-                    st.removed += 1;
-                    st.changed += 1;
-                    continue;
-                }
             }
 
             // 索引里有、磁盘上没有的 → 整棵删
@@ -720,7 +766,7 @@ impl Service {
             let _ = gone_names;
             for id in stale {
                 let full = Service::path_of(&e, id);
-                self.record_removal(&e, id, reason_for(&full));
+                self.record_removal(&mut e, id, reason_for(&full));
                 deferred_removals.push(id);
                 st.removed += 1;
                 st.changed += 1;
@@ -734,11 +780,8 @@ impl Service {
         }
 
         if st.changed > 0 {
-            e.rebuild_sort_arrays();
             // 任何结构/属性变化都会让缓存的 id 列表过期：直接清空最省事（重建很便宜）
             self.cache.clear_all();
-            self.sort_dirty
-                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         drop(e);
         // 锁放掉之后再删整棵子树：每个删除内部按 `WALK_BATCH` 个节点一批放锁，
@@ -747,6 +790,12 @@ impl Service {
             for id in deferred_removals {
                 self.remove_subtree_batched(id);
             }
+        }
+        // 排序数组（3 趟 O(n log n)，20 万节点约 60–90ms）**不在写锁里建**：
+        // 拿读锁建（查询照跑、只有写者让路），再短暂拿写锁换指针。
+        // 之前写在写锁里，churn 时每批都卡一下，压测 churn 段 p50 67ms 的主因就是它。
+        if st.changed > 0 {
+            self.rebuild_sorted_offline();
         }
         st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
         st
@@ -863,7 +912,7 @@ impl Service {
             return false;
         }
         // 删除历史要在摘链接之前记（`path_of` 走父指针，删完就拼不出来了）
-        self.record_removal(&e, id, reason);
+        self.record_removal(&mut e, id, reason);
         drop(e);
         // 子树删除按批放锁（`rm -rf` 大目录时查询不再停 1.4 秒）
         let n = self.remove_subtree_batched(id);
@@ -1157,8 +1206,29 @@ impl Service {
         if !w.pending() {
             return;
         }
-        if let Err(err) = w.flush() {
+        let t0 = std::time::Instant::now();
+        let r = w.flush();
+        self.record_wal_flush(t0.elapsed().as_nanos() as u64);
+        if let Err(err) = r {
             eprintln!("[sfsd] WAL 落盘失败（checkpoint 时会整体重写）：{err}");
+        }
+    }
+
+    /// 记一次 WAL 落盘耗时（累计 / 次数 / 单次最长）。
+    fn record_wal_flush(&self, ns: u64) {
+        self.persist.wal_ns.fetch_add(ns, Ordering::Relaxed);
+        self.persist.wal_count.fetch_add(1, Ordering::Relaxed);
+        let mut cur = self.persist.wal_max_ns.load(Ordering::Relaxed);
+        while ns > cur {
+            match self.persist.wal_max_ns.compare_exchange_weak(
+                cur,
+                ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
         }
     }
 
@@ -1182,13 +1252,48 @@ impl Service {
         if !w.pending() {
             return;
         }
-        if let Err(err) = w.flush_sync() {
+        let t0 = std::time::Instant::now();
+        let r = w.flush_sync();
+        self.record_wal_flush(t0.elapsed().as_nanos() as u64);
+        if let Err(err) = r {
             eprintln!("[sfsd] WAL 定时落盘失败（checkpoint 时会整体重写）：{err}");
         }
     }
 
-    pub fn take_resync(&self) -> Vec<String> {
-        let mut g = match self.watch_resync.lock() {
+    /// 运维指标快照（`/filess/stats`）：索引规模、缓存规模、WAL 落盘耗时分布。
+    ///
+    /// 缓存那两项是为了回答「内存低」这个结论在大语料上还成不成立——
+    /// 缓存不设上限时，最坏情况是「关键词条数 × 命中集大小 × 4 字节」。
+    pub fn stats(&self) -> Stats {
+        let (cache_entries, cache_bytes) = self.cache.stats();
+        let (nodes, grams) = match self.engine.read() {
+            Ok(e) => (e.store.len(), e.ngram.gram_count()),
+            Err(p) => {
+                let e = p.into_inner();
+                (e.store.len(), e.ngram.gram_count())
+            }
+        };
+        Stats {
+            nodes,
+            grams,
+            cache_entries,
+            cache_bytes,
+            wal_count: self.persist.wal_count.load(Ordering::Relaxed),
+            wal_ns: self.persist.wal_ns.load(Ordering::Relaxed),
+            wal_max_ns: self.persist.wal_max_ns.load(Ordering::Relaxed),
+            wal_pending: self.wal_pending(),
+            history_pending: {
+                let g = match self.history.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.as_ref().map(|h| h.pending_in_memory()).unwrap_or(0)
+            },
+            invalid: self.invalid.lock().map(|g| g.len()).unwrap_or(0),
+        }
+    }
+
+    pub fn take_resync(&self) -> Vec<String> {        let mut g = match self.watch_resync.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
@@ -1467,11 +1572,31 @@ impl Service {
         {
             return;
         }
+        self.rebuild_sorted_offline();
+    }
+
+    /// 重建三份预排数组，**构建阶段只持读锁**（与查询并行），换指针时才短暂拿写锁。
+    ///
+    /// 反例是旧写法 `e.rebuild_sort_arrays()` 直接握写锁跑 3 趟排序：20 万节点 60–90ms，
+    /// 期间所有查询和写入排队——churn 段 p50 67ms 就是这么来的。
+    /// 构建期间若有人写过（`gen` 变了），结果作废，等下一轮再建。
+    fn rebuild_sorted_offline(&self) {
+        let (gen, sort) = {
+            let e = match self.engine.read() {
+                Ok(e) => e,
+                Err(p) => p.into_inner(),
+            };
+            (e.gen, crate::sortidx::SortIndexes::build(&e.store, &e.pool))
+        };
         let mut e = match self.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
-        e.rebuild_sort_arrays();
+        if e.gen == gen {
+            e.sort = sort;
+            self.sort_dirty
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// 未命中缓存：取候选集 → 分目录/文件两段 → 各自按排序键排（二级键 id）。

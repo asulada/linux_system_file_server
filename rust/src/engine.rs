@@ -166,6 +166,12 @@ pub struct Engine {
     pub sort: SortIndexes,
     /// 所有目录 id 的位图（约 1M 节点的 1% 时 ~2KB）
     pub dirs: RoaringBitmap,
+    /// 每个目录「已被删掉的子孙字节数」，按 id 索引（对齐 Go 的 `dirShrink`）。
+    ///
+    /// 为什么需要：子文件先被删会把目录自己的 `size` 扣到 0，等目录本身被删时再记历史，
+    /// 记下来的就是 0 —— 而 Go 会在记录时把扣掉的量加回来（`takeDirShrink`）。
+    /// 删除按「子先父后」到达是常态（`rm -rf` 的 inotify 顺序），所以这一本账不能省。
+    pub dir_shrink: Vec<i64>,
     /// 目录累计大小是否已经卷算过（`finish_build` 幂等用）
     pub sizes_rolled: bool,
     /// 变更日志（`persist::wal`）；`None` = 不落盘（单机 bench、只读副本）。
@@ -220,6 +226,7 @@ impl Engine {
                 by_size: vec![0],
             },
             dirs,
+            dir_shrink: vec![0],
             sizes_rolled: false,
             wal: None,
             log_suspended: false,
@@ -235,6 +242,9 @@ impl Engine {
         self.gen = self.gen.wrapping_add(1);
         let (off, len) = self.pool.intern(name);
         let id = self.store.push(off, len, parent, size, mtime, is_dir);
+        if self.dir_shrink.len() <= id as usize {
+            self.dir_shrink.resize(id as usize + 1, 0);
+        }
         if is_dir {
             self.dirs.insert(id);
         }
@@ -315,10 +325,29 @@ impl Engine {
         self.gen = self.gen.wrapping_add(1);
         let was_alive = self.store.alive.get(id as usize).copied().unwrap_or(false);
         let sid = self.store.stable_of(id);
+        // 删一个节点＝父目录少掉这么多字节：记进 `dir_shrink`，等父目录自己被删时
+        // 再「加回来」写进删除历史（Go 的 noteDirShrink/takeDirShrink）。
+        if was_alive {
+            let p = self.store.parent[id as usize];
+            if p != NO_NODE && self.dir_shrink.len() > p as usize {
+                self.dir_shrink[p as usize] += self.store.size[id as usize] as i64;
+            }
+        }
+        if self.dir_shrink.len() > id as usize {
+            self.dir_shrink[id as usize] = 0;
+        }
         self.dirs.remove(id);
         self.store.remove(id);
         if was_alive {
             self.log_delete(sid);
+        }
+    }
+
+    /// 取走并清零某个目录累计的「被删子孙字节数」（`record_removal` 记目录大小时用）。
+    pub fn take_dir_shrink(&mut self, id: u32) -> i64 {
+        match self.dir_shrink.get_mut(id as usize) {
+            Some(v) if *v != 0 => std::mem::replace(v, 0),
+            _ => 0,
         }
     }
 
@@ -662,6 +691,8 @@ impl Engine {
         self.sort = plan.sort;
         self.dirs = plan.dirs;
         self.ngram = plan.ngram;
+        // 回收换了 id 空间，这本账跟着作废（与 Go 重启后丢失 shrink 代价相同）
+        self.dir_shrink = vec![0; self.store.len()];
         // 回收后基线缩了，阈值按新的存活数重算
         self.ngram.set_files_at_merge(self.store.live() as u32);
         plan.map
@@ -1119,6 +1150,7 @@ impl Engine {
                 dirs.insert(id as u32);
             }
         }
+        let n = store.len();
         Self {
             store,
             pool,
@@ -1126,6 +1158,7 @@ impl Engine {
             ngram_compact_min: 500_000,
             sort,
             dirs,
+            dir_shrink: vec![0; n],
             sizes_rolled: true,
             wal: None,
             log_suspended: false,

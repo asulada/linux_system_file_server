@@ -273,3 +273,33 @@ pub fn changed(svc: &Service, body: &Value) -> Result<Value, QueryError> {
         })),
     ))
 }
+
+/// `/filess/stats`：运维指标（索引规模 / 缓存规模 / WAL 落盘耗时）。
+///
+/// 只读、幂等、无副作用；`message` 与 `search` 一样是空串（封套形状跟其他接口一致）。
+pub fn stats(svc: &Service) -> Value {
+    let s = svc.stats();
+    let avg_ms = if s.wal_count == 0 {
+        0.0
+    } else {
+        (s.wal_ns as f64 / s.wal_count as f64) / 1e6
+    };
+    envelope(
+        200,
+        "",
+        Some(json!({
+            "nodes": s.nodes,
+            "grams": s.grams,
+            "invalid": s.invalid,
+            "cache": { "entries": s.cache_entries, "bytes": s.cache_bytes },
+            "wal": {
+                "flushes": s.wal_count,
+                "avgMs": (avg_ms * 1000.0).round() / 1000.0,
+                "maxMs": ((s.wal_max_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "totalMs": ((s.wal_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "pending": s.wal_pending,
+            },
+            "historyPending": s.history_pending,
+        })),
+    )
+}

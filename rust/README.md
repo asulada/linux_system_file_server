@@ -276,3 +276,19 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 2. ~~墓碑回收~~（已完成：stable id + 后台 `recycle_tombstones`）→ ~~回收 496ms 停顿~~（改为锁外 337ms/锁内 3ms）→ ~~删除 114ms 同步对账父目录~~（改为逐路径 O(1)，实测 15ms/次，余量在删除历史的 sqlite 落盘）。
 3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
 4. 跑 `kill9.py`、`conc_rw.py`。
+| `pstress.py` | 同口径压测：按 250ms 采样 `/proc/<pid>` 的 CPU 与 RSS/HWM，分 idle/query/churn 三段出 p50/p95/p99 | 已跑（见下「压测基线」） |
+| `pstress.py` 对应脚本 | `pstress.py <base> <pid> <out_prefix> [idle query churn workers rate]`，`churn` 段在 `root/churnbench` 以 `rate` 文件/s 建空文件、满 500 删最老 | — |
+
+## 压测基线（207105 节点，4 核 VM，同语料同负载）
+
+| 指标 | Rust | Go(CSR) |
+|---|---|---|
+| 稳态 RSS（idle） | 70MB | 301–342MB |
+| 查询后 RSS | 130MB | 422MB |
+| churn 峰值 RSS | 209MB | 444MB |
+| 查询 CPU | 37% 单核 | 85% 单核 |
+| query p50 / p99 | 6.7 / 16.9ms | 7.4 / 18.5ms |
+| **churn 期 p50 / p99** | **52.7 / 156ms** | **27.9 / 118ms** |
+| churn 期查询吞吐 | 145 次/s（8691/60s） | 259 次/s |
+
+churn 段仍劣于 Go：写路径的锁粒度还没拆到 `event_upsert`（每个文件事件各拿一次写锁）。`GET /filess/stats` 可看 `wal{flushes,avgMs,maxMs}`、`cache{entries,bytes}`、`historyPending`。
