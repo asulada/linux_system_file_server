@@ -1,0 +1,58 @@
+[pstress] idle 30s
+[pstress] query 60s × 8 线程
+[pstress] churn 60s @ 1000/s
+{
+  "pid": 2910235,
+  "err_sample": [],
+  "cores": 4,
+  "queries": 76226,
+  "churn_files": 60001,
+  "idle": {
+    "secs": 29.9,
+    "cpu_pct_one_core": 0.6,
+    "cpu_pct_of_all_cores": 0.2,
+    "rss_start_kb": 301400,
+    "rss_end_kb": 341796,
+    "rss_max_kb": 341796,
+    "hwm_kb": 341796,
+    "anon_max_kb": 322820,
+    "q": 0,
+    "err": 0,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+  },
+  "query": {
+    "secs": 59.6,
+    "cpu_pct_one_core": 85.1,
+    "cpu_pct_of_all_cores": 21.3,
+    "rss_start_kb": 341964,
+    "rss_end_kb": 422300,
+    "rss_max_kb": 422300,
+    "hwm_kb": 422300,
+    "anon_max_kb": 403112,
+    "q": 60682,
+    "err": 0,
+    "p50": 7.4,
+    "p95": 14.4,
+    "p99": 18.5,
+    "max": 45.2
+  },
+  "churn": {
+    "secs": 59.9,
+    "cpu_pct_one_core": 142.2,
+    "cpu_pct_of_all_cores": 35.5,
+    "rss_start_kb": 422304,
+    "rss_end_kb": 443720,
+    "rss_max_kb": 443720,
+    "hwm_kb": 443720,
+    "anon_max_kb": 423852,
+    "q": 15544,
+    "err": 0,
+    "p50": 27.9,
+    "p95": 88.9,
+    "p99": 118.2,
+    "max": 172.4
+  }
+}
