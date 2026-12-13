@@ -188,7 +188,7 @@ impl Service {
             match crate::persist::snapshot::load(p, roots) {
                 Ok(mut engine) => {
                     eprintln!(
-                        "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘）",
+                        "[sfsd] 快照加载成功: {} 节点 / {} gram，{}ms（跳过扫盘；停机期间磁盘上的变更不会自动补，改过盘请 --rescan）",
                         engine.store.len(),
                         engine.ngram.gram_count(),
                         t0.elapsed().as_millis()
