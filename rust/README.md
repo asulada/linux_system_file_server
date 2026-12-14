@@ -87,6 +87,8 @@ python3 tools/lat.py        # 冷/热查询与深翻页延迟对比
 
 早期的版本是「脏目录整体对账」：inotify 只标脏目录、防抖到期后 `read_dir` 整个目录比一遍。它对「删整棵树」「目录搬家」不用猜，但代价是 O(目录条目数)——4000 条要 80–114ms、8 万条要 20s，跑在读事件同一条线程上会让内核队列（16384）溢出。换成逐路径后，8 万文件涌入的第一次查询从 16.3s 降到 **65ms**（见下面「回收与重建的停顿」）。事件语义与 Go 的对照见 `docs/decisions/2026-12.md` 的「2026-12-10 · 监视改为逐路径处理」。
 
+事件掩码与 Go 默认一致（`buildWatchMask(false)`，`main/file_entity.go:35`）：`IN_CREATE`/`IN_DELETE`/`IN_MOVED_FROM`/`IN_MOVED_TO`/`IN_CLOSE_WRITE`/`IN_DELETE_SELF`/`IN_MOVE_SELF`。`IN_MODIFY`、`IN_ATTRIB` 默认不订（各由 `watchModify`/`watchAttrib` 打开）——普通文件写完必有 `IN_CLOSE_WRITE`，多订一位就是每文件多一个事件。另外每次 `read` 回来后**在本批内按路径归并**：同一路径的 create/close-write 只处理最后一个（实测 2.86 → 1.0 事件/文件），含 `DELETE` 的路径不归并（删与建的先后要保留），目录 `IN_CREATE` 与 `MOVED_*` 一律不归并。
+
 对拍工具（硬编码 `127.0.0.1:9102` / `19102` 与 `/tmp/cmp`）：
 
 ```bash
@@ -103,6 +105,8 @@ bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
 ```yaml
 historyEnabled: true
 historyPath: ./deleted.db
+watchModify: false       # 是否订 IN_MODIFY（默认关：写完必有 CLOSE_WRITE）
+watchAttrib: false       # 是否订 IN_ATTRIB（默认关：chmod 常产生大量事件而内容不变）
 historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘

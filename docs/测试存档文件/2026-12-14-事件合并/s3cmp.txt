@@ -1,0 +1,4 @@
+DIFF c7.json
+  go: {'status': 200, 'message': '', 'data': {'path': '/opt/sfs-run/s3/X/root', 'isDir': True, 'recursive': False, 'count': 1, 'offset': 0, 'limit': 200, 'returned': 1, 'hasMore': False, 'truncated': False, 'scanned': 2, 'elapsedMs': '*', 'items': [{'id': 9, 'name': 'deep', 'path': '/opt/sfs-run/s3/X/root/deep', 'size': 0, 'modTime': 'T', 'modTimeText': 'T', 'isDir': True, 'invalid': False}]}}
+  rs: {'data': {'count': 1, 'elapsedMs': '*', 'hasMore': False, 'isDir': True, 'items': [{'id': 4, 'invalid': False, 'isDir': True, 'modTime': 'T', 'modTimeText': 'T', 'name': 'deep', 'path': '/opt/sfs-run/s3/X/root/deep', 'size': 3}], 'limit': 200, 'offset': 0, 'path': '/opt/sfs-run/s3/X/root', 'recursive': False, 'returned': 1, 'scanned': 4, 'truncated': False}, 'message': '', 'status': 200}
+SEMANTIC-DIFFS 1 / 18 files

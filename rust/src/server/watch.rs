@@ -15,18 +15,33 @@ use std::time::{Duration, Instant};
 
 use super::index::Service;
 
-const WATCH_MASK: u32 = libc::IN_CREATE
-    | libc::IN_DELETE
-    | libc::IN_MODIFY
-    | libc::IN_ATTRIB
-    | libc::IN_MOVED_FROM
-    | libc::IN_MOVED_TO
-    | libc::IN_CLOSE_WRITE
-    | libc::IN_DELETE_SELF
-    | libc::IN_MOVE_SELF;
+/// 监听掩码，默认值对齐 Go 的 `buildWatchMask(false)`（`main/file_entity.go:35`）。
+///
+/// 故意不含 `IN_MODIFY`：普通文件写完必有 `IN_CLOSE_WRITE`，多订一位就多一个事件
+/// （实测 59482 事件 / 20800 文件 = 2.86 个/文件，其中约 1/3 来自这一位）。
+/// `IN_ATTRIB` 只在 `rsync --perms -t`、`tar` 解包回写时间时才有用——Go 的注释写着
+/// 「500 个文件 chmod 产生 500 个事件、真实变更 0 个」，所以同样默认关。
+pub fn watch_mask(attrib: bool, modify: bool) -> u32 {
+    let mut m = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    if modify {
+        m |= libc::IN_MODIFY;
+    }
+    if attrib {
+        m |= libc::IN_ATTRIB;
+    }
+    m
+}
 
 /// 监听表：`wd → 目录路径`（事件只带 wd，inotify 没有反查 API）。
 struct WatchSet {
+    /// 本次实例的监听掩码（`watch_mask(attrib, modify)` 的结果）
+    mask: u32,
     fd: i32,
     by_wd: HashMap<i32, String>,
     by_path: HashSet<String>,
@@ -44,7 +59,7 @@ impl WatchSet {
                 return;
             }
         };
-        let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), WATCH_MASK) };
+        let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), self.mask) };
         if wd < 0 {
             self.by_path.remove(dir);
             return;
@@ -96,18 +111,24 @@ impl WatchSet {
 }
 
 /// 启动监听线程（监听当前所有根目录）。
-pub fn spawn(svc: Arc<Service>, debounce: Duration) -> std::io::Result<()> {
-    spawn_for(svc, debounce, None)
+pub fn spawn(svc: Arc<Service>, debounce: Duration, mask: u32) -> std::io::Result<()> {
+    spawn_for(svc, debounce, None, mask)
 }
 
 /// `spawn` 的显式版本：`only = Some(roots)` 时只挂这些根（盘后挂载时补挂用，
 /// 避免把已经挂过的目录再 add 一遍导致事件翻倍）。
-pub fn spawn_for(svc: Arc<Service>, debounce: Duration, only: Option<Vec<String>>) -> std::io::Result<()> {
+pub fn spawn_for(
+    svc: Arc<Service>,
+    debounce: Duration,
+    only: Option<Vec<String>>,
+    mask: u32,
+) -> std::io::Result<()> {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     let mut ws = WatchSet {
+        mask,
         fd,
         by_wd: HashMap::new(),
         by_path: HashSet::new(),
@@ -169,7 +190,76 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
 
         if n > 0 {
             let mut off = 0usize;
+            // 批内归并：同一路径的「文件类」事件只保留最后一次。
+            //
+            // 保存一个文件时内核依次给 IN_CREATE / IN_CLOSE_WRITE（还有 IN_ATTRIB、
+            // IN_MODIFY，看掩码），三个事件各 stat 一次 + 各抢一次写锁，抢锁占九成。
+            // 它们几十微秒内产生，一次 read(64KB) 几乎总能一起取回，所以只在**本批内**
+            // 按路径归并：延迟为零，不引入跨批的合并窗。
+            // 只合并 !IN_ISDIR 的 create/close-write/modify/attrib/delete：目录的 CREATE
+            // 要立刻挂监听、MOVE 要配 cookie、DELETE_SELF/UNMOUNT 是整颗子树的事，
+            // 一律原样按顺序处理。某路径在本批里出现过 DELETE 就不归并（删与建的先后
+            // 必须保留，否则会丢一条删除历史）。
+            let mut skip: HashSet<usize> = HashSet::new();
+            {
+                let sz = std::mem::size_of::<libc::inotify_event>();
+                let is_mergeable = |ev: &libc::inotify_event, name: &str| {
+                    !name.is_empty()
+                        && ev.mask & libc::IN_ISDIR == 0
+                        && ev.mask
+                            & (libc::IN_CREATE
+                                | libc::IN_CLOSE_WRITE
+                                | libc::IN_MODIFY
+                                | libc::IN_ATTRIB
+                                | libc::IN_DELETE)
+                            != 0
+                };
+                let mut last: HashMap<&str, usize> = HashMap::new();
+                let mut has_delete: HashSet<&str> = HashSet::new();
+                let mut i = 0usize;
+                while i + sz <= n as usize {
+                    let ev = unsafe { &*(buf.as_ptr().add(i) as *const libc::inotify_event) };
+                    let body = ev.len as usize;
+                    if i + sz + body > n as usize {
+                        break;
+                    }
+                    let raw = &buf[i + sz..i + sz + body];
+                    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+                    let name = std::str::from_utf8(&raw[..end]).unwrap_or("");
+                    if is_mergeable(ev, name) {
+                        if ev.mask & libc::IN_DELETE != 0 {
+                            has_delete.insert(name);
+                        }
+                        last.insert(name, i);
+                    }
+                    i += sz + body;
+                }
+                let mut i = 0usize;
+                while i + sz <= n as usize {
+                    let ev = unsafe { &*(buf.as_ptr().add(i) as *const libc::inotify_event) };
+                    let body = ev.len as usize;
+                    if i + sz + body > n as usize {
+                        break;
+                    }
+                    let raw = &buf[i + sz..i + sz + body];
+                    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+                    let name = std::str::from_utf8(&raw[..end]).unwrap_or("");
+                    if is_mergeable(ev, name)
+                        && !has_delete.contains(name)
+                        && last.get(name).copied() != Some(i)
+                    {
+                        skip.insert(i);
+                    }
+                    i += sz + body;
+                }
+            }
             while off + std::mem::size_of::<libc::inotify_event>() <= n as usize {
+                let pos = off;
+                if skip.contains(&pos) {
+                    let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
+                    off += std::mem::size_of::<libc::inotify_event>() + ev.len as usize;
+                    continue;
+                }
                 let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
                 let body = ev.len as usize;
                 off += std::mem::size_of::<libc::inotify_event>() + body;

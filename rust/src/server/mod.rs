@@ -86,6 +86,14 @@ pub struct Config {
     /// 事件合并窗口（毫秒），默认 500
     #[serde(default = "default_debounce")]
     pub watch_debounce_ms: u64,
+    /// 是否监听 `IN_MODIFY`（默认关）。普通文件写完必有 `IN_CLOSE_WRITE`，开着就是
+    /// 每个文件多一个事件；只有「长开文件边写边读」的部署需要它。
+    #[serde(default, rename = "watchModify")]
+    pub watch_modify: bool,
+    /// 是否监听 `IN_ATTRIB`（默认关）。`rsync --perms -t`、`tar` 回写时间才需要；
+    /// 开着会对每次 chmod 产生一个事件，而绝大多数 chmod 并不改内容。
+    #[serde(default, rename = "watchAttrib")]
+    pub watch_attrib: bool,
     /// 挂载状态采样周期（秒），默认 60。对齐 Go 的 `mountCheckInterval`：
     /// 未挂载的根不会进索引，挂上后再自动接上。
     #[serde(default = "default_mount_check", rename = "mountCheckInterval")]
@@ -305,6 +313,8 @@ impl Default for Config {
             strict_keywords: default_strict(),
             watch: default_true(),
             watch_debounce_ms: default_debounce(),
+            watch_modify: false,
+            watch_attrib: false,
             mount_check_interval: default_mount_check(),
             compact_dead_ratio: default_compact_ratio(),
             snapshot_path: String::new(),
@@ -748,7 +758,8 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
 
     if cfg.watch {
         let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
-        if let Err(e) = watch::spawn(Arc::clone(&svc), debounce) {
+        let mask = watch::watch_mask(cfg.watch_attrib, cfg.watch_modify);
+        if let Err(e) = watch::spawn(Arc::clone(&svc), debounce, mask) {
             eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
         }
     }
