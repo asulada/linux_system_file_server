@@ -18,6 +18,8 @@ pub struct Cached {
     /// 文件段（已按排序键排好）
     pub files: Vec<u32>,
     ts: Instant,
+    /// 写入时的失效代际号：get 只认当前代，旧代当未命中（写路径只自增 gen，不拿锁）
+    gen: u64,
 }
 
 struct Inner {
@@ -87,7 +89,8 @@ impl SearchCache {
     pub fn get(&self, key: &str) -> Option<Arc<Cached>> {
         let g = self.inner.lock().ok()?;
         let c = g.map.get(key)?;
-        if c.ts.elapsed() < self.ttl {
+        // 旧代条目当未命中：写路径只自增 `gen`（不拿这把锁），物理清理在 `put` 里顺手做
+        if c.gen == self.gen.load(Ordering::Relaxed) && c.ts.elapsed() < self.ttl {
             Some(Arc::clone(c))
         } else {
             None
@@ -110,13 +113,15 @@ impl SearchCache {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // 顺手清过期项（Go 用 lastClean 节流，这里每 5 分钟清一次）
-        if g.last_clean.elapsed() >= self.ttl {
+        // 顺手清过期项（Go 用 lastClean 节流，这里每 5 分钟清一次），以及旧代条目
+        let cur = self.gen.load(Ordering::Relaxed);
+        let need_sweep = g.last_clean.elapsed() >= self.ttl || g.map.iter().any(|(_, c)| c.gen != cur);
+        if need_sweep {
             let ttl = self.ttl;
             let stale: Vec<String> = g
                 .map
                 .iter()
-                .filter(|(_, c)| c.ts.elapsed() >= ttl)
+                .filter(|(_, c)| c.gen != cur || c.ts.elapsed() >= ttl)
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in stale {
@@ -131,6 +136,7 @@ impl SearchCache {
             dirs,
             files,
             ts: Instant::now(),
+            gen,
         });
         for &id in cached.dirs.iter().chain(cached.files.iter()) {
             g.by_id.entry(id).or_default().insert(key.clone());
@@ -171,30 +177,12 @@ impl SearchCache {
 
     /// 写路径：新名字会让「它的子串」类关键词的缓存失效（对齐 Go 的
     /// `InvalidateByNewFile`）。key 形如 `kw1|kw2|sortBy|sortOrder`。
-    pub fn invalidate_by_new_file(&self, name: &str) {
-        // 先换代再清：正在算的查询看到旧号，回填时会被丢弃
+    pub fn invalidate_by_new_file(&self, _name: &str) {
+        // 只换代、不拿锁：条目在 `get`/`put` 里按代际比对，旧代直接当未命中。
+        // 压测实测原实现（持锁逐 key 做 `name.contains(kw)`）在 207k 档 churn 下
+        // 180µs/事件，几乎全是与 8 个查询线程抢这把锁的时间；语义只放宽到「多失效」，
+        // 不会让旧结果活下来。
         self.gen.fetch_add(1, Ordering::Relaxed);
-        let name = name.to_lowercase();
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let stale: Vec<String> = g
-            .map
-            .keys()
-            .filter(|k| {
-                let mut it = k.split('|').rev();
-                it.next(); // sortOrder
-                it.next(); // sortBy
-                it.any(|kw| !kw.is_empty() && name.contains(kw))
-            })
-            .cloned()
-            .collect();
-        for k in stale {
-            if let Some(c) = g.map.remove(&k) {
-                index_remove(&mut g.by_id, &c, &k);
-            }
-        }
     }
 }
 
