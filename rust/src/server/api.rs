@@ -300,6 +300,30 @@ pub fn stats(svc: &Service) -> Value {
                 "pending": s.wal_pending,
             },
             "historyPending": s.history_pending,
+            // 事件路径拆解：等锁 / stat / 锁内干活各占多少（回答 churn 期 p50 花在哪）
+            "ev": {
+                "count": s.ev_count,
+                "waitMs": ((s.ev_wait_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "statMs": ((s.ev_stat_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "workMs": ((s.ev_work_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "maxWorkMs": ((s.ev_max_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "resolveMs": ((s.ev_resolve_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "touchMs": ((s.touch_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "ancMs": ((s.anc_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "tailMs": ((s.tail_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "recMs": ((s.rec_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "rmvMs": ((s.rmv_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "pushMs": ((s.push_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "gramMs": ((s.gram_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "avgTotalMs": if s.ev_count == 0 {
+                    0.0
+                } else {
+                    ((((s.ev_wait_ns + s.ev_stat_ns + s.ev_work_ns) as f64 / s.ev_count as f64) / 1e6)
+                        * 1000.0)
+                        .round()
+                        / 1000.0
+                },
+            },
         })),
     )
 }

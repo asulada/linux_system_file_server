@@ -44,6 +44,86 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 一个事件处理的计时记录器：出作用域时把「等锁 / stat / 锁内干活」分开记到 `Service::ev`。
+/// 用 Drop 而不是在每个 `return` 前手写，避免早返回的路径漏记（`event_upsert` 有 5 条早返回）。
+struct EvGuard<'a> {
+    ev: &'a EvTiming,
+    t0: std::time::Instant,
+    wait_ns: u64,
+    stat_ns: u64,
+    resolve_ns: u64,
+    touch_ns: u64,
+    anc_ns: u64,
+    tail_ns: u64,
+    rec_ns: u64,
+    rmv_ns: u64,
+}
+
+impl<'a> EvGuard<'a> {
+    fn new(ev: &'a EvTiming) -> Self {
+        EvGuard {
+            ev,
+            t0: std::time::Instant::now(),
+            wait_ns: 0,
+            stat_ns: 0,
+            resolve_ns: 0,
+            touch_ns: 0,
+            anc_ns: 0,
+            tail_ns: 0,
+            rec_ns: 0,
+            rmv_ns: 0,
+        }
+    }
+    /// 刚测完一次 `metadata`
+    fn add_stat(&mut self, d: std::time::Duration) {
+        self.stat_ns += d.as_nanos() as u64;
+    }
+    /// 刚做完一次路径解析（`tree::resolve`）
+    fn add_resolve(&mut self, d: std::time::Duration) {
+        self.resolve_ns += d.as_nanos() as u64;
+    }
+    /// 刚拿到写锁
+    fn add_wait(&mut self, d: std::time::Duration) {
+        self.wait_ns += d.as_nanos() as u64;
+    }
+    fn add_touch(&mut self, d: std::time::Duration) {
+        self.touch_ns += d.as_nanos() as u64;
+    }
+    fn add_anc(&mut self, d: std::time::Duration) {
+        self.anc_ns += d.as_nanos() as u64;
+    }
+    fn add_tail(&mut self, d: std::time::Duration) {
+        self.tail_ns += d.as_nanos() as u64;
+    }
+    fn add_rec(&mut self, d: std::time::Duration) {
+        self.rec_ns += d.as_nanos() as u64;
+    }
+    fn add_rmv(&mut self, d: std::time::Duration) {
+        self.rmv_ns += d.as_nanos() as u64;
+    }
+}
+
+impl Drop for EvGuard<'_> {
+    fn drop(&mut self) {
+        let total = self.t0.elapsed().as_nanos() as u64;
+        let work = total.saturating_sub(self.wait_ns + self.stat_ns);
+        let r = std::sync::atomic::Ordering::Relaxed;
+        self.ev.resolve_ns.fetch_add(self.resolve_ns, r);
+        self.ev.touch_ns.fetch_add(self.touch_ns, r);
+        self.ev.anc_ns.fetch_add(self.anc_ns, r);
+        self.ev.tail_ns.fetch_add(self.tail_ns, r);
+        self.ev.rec_ns.fetch_add(self.rec_ns, r);
+        self.ev.rmv_ns.fetch_add(self.rmv_ns, r);
+        self.ev.count.fetch_add(1, r);
+        self.ev.wait_ns.fetch_add(self.wait_ns, r);
+        self.ev.stat_ns.fetch_add(self.stat_ns, r);
+        self.ev.work_ns.fetch_add(work, r);
+        if work > self.ev.max_ns.load(r) {
+            self.ev.max_ns.store(work, r);
+        }
+    }
+}
+
 pub struct Service {
     pub engine: RwLock<Engine>,
     pub cache: SearchCache,
@@ -90,6 +170,35 @@ pub struct Service {
     pub mount: Mutex<super::mount::MountTracker>,
     /// 待重挂监听的根（挂载恢复、确认同一块盘时用；监听线程每轮取一次）
     pub watch_resync: Mutex<Vec<String>>,
+    /// 事件路径计时（回答「churn 期的 p50 花在等锁、stat 还是插入」）
+    pub ev: EvTiming,
+}
+
+/// 单个 inotify 事件的耗时拆解，只在 `event_upsert`/`event_remove` 里累加，读侧无锁。
+#[derive(Default)]
+pub struct EvTiming {
+    /// 处理过的事件数
+    pub count: AtomicU64,
+    /// 等 `engine` 写锁累计纳秒
+    pub wait_ns: AtomicU64,
+    /// `std::fs::metadata` 累计纳秒
+    pub stat_ns: AtomicU64,
+    /// 锁内实际干活（插入/刷元数据/上卷字节）累计纳秒
+    pub work_ns: AtomicU64,
+    /// 单事件最长耗时（不含等锁之外的开销，用来发现长尾）
+    pub max_ns: AtomicU64,
+    /// `tree::resolve`（沿父链按名字找 id）累计纳秒
+    pub resolve_ns: AtomicU64,
+    /// `Engine::touch`（刷元数据 + WAL 记录）累计纳秒
+    pub touch_ns: AtomicU64,
+    /// `Engine::ancestors_add`（沿父链上卷字节）累计纳秒
+    pub anc_ns: AtomicU64,
+    /// 收尾（`sort_dirty` + 缓存失效）累计纳秒
+    pub tail_ns: AtomicU64,
+    /// 删除历史入队累计纳秒
+    pub rec_ns: AtomicU64,
+    /// `remove_subtree_batched` 累计纳秒
+    pub rmv_ns: AtomicU64,
 }
 
 /// 持久化配置。两件事分开：快照是「基线」，WAL 是「基线上的增量」。
@@ -131,6 +240,28 @@ pub struct Stats {
     pub wal_pending: bool,
     pub history_pending: usize,
     pub invalid: usize,
+    /// 事件路径：处理过的事件数
+    pub ev_count: u64,
+    /// 事件路径：等写锁累计纳秒
+    pub ev_wait_ns: u64,
+    /// 事件路径：`metadata` 累计纳秒
+    pub ev_stat_ns: u64,
+    /// 事件路径：锁内干活累计纳秒
+    pub ev_work_ns: u64,
+    /// 事件路径：单事件锁内最长耗时（纳秒）
+    pub ev_max_ns: u64,
+    /// 事件路径：路径解析累计纳秒
+    pub ev_resolve_ns: u64,
+    /// 插入路径：`push_node` 累计纳秒
+    pub push_ns: u64,
+    /// 插入路径：`ngram.add` 累计纳秒
+    pub gram_ns: u64,
+    /// 事件路径：`touch` / `ancestors_add` / 收尾 / 历史入队 / 子树删除累计纳秒
+    pub touch_ns: u64,
+    pub anc_ns: u64,
+    pub tail_ns: u64,
+    pub rec_ns: u64,
+    pub rmv_ns: u64,
 }
 
 /// 一次 checkpoint 的结果（只用来打日志）。
@@ -451,6 +582,7 @@ impl Service {
             persist: Persist::default(),
             mount: Mutex::new(super::mount::MountTracker::new(None)),
             watch_resync: Mutex::new(Vec::new()),
+            ev: EvTiming::default(),
         }
     }
 
@@ -817,6 +949,7 @@ impl Service {
     /// 「新建」时才递归扫一遍——和 Go 的 `scanDirectory` 一致，改名/复制过来的
     /// 由各自的 CREATE 事件补。
     pub fn event_upsert(&self, path: &str) -> Vec<String> {
+        let mut ev = EvGuard::new(&self.ev);
         let p = tree::clean_path(path);
         let (parent_path, name) = match p.rsplit_once('/') {
             Some((pp, n)) if !n.is_empty() => {
@@ -829,7 +962,10 @@ impl Service {
             return Vec::new();
         }
         // stat 一次拿全部元数据；文件已经没了（CREATE 后立刻 DELETE）就当没发生
-        let meta = match std::fs::metadata(&p) {
+        let t_stat = std::time::Instant::now();
+        let meta = std::fs::metadata(&p);
+        ev.add_stat(t_stat.elapsed());
+        let meta = match meta {
             Ok(m) => m,
             Err(_) => return Vec::new(),
         };
@@ -842,21 +978,33 @@ impl Service {
             .map(|x| x.as_secs() as i64)
             .unwrap_or(0);
         self.touch_write();
+        let t_lock = std::time::Instant::now();
         let mut e = match self.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
-        if let Some(id) = tree::resolve(&e, &p) {
+        ev.add_wait(t_lock.elapsed());
+        let t_res = std::time::Instant::now();
+        let found = tree::resolve(&e, &p);
+        ev.add_resolve(t_res.elapsed());
+        if let Some(id) = found {
             // 已索引：只刷元数据（目录大小是累计值，`touch` 不动它）
             if e.store.is_dir[id as usize] == is_dir {
+                let t = std::time::Instant::now();
                 e.touch(id, size, mtime);
+                ev.add_touch(t.elapsed());
             }
             drop(e);
-            self.cache.invalidate_by_new_file(&name);
+            let t = std::time::Instant::now();
+            self.touch_cache(&name);
+            ev.add_tail(t.elapsed());
             return Vec::new();
         }
         // 父目录还没索引（父的 CREATE 还没处理到）：跳过，父那一轮会连带扫到
-        let parent = match tree::resolve(&e, &parent_path) {
+        let t_res2 = std::time::Instant::now();
+        let parent = tree::resolve(&e, &parent_path);
+        ev.add_resolve(t_res2.elapsed());
+        let parent = match parent {
             Some(x) => x,
             None => return Vec::new(),
         };
@@ -883,27 +1031,40 @@ impl Service {
             dirs.extend(nested);
             self.sort_dirty
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.cache.invalidate_by_new_file(&name);
+            self.touch_cache(&name);
             return dirs;
         }
         if size > 0 {
+            let t = std::time::Instant::now();
             e.ancestors_add(id, size as i64);
+            ev.add_anc(t.elapsed());
         }
         drop(e);
+        let t = std::time::Instant::now();
         self.sort_dirty
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.cache.invalidate_by_new_file(&name);
+        self.touch_cache(&name);
+        ev.add_tail(t.elapsed());
         dirs
+    }
+
+    /// 写路径的缓存失效：新名字/被删名字会让含它的关键词缓存作废（对齐 Go 的
+    /// `InvalidateByNewFile`）。整表 `clear_all` 一次约 90µs，单文件改动不用整表清。
+    fn touch_cache(&self, name: &str) {
+        self.cache.invalidate_by_new_file(name);
     }
 
     /// 单个路径消失（`IN_DELETE`，或搬出监控区）。返回是否真的删了东西。
     pub fn event_remove(&self, path: &str, reason: &'static str) -> bool {
+        let mut ev = EvGuard::new(&self.ev);
         let p = tree::clean_path(path);
         self.touch_write();
+        let t_lock = std::time::Instant::now();
         let mut e = match self.engine.write() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
+        ev.add_wait(t_lock.elapsed());
         let id = match tree::resolve(&e, &p) {
             Some(x) => x,
             None => return false,
@@ -912,10 +1073,39 @@ impl Service {
             return false;
         }
         // 删除历史要在摘链接之前记（`path_of` 走父指针，删完就拼不出来了）
+        let t_rec = std::time::Instant::now();
         self.record_removal(&mut e, id, reason);
+        ev.add_rec(t_rec.elapsed());
+        // 叶子节点（没有存活的子节点）：就在这把锁里删掉，不再拿第二次写锁。
+        // `IN_DELETE` 子先父后，删文件全走这条；`rm -rf` 目录时子项自己的事件
+        // 已先到，走到这通常也只剩叶子。真正的「顺带摘子树」才落到下面的分批路径。
+        let mut leaf = true;
+        let mut c = e.store.first_child[id as usize];
+        while c != NO_NODE {
+            if e.store.alive.get(c as usize).copied().unwrap_or(false) {
+                leaf = false;
+                break;
+            }
+            c = e.store.next_sibling[c as usize];
+        }
+        if leaf {
+            e.remove(id);
+            drop(e);
+            let t = std::time::Instant::now();
+            self.sort_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            // 只失效「名字里含这个文件」的缓存条目：整表 `clear_all` 一次约 90µs，
+            // 单删一个文件就清全部等于把批内其余查询的复用全扔掉。
+            if let Some(name) = p.rsplit('/').next() {
+                self.touch_cache(name);
+            }
+            ev.add_tail(t.elapsed());
+            return true;
+        }
         drop(e);
         // 子树删除按批放锁（`rm -rf` 大目录时查询不再停 1.4 秒）
+        let t_rmv = std::time::Instant::now();
         let n = self.remove_subtree_batched(id);
+        ev.add_rmv(t_rmv.elapsed());
         n > 0
     }
 
@@ -1043,7 +1233,7 @@ impl Service {
     /// 节点标死、倒排里的旧 posting 靠 `alive` 过滤，墓碑随后被回收线程搬掉。
     pub fn purge_root(&self, root: &str) -> usize {
         let p = tree::clean_path(root);
-        let mut e = match self.engine.write() {
+        let e = match self.engine.write() {
             Ok(e) => e,
             Err(x) => x.into_inner(),
         };
@@ -1266,11 +1456,21 @@ impl Service {
     /// 缓存不设上限时，最坏情况是「关键词条数 × 命中集大小 × 4 字节」。
     pub fn stats(&self) -> Stats {
         let (cache_entries, cache_bytes) = self.cache.stats();
-        let (nodes, grams) = match self.engine.read() {
-            Ok(e) => (e.store.len(), e.ngram.gram_count()),
+        let (nodes, grams, push_ns, gram_ns) = match self.engine.read() {
+            Ok(e) => (
+                e.store.len(),
+                e.ngram.gram_count(),
+                e.push_ns.load(Ordering::Relaxed),
+                e.gram_ns.load(Ordering::Relaxed),
+            ),
             Err(p) => {
                 let e = p.into_inner();
-                (e.store.len(), e.ngram.gram_count())
+                (
+                    e.store.len(),
+                    e.ngram.gram_count(),
+                    e.push_ns.load(Ordering::Relaxed),
+                    e.gram_ns.load(Ordering::Relaxed),
+                )
             }
         };
         Stats {
@@ -1290,6 +1490,19 @@ impl Service {
                 g.as_ref().map(|h| h.pending_in_memory()).unwrap_or(0)
             },
             invalid: self.invalid.lock().map(|g| g.len()).unwrap_or(0),
+            ev_count: self.ev.count.load(Ordering::Relaxed),
+            ev_wait_ns: self.ev.wait_ns.load(Ordering::Relaxed),
+            ev_stat_ns: self.ev.stat_ns.load(Ordering::Relaxed),
+            ev_work_ns: self.ev.work_ns.load(Ordering::Relaxed),
+            ev_max_ns: self.ev.max_ns.load(Ordering::Relaxed),
+            ev_resolve_ns: self.ev.resolve_ns.load(Ordering::Relaxed),
+            push_ns,
+            gram_ns,
+            touch_ns: self.ev.touch_ns.load(Ordering::Relaxed),
+            anc_ns: self.ev.anc_ns.load(Ordering::Relaxed),
+            tail_ns: self.ev.tail_ns.load(Ordering::Relaxed),
+            rec_ns: self.ev.rec_ns.load(Ordering::Relaxed),
+            rmv_ns: self.ev.rmv_ns.load(Ordering::Relaxed),
         }
     }
 

@@ -187,6 +187,10 @@ pub struct Engine {
     /// 结构层改动计数：`compact_plan` 记下它，`compact_apply` 前比对，
     /// 期间有人写过就说明计划已过期（否则会把新写入静默丢掉）。
     pub gen: u64,
+    /// 插入路径计时：`push_node`（名字池 + 结构列 + WAL 编码）累计纳秒
+    pub push_ns: std::sync::atomic::AtomicU64,
+    /// 插入路径计时：`ngram.add` 累计纳秒
+    pub gram_ns: std::sync::atomic::AtomicU64,
 }
 
 /// 墓碑回收的「锁外产物」：新结构 + 新倒排 + `map[旧id] = 新id`（墓碑为 `NO_NODE`）。
@@ -231,6 +235,8 @@ impl Engine {
             wal: None,
             log_suspended: false,
             gen: 0,
+            push_ns: std::sync::atomic::AtomicU64::new(0),
+            gram_ns: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -254,8 +260,16 @@ impl Engine {
 
     /// 运行期插入：结构层 + 倒排增量层。
     pub fn insert(&mut self, name: &str, parent: u32, size: u64, mtime: i64, is_dir: bool) -> u32 {
+        let t0 = std::time::Instant::now();
         let id = self.push_node(name, parent, size, mtime, is_dir);
+        let t1 = std::time::Instant::now();
         self.ngram.add(name, id);
+        let t2 = std::time::Instant::now();
+        let r = std::sync::atomic::Ordering::Relaxed;
+        self.push_ns
+            .fetch_add((t1 - t0).as_nanos() as u64, r);
+        self.gram_ns
+            .fetch_add((t2 - t1).as_nanos() as u64, r);
         // 增量超过阈值就整体重建一次。阈值 = max(存活数 × 2, 配置下限)：
         // 乘以 2 让重建次数是 O(log N)、摊到每次插入是 O(1)；下限护住小库，
         // 免得 churn 起来几百次全量重写（历史上写死 400 万，小库永不合并、大库堆到 1GB）。
@@ -329,9 +343,14 @@ impl Engine {
         // 再「加回来」写进删除历史（Go 的 noteDirShrink/takeDirShrink）。
         if was_alive {
             let p = self.store.parent[id as usize];
+            let bytes = self.store.size[id as usize] as i64;
             if p != NO_NODE && self.dir_shrink.len() > p as usize {
-                self.dir_shrink[p as usize] += self.store.size[id as usize] as i64;
+                self.dir_shrink[p as usize] += bytes;
             }
+            // 父目录的累计大小也要跟着减：Go 删节点时会 `UpdSize` 把父链扣掉。
+            // 不扣的话目录 size 会一直停在删除前的值，删除历史里再叠加 `dir_shrink`
+            // 就成了双份（对拍 c2/c15 会看到 12 而 Go 是 6）。
+            self.ancestors_add(id, -bytes);
         }
         if self.dir_shrink.len() > id as usize {
             self.dir_shrink[id as usize] = 0;
@@ -1163,6 +1182,8 @@ impl Engine {
             wal: None,
             log_suspended: false,
             gen: 0,
+            push_ns: std::sync::atomic::AtomicU64::new(0),
+            gram_ns: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
