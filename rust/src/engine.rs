@@ -1052,6 +1052,25 @@ impl Engine {
         }
     }
 
+    /// 候选集排序键（与 Go `sortResults` 同口径：时间倒序、名字升序、大小升序，同键用 id）。
+    #[inline]
+    fn sort_cmp(&self, q: &Query, a: u32, b: u32) -> std::cmp::Ordering {
+        let (ia, ib) = (a as usize, b as usize);
+        match q.sort_by {
+            SORT_BY_NAME => {
+                let na = self
+                    .pool
+                    .get(self.store.name_off[ia], self.store.name_len[ia]);
+                let nb = self
+                    .pool
+                    .get(self.store.name_off[ib], self.store.name_len[ib]);
+                na.as_bytes().cmp(nb.as_bytes()).then(a.cmp(&b))
+            }
+            SORT_BY_SIZE => self.store.size[ia].cmp(&self.store.size[ib]).then(a.cmp(&b)),
+            _ => self.store.mtime[ib].cmp(&self.store.mtime[ia]).then(a.cmp(&b)),
+        }
+    }
+
     pub fn search(&self, q: &Query) -> Outcome {
         SCRATCH.with(|s| {
             let mut sc = s.borrow_mut();
@@ -1072,57 +1091,44 @@ impl Engine {
         };
         let t_page = timing::span(&timing::PAGE);
 
-        // 候选集灌进成员标记数组（每线程 4MB，epoch 自增所以不用清零）：
-        // 100 万条预排数组的每条判定从「对候选二分 8 次比较」变成「一次数组读」。
-        // 「2021」这种只有 299 命中的查询，取页原先要付 800 万次比较（1.6ms）。
-        let n_all = self.store.len();
-        if sc.mark.len() < n_all {
-            sc.mark.resize(n_all, 0);
-        }
-        sc.epoch = sc.epoch.wrapping_add(1);
-        if sc.epoch == 0 {
-            sc.mark.fill(0);
-            sc.epoch = 1;
-        }
-        let epoch = sc.epoch;
-        for i in 0..sc.buf.len() {
-            let id = sc.buf[i] as usize;
-            sc.mark[id] = epoch;
-        }
-
-        let order: &Vec<u32> = match q.sort_by {
-            SORT_BY_NAME => &self.sort.by_name,
-            SORT_BY_SIZE => &self.sort.by_size,
-            _ => &self.sort.by_time,
-        };
-
-        let want = q.offset.saturating_add(q.limit);
-        let mut ids: Vec<u32> = Vec::with_capacity(q.limit.min(want));
-        let mut seen = 0usize;
-        let n = order.len();
+        // 只对候选集排序（对齐 Go 的 `sortResults`）：原先沿三份全库预排数组扫描，
+        // 代价是每次结构变动都要 3 趟 O(n log n) 重排（207k 档 178ms）。
+        // 大候选集（宽关键词，20 万条）先用 `select_nth_unstable_by` 选出前
+        // `offset+limit` 个再精排，避免全排 40ms；命中稀疏时退化成一次全排（几万条 ~2ms）。
         let rev = self.needs_reverse(q);
-        for i in 0..n {
-            let pos = if rev { n - 1 - i } else { i };
-            let id = order[pos];
-            if !self.store.alive[id as usize] {
-                continue;
+        let want = q.offset.saturating_add(q.limit);
+        let mut cand: Vec<u32> = sc
+            .buf
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let i = id as usize;
+                if !self.store.alive[i] {
+                    return false;
+                }
+                match q.file_type {
+                    FT_DIR => self.store.is_dir[i],
+                    FT_FILE => !self.store.is_dir[i],
+                    _ => true,
+                }
+            })
+            .collect();
+        let mut ids: Vec<u32> = Vec::new();
+        if want > 0 && !cand.is_empty() {
+            let cmp = |&a: &u32, &b: &u32| {
+                let o = self.sort_cmp(q, a, b);
+                if rev {
+                    o.reverse()
+                } else {
+                    o
+                }
+            };
+            if want < cand.len() {
+                cand.select_nth_unstable_by(want - 1, cmp);
+                cand.truncate(want);
             }
-            if sc.mark[id as usize] != epoch {
-                continue;
-            }
-            match q.file_type {
-                FT_DIR if !self.store.is_dir[id as usize] => continue,
-                FT_FILE if self.store.is_dir[id as usize] => continue,
-                _ => {}
-            }
-            seen += 1;
-            if seen <= q.offset {
-                continue;
-            }
-            ids.push(id);
-            if seen >= want {
-                break;
-            }
+            cand.sort_unstable_by(cmp);
+            ids = cand.into_iter().skip(q.offset as usize).collect();
         }
         let out = Outcome { total, ids };
         drop(t_page);

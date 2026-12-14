@@ -1,6 +1,7 @@
 #!/bin/bash
 # 阶段 3 对拍：Go 要求 root 是真实挂载点，两侧各自 mount tmpfs
 set -u
+pkill -9 -x sfsd 2>/dev/null; pkill -9 -x sfs-hist 2>/dev/null; sleep 1
 D=/opt/sfs-run/s3
 RS=/opt/sfs-rust/rust/target/release/sfsd
 GO=/opt/sfs-run/sfs-hist
@@ -142,8 +143,8 @@ PY
   fi
 
   kill $PID 2>/dev/null
-  pkill -f sfs-hist 2>/dev/null
-  pkill -f "sfsd -c" 2>/dev/null
+  pkill -9 -x sfs-hist 2>/dev/null
+  pkill -9 -x sfsd 2>/dev/null
   sleep 2
   umount $R 2>/dev/null
 }

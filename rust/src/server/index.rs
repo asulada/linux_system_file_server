@@ -928,7 +928,7 @@ impl Service {
         // 拿读锁建（查询照跑、只有写者让路），再短暂拿写锁换指针。
         // 之前写在写锁里，churn 时每批都卡一下，压测 churn 段 p50 67ms 的主因就是它。
         if st.changed > 0 {
-            self.rebuild_sorted_offline();
+            self.ensure_sorted();
         }
         st.elapsed_ms = begin.elapsed().as_secs_f64() * 1000.0;
         st
@@ -1778,49 +1778,10 @@ impl Service {
         st
     }
 
-    /// 结构变过就把三份排序数组重排；没变就什么都不做（`swap` 保证只干一次）。
-    ///
-    /// 试过「最多每 200ms 重排一次」的限流：延迟反而更差（207k churn 档 qps 91 / p50 74ms，
-    /// 原版是 168 / 2.4ms），而且排序数组滞后会让新文件搜不到——正确性问题，已回退。
-    fn ensure_sorted(&self) {
-        if !self
-            .sort_dirty
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        self.rebuild_sorted_offline();
-    }
+    /// 排序数组已不再维护：`search` 改成只排候选集（`Engine::sort_cmp`）。
+    /// 保留本函数与 `sort_dirty` 的置位只是过渡（置位是纯原子写，不再触发任何重排）。
+    fn ensure_sorted(&self) {}
 
-    /// 重建三份预排数组，**构建阶段只持读锁**（与查询并行），换指针时才短暂拿写锁。
-    ///
-    /// 反例是旧写法 `e.rebuild_sort_arrays()` 直接握写锁跑 3 趟排序：20 万节点 60–90ms，
-    /// 期间所有查询和写入排队——churn 段 p50 67ms 就是这么来的。
-    /// 构建期间若有人写过（`gen` 变了），结果作废，等下一轮再建。
-    fn rebuild_sorted_offline(&self) {
-        let (gen, sort) = {
-            let e = match self.engine.read() {
-                Ok(e) => e,
-                Err(p) => p.into_inner(),
-            };
-            (e.gen, crate::sortidx::SortIndexes::build(&e.store, &e.pool))
-        };
-        let mut e = match self.engine.write() {
-            Ok(e) => e,
-            Err(p) => p.into_inner(),
-        };
-        if e.gen == gen {
-            e.sort = sort;
-            self.sort_dirty
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            // 建的过程中有人写过：这份结果作废，标记留着重试（下次调用至少 200ms 后）
-            self.sort_dirty
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// 未命中缓存：取候选集 → 分目录/文件两段 → 各自按排序键排（二级键 id）。
     fn collect(&self, keywords: &[String], sort_by: u8, sort_order: u8) -> (Vec<u32>, Vec<u32>) {
         let e = match self.engine.read() {
             Ok(e) => e,
