@@ -149,6 +149,14 @@ impl MountTracker {
         }
     }
 
+    /// 忘掉某个根上次的挂载身份。用于「普通路径、当前没挂载」的启动：
+    /// 索引内容是底层目录，以后第一次挂上盘不能拿旧身份冒充「同一块盘重挂」。
+    pub fn forget_id(&mut self, root: &str) {
+        if self.ids.remove(root).is_some() {
+            self.persist();
+        }
+    }
+
     /// 哪个根包含这个路径（最长匹配）。`IN_UNMOUNT` 只给挂载点路径。
     pub fn root_of<'a>(roots: &'a [String], path: &str) -> Option<&'a String> {
         roots

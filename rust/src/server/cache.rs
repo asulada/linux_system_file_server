@@ -228,3 +228,72 @@ fn index_remove(by_id: &mut HashMap<u32, HashSet<u64>>, c: &Cached, kh: u64) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kws(w: &str) -> Vec<String> {
+        vec![w.to_string()]
+    }
+
+    /// `invalidate_ids` 只删含该 id 的缓存项；无关项保留，其余 id 的 by_id 不留已删键的哈希。
+    #[test]
+    fn invalidate_ids_removes_affected_and_cleans_index() {
+        let c = SearchCache::new(Duration::from_secs(300));
+        let g = c.generation();
+        let k1 = SearchCache::key(&kws("报表"), 0, 0);
+        let k2 = SearchCache::key(&kws("合同"), 0, 0);
+        let k3 = SearchCache::key(&kws("台账"), 0, 0);
+        c.put(k1.clone(), vec![1], vec![10, 11], g).unwrap();
+        c.put(k2.clone(), vec![2], vec![10], g).unwrap();
+        c.put(k3.clone(), vec![3], vec![30], g).unwrap();
+        assert!(c.get(&k1).is_some());
+
+        c.invalidate_ids(&[10]);
+
+        let inner = c.inner.lock().unwrap();
+        assert!(!inner.map.contains_key(&k1));
+        assert!(!inner.map.contains_key(&k2));
+        // 无关项留在 map 里（get 仍因换代返回 None），by_id 映射完好
+        assert!(inner.map.contains_key(&k3));
+        for id in [1u32, 2, 10, 11] {
+            assert!(!inner.by_id.contains_key(&id), "id {id} 仍挂着已删键");
+        }
+        assert_eq!(inner.by_id.get(&30).map(|s| s.len()), Some(1));
+        assert_eq!(inner.by_id.get(&3).map(|s| s.len()), Some(1));
+    }
+
+    /// 旧代际号的结果不入缓存；clear_all 后旧条目与 by_id 一并清空。
+    #[test]
+    fn stale_generation_and_clear_all() {
+        let c = SearchCache::new(Duration::from_secs(300));
+        let g = c.generation();
+        let k = SearchCache::key(&kws("报表"), 0, 0);
+        c.put(k.clone(), vec![1], vec![10], g).unwrap();
+        c.invalidate_ids(&[99]); // 换代但不命中任何缓存项
+        assert!(c.put(SearchCache::key(&kws("合同"), 0, 0), vec![2], vec![20], g).is_none());
+        c.clear_all();
+        assert!(c.get(&k).is_none());
+        let inner = c.inner.lock().unwrap();
+        assert!(inner.map.is_empty());
+        assert!(inner.by_id.is_empty());
+    }
+
+    /// by_id 里只剩数字哈希；同一 id 多个键、同一键被覆盖都只留一份哈希。
+    #[test]
+    fn put_by_id_holds_hashes_only() {
+        let c = SearchCache::new(Duration::from_secs(300));
+        let g = c.generation();
+        let k1 = SearchCache::key(&kws("报表"), 0, 0);
+        let k2 = SearchCache::key(&kws("合同"), 0, 0);
+        c.put(k1.clone(), vec![1], vec![10], g).unwrap();
+        c.put(k2, vec![1], vec![10], g).unwrap();
+        c.put(k1, vec![1], vec![10], g).unwrap();
+        let inner = c.inner.lock().unwrap();
+        let hs = inner.by_id.get(&10).unwrap();
+        assert_eq!(hs.len(), 2);
+        assert!(hs.contains(&hash_key(&SearchCache::key(&kws("报表"), 0, 0))));
+        assert!(hs.contains(&hash_key(&SearchCache::key(&kws("合同"), 0, 0))));
+    }
+}

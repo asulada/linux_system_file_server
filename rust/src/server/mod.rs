@@ -15,6 +15,7 @@ pub mod history;
 pub mod http;
 pub mod index;
 pub mod mount;
+pub mod rootcfg;
 pub mod tree;
 pub mod watch;
 
@@ -47,6 +48,10 @@ pub struct SkipConfig {
 pub struct Config {
     #[serde(default)]
     pub roots: Vec<String>,
+    /// 每个监控根的路径类型配置文件（`mount` / `normal`）；空 = 与 go.yaml 同目录的
+    /// `root-types.yaml`（由 sfsd 启动时反推并填入）。
+    #[serde(default, rename = "rootConfigPath")]
+    pub root_config_path: String,
     #[serde(default, rename = "excludeSuffix")]
     pub exclude_suffix: Vec<String>,
     #[serde(default)]
@@ -298,6 +303,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            root_config_path: String::new(),
             exclude_suffix: Vec::new(),
             account: String::new(),
             password: String::new(),
@@ -407,7 +413,12 @@ fn clean(p: &str) -> String {
 /// 2. 挂回来但身份不符 / 无历史记录 → `purge_root` 清掉这个根的节点再重扫
 ///    （宁可多扫一次，也不能让索引描述另一块盘上并不存在的文件）；
 /// 3. 掉了 → 只打日志、冻结索引（不清节点，等挂回来）。
-fn spawn_mount_sampler(svc: Arc<Service>, roots: Vec<String>, interval: Duration) {
+fn spawn_mount_sampler(
+    svc: Arc<Service>,
+    roots: Vec<String>,
+    root_cfg_path: PathBuf,
+    interval: Duration,
+) {
     if roots.is_empty() {
         return;
     }
@@ -428,9 +439,22 @@ fn spawn_mount_sampler(svc: Arc<Service>, roots: Vec<String>, interval: Duration
                     };
                     match (ok, prev) {
                         (true, false) => {
-                            // 索引里有没有这个根的节点，决定「只重挂监听」还是「清空重扫」：
-                            // 启动时根就没挂上、又没快照的话，内存里本来就没有节点，
-                            // 这时只重挂 watch 会得到一个空索引。
+                            // 运行中检测到挂载：把配置文件里这个根同步改为 mount，
+                            // 下次启动按 mount 判断（未挂载时等待，不再当普通目录扫）。
+                            match rootcfg::set_mode(&root_cfg_path, root, rootcfg::RootMode::Mount) {
+                                Ok(true) => eprintln!(
+                                    "[sfsd] 运行中检测到挂载，已把根路径配置改为 mount：{root}（{}）",
+                                    root_cfg_path.display()
+                                ),
+                                Ok(false) => {}
+                                Err(e) => eprintln!(
+                                    "[sfsd] 警告：运行中检测到挂载，但更新根路径配置失败（继续按当前状态处理）：{e}"
+                                ),
+                            }
+                            // 索引里有没有这个根的节点，决定「只重挂监听」还是「清空重扫」。
+                            // 启动时根没挂上、又没快照时，内存里本来就没有节点，这时只重挂
+                            // watch 会得到一个空索引；普通路径首次挂上盘时旧身份已被清掉，
+                            // 也会走清空重扫。
                             let has_nodes = !svc.dir_paths_of(root).is_empty();
                             let restored = cur.is_some()
                                 && old.dev != 0
@@ -445,33 +469,34 @@ fn spawn_mount_sampler(svc: Arc<Service>, roots: Vec<String>, interval: Duration
                                 } else {
                                     "换盘"
                                 };
-                                let n = svc.purge_root(root);
-                                let st = svc.rescan_root(root);
+                                let st = svc.adopt_root(root);
                                 svc.resync_watches(root);
                                 eprintln!(
-                                    "[sfsd] 挂载点恢复但身份不符（{why}），清空重扫：{root}（清理 {n} 节点、重扫 {} 目录、{:.2}s）",
-                                    st.dirs,
+                                    "[sfsd] 挂载点恢复但身份不符（{why}），清空重扫：{root}（清理 {} 节点、重扫 {} 目录、{:.2}s）",
+                                    st.removed,
+                                    st.added,
                                     st.elapsed_ms / 1000.0
                                 );
                             }
-                            // 新接上来的根要进快照表，重启才能带着它
-                            let _ = svc.roots_snapshot();
                         }
                         (true, true) => {
                             let Some(cur) = cur else { continue };
                             if old.dev == 0 || mount::same_disk(&old, &cur) {
                                 continue;
                             }
-                            let n = svc.purge_root(root);
-                            let st = svc.rescan_root(root);
+                            let st = svc.adopt_root(root);
                             svc.resync_watches(root);
                             eprintln!(
-                                "[sfsd] 设备身份变化（换盘），清空重扫：{root}（清理 {n} 节点、重扫 {} 目录、{:.2}s）",
-                                st.dirs,
+                                "[sfsd] 设备身份变化（换盘），清空重扫：{root}（清理 {} 节点、重扫 {} 目录、{:.2}s）",
+                                st.removed,
+                                st.added,
                                 st.elapsed_ms / 1000.0
                             );
                         }
                         (false, true) => {
+                            // 挂载盘消失：冻结索引，保留节点等挂回来，不能把底层普通
+                            // 目录扫进来顶掉已经挂载过的盘。挂回同一块盘只重挂监听，
+                            // 换盘才会清空重扫（在 true,false / true,true 分支处理）。
                             eprintln!("[sfsd] 挂载点消失，索引冻结（不清节点，等恢复）：{root}");
                         }
                         (false, false) => {}
@@ -487,15 +512,57 @@ fn spawn_mount_sampler(svc: Arc<Service>, roots: Vec<String>, interval: Duration
 pub fn serve(cfg: Config) -> std::io::Result<()> {
     let t0 = std::time::Instant::now();
 
-    // 根目录里没挂上的（自动挂载未就绪）不扫：扫了就是「空目录 → 全删」，
-    // 会把索引清干净。对齐 Go 的 `isMountReady` / `pendingRoots`。
-    let (ready_roots, pending_roots): (Vec<String>, Vec<String>) =
-        cfg.roots.iter().cloned().partition(|r| is_mount_ready(r));
+    // 每个监控根的类型来自 root-types.yaml（rootConfigPath 可改位置）：首次启动
+    // 自动为每个 root 生成一条记录，按当前是否挂载识别成 mount / normal；之后可
+    // 手动修改，重启生效。mount 模式未挂载时保持原行为暂不索引；normal 模式直接索引。
+    let root_cfg_path: PathBuf = {
+        let p = cfg.root_config_path.trim();
+        if p.is_empty() {
+            PathBuf::from(rootcfg::DEFAULT_FILE_NAME)
+        } else {
+            PathBuf::from(p)
+        }
+    };
+    let ensured = rootcfg::ensure(&root_cfg_path, &cfg.roots)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if ensured.created {
+        eprintln!(
+            "[sfsd] 首次启动：已生成根路径配置文件 {}（每个监控路径一条记录）",
+            root_cfg_path.display()
+        );
+    }
+    if let Some(e) = &ensured.write_error {
+        eprintln!(
+            "[sfsd] 警告：写根路径配置文件 {} 失败（本次按识别结果继续）：{e}",
+            root_cfg_path.display()
+        );
+    }
+    if !ensured.created && ensured.write_error.is_none() {
+        for (r, m) in &ensured.added {
+            eprintln!(
+                "[sfsd] 根路径类型配置缺少新根，已追加：{r} -> {}（{}）",
+                m.as_str(),
+                root_cfg_path.display()
+            );
+        }
+    }
+    let modes = ensured.modes;
+    let mode_list: Vec<String> = cfg
+        .roots
+        .iter()
+        .map(|r| format!("{r}={}", modes.get(r).as_str()))
+        .collect();
+    eprintln!(
+        "[sfsd] 根路径模式（{}）：{}",
+        root_cfg_path.display(),
+        mode_list.join(", ")
+    );
+    let (ready_roots, pending_roots) = rootcfg::partition(&cfg.roots, &modes, is_mount_ready);
     for r in &pending_roots {
-        eprintln!("[sfsd] 根目录未挂载，暂不索引（等挂上后自动接上）：{r}");
+        eprintln!("[sfsd] 根目录配置为挂载盘模式但未挂载，暂不索引（等挂上后自动接上）：{r}");
     }
     if ready_roots.is_empty() {
-        eprintln!("[sfsd] 没有已挂载的根目录：先起服务、空索引，盘挂上后自动接上");
+        eprintln!("[sfsd] 没有可索引的根目录：先起服务、空索引，挂载盘模式的盘挂上后自动接上");
     }
 
     // 生效的可调项打一行，免得「写了配置但被静默忽略」（配置项多、默认值都在代码里）。
@@ -562,6 +629,31 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             eprintln!("[sfsd] --rescan：未配置 snapshotPath，冷启动本来就会全量扫盘");
         }
     }
+    let applied_path = snapshot
+        .as_ref()
+        .map(|p| p.with_file_name("rootmode.applied.json"));
+    // 用户改了 root-types.yaml 的某条类型：快照还是按旧类型扫出来的，重启后
+    // 只把这个根清空重扫（先确认本次真的会加载快照；冷启动首次扫盘不需要重扫）。
+    let changed_roots: Vec<String> = {
+        let snapshot_exists = !cfg.rescan && snapshot.as_ref().map(|p| p.exists()).unwrap_or(false);
+        if snapshot_exists {
+            match applied_path.as_deref().and_then(rootcfg::load_applied) {
+                Some(prev) => ready_roots
+                    .iter()
+                    .filter(|r| {
+                        prev.roots
+                            .get(*r)
+                            .map(|old| *old != modes.get(r.as_str()))
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    };
     let persist = index::Persist {
         snapshot: snapshot.clone(),
         wal: wal.clone(),
@@ -589,6 +681,22 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     svc.compact_cooldown_ms = cfg.compact_cooldown_ms;
     svc.compact_force = cfg.compact_force_ratio;
     let svc = Arc::new(svc);
+
+    for r in &changed_roots {
+        let st = svc.adopt_root(r);
+        svc.resync_watches(r);
+        eprintln!(
+            "[sfsd] 根路径类型配置已变更，按新模式清空重扫：{r}（清理 {} 节点、重扫 {} 目录、{:.2}s）",
+            st.removed,
+            st.added,
+            st.elapsed_ms / 1000.0
+        );
+    }
+    if let Some(p) = applied_path.as_deref() {
+        if let Err(e) = rootcfg::save_applied(p, &modes) {
+            eprintln!("[sfsd] 写根路径类型运行状态失败（不影响服务）：{e}");
+        }
+    }
 
     // 落盘调度：对齐 Go 的 `StartPersistenceTask`（`main/file_task.go:33-72`）。
     //   ① 每天 `checkpointAt`（默认 03:00）到点：清过期删除历史 → 看 WAL 大小，
@@ -751,6 +859,11 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             let ok = is_mount_ready(r);
             let id = if ok { mount::probe_root(r) } else { None };
             g.observe(r, ok, id.as_ref());
+            if modes.get(r) == rootcfg::RootMode::Normal && !ok {
+                // 普通路径当前没挂载，索引的是底层目录；清掉旧盘身份，将来第一次
+                // 挂上盘不能按「同一块盘恢复」只重挂监听，必须清空重扫。
+                g.forget_id(r);
+            }
         }
     }
     let all_roots: Vec<String> = cfg.roots.clone();
@@ -764,7 +877,12 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         }
     }
     // 巡检不依赖监听：盘挂上时至少能把索引接起来（重挂 watch 只在监听线程里做）
-    spawn_mount_sampler(Arc::clone(&svc), all_roots, mount_interval);
+    spawn_mount_sampler(
+        Arc::clone(&svc),
+        all_roots,
+        root_cfg_path.clone(),
+        mount_interval,
+    );
 
     // WAL 定时落盘：对齐 Go 的 100ms ticker + `Sync`（`main/file_save.go:735-766`）。
     // 光靠「事件批结尾 flush」有个洞：一批事件落完盘之后再无事件，靠攒满缓冲等不到；

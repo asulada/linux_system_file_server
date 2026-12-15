@@ -109,6 +109,7 @@ watchModify: false       # 是否订 IN_MODIFY（默认关：写完必有 CLOSE_
 watchAttrib: false       # 是否订 IN_ATTRIB（默认关：chmod 常产生大量事件而内容不变）
 historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
+rootConfigPath: ./root-types.yaml # 每条根路径的类型（mount/normal；空=与配置文件同目录）；首次启动自动生成
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘
 snapshotInterval: 0      # 额外定时落盘（秒）。0 = 只靠 checkpointAt + walMaxBytes（默认，对齐 Go）
 checkpointAt: "03:00"    # 每天本地这个时刻检查一次：WAL 没超 walMaxBytes 就一个字节都不写
@@ -158,7 +159,7 @@ sfs_migrate --go ./index.db --root /mnt/data --out /tmp/x.db --dump   # 调试�
 
 新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
 
-**挂载门禁（对齐 Go `isMountReady`）**：根目录对应的盘没挂上时**不索引**（否则目录存在但内容不可见，等于把索引清空）。这是 systemd automount 场景的必备行为，缺失会让「盘没起来 → 索引空」变成静默事故。
+**挂载门禁（按 `root-types.yaml` 的根类型判定，`rootcfg.rs`）**：首次启动会在配置文件同目录生成 `root-types.yaml`（可用 `rootConfigPath` 改位置），每个 root 默认按当前是否挂载写 `mount` 或 `normal`；之后可直接改文件。`mount` 根必须挂在真实挂载点上才索引（对齐 Go `isMountReady`），未挂载时日志「根目录配置为挂载盘模式但未挂载」，查询回 404；`normal` 根不要求挂载点，启动直接索引。启动时严格按文件判断，不改已有条目；只有运行中 `normal` 根首次检测到挂载点时，才把该条回写为 `mount`（并清空重扫该根）。`mount` 根挂载点消失只冻结索引、不清节点、不回写成 `normal`。改了某根类型重启后，仅该根清空重扫。
 
 **挂载巡检（常驻、覆盖全部根，`mount.rs` + `mod.rs`）**：每 `mountCheckInterval` 秒给每个根采两样东西——挂没挂上、盘的**身份**（设备号 / 文件系统类型 / 挂载源 / `statfs` 总块数，身份落在快照旁的 `rootdev.json`）。状态翻转后分三支：
 - 挂回来且**同一块盘**（判序照 Go：挂载源优先 → 设备号 → 类型+源+块数）→ 只按索引重挂 inotify，**不读盘**（卸载时内核把这块盘上的 wd 全摘了，重挂不会自动恢复）；
@@ -217,7 +218,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 斜率在减速（逼近平台，`VmData 267MB > VmRSS 240MB` 指向分配器碎片）。当时「墓碑槽位永不回收」是结构性的（`src/node.rs:71 remove` 只翻 `alive`、`push` 永远追加），2026-12-10 已由后台回收线程补上，churn 实测见下。
 
 **墓碑回收实测**（`churn.sh`：4000 个文件，删 2040 个让墓碑占存活 86%）：40 次 HTTP 删除平均 **15ms/次**（改逐路径前是 114ms/次，那段耗时全在同步对账父目录，与回收无关），回收发生在**写空窗后的独立线程**（t≈60s），日志「墓碑回收：4402 → 2362 个节点（释放 2040 个槽位）」，RSS 11944kB → 9960kB（2026-12-10 逐路径版实测 5088 → 5312kB），收完 `txt` 总数 2360 = 4000−2040+400，计数自洽。
-同一轮 soak 暴露的部署约束：**root 必须是挂载点**（Go `isMountReady` 与 `src/server/mount.rs` 同语义，`/` 不算挂载），落在系统盘上会静默不索引；`static_dir` 必须指到真实前端目录。
+同一轮 soak 暴露的部署约束：`mount` 根必须是挂载点（Go `isMountReady` 与 `src/server/mount.rs` 同语义，`/` 不算挂载），落在系统盘上会静默不索引；`normal` 根不要求挂载点（见上面的 `root-types.yaml`）。`static_dir` 必须指到真实前端目录。
 
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 
@@ -246,7 +247,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 
 ## 尚未实现
 
-- 上传/回收站相关（`/filess/upload`、`mkdir`、`rename`、`recycle`）——Go 侧对应能力尚未接入服务层
+- 非缺口：`/filess/upload`、`mkdir`、`rename`、`recycle` 在 Go 服务层路由表（`main/main.go:530-540`）里也没有注册，Rust 与 Go 对这 4 个路径同回 404；它们不属于切换缺口，需要上传/回收站是另一个功能需求
 - 迁移时解析 Go 的 `index.wal`（`sfs_migrate` 只读基线与增量段，非正常退出那一窗靠上线后对账补）
 - 子树用「DFS 先序 id + 区间」替代链表遍历（`Engine::candidates` 里现在是真遍历子树）
 - 时间窗按天分桶位图、`fileType` 以外的筛选维度位图化
@@ -271,15 +272,16 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `mounttest.sh` | 两块 loop ext4 镜像，验挂载三分支（同盘重挂/换盘/卸载冻结） | 四段全过 |
 | `sfs_compactbench 1000000 0.3` | 回收分段计时（锁外/锁内），纯内存不上盘 | 已跑 |
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
-| `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | **未跑** |
-| `conc_rw.py` | 6 读 2 写，断言「删后 200ms 内必须搜不到」（抓缓存脏读） | **未跑** |
+| `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | 3 轮 PASS（行数 0 属未提交窗口预期；已提交行另验：25 行保留、0 重复、重启可读） |
+| `conc_rw.py` | 6 读 2 写，断言「删后 200ms 内必须搜不到」（抓缓存脏读） | PASS（60s，122917 请求，0 错，删后可见 0 超时） |
+| `preflight.py` | 上线前配置核对：按 `root-types.yaml` 检查（`mount` 根须挂载点、`normal` 根须目录存在）、`static_dir` 须含 `index-go.html` 或 `index.html` | 已跑（VM 真实前端待同步） |
 
 ## 待办（按优先级）
 
 1. 隔离实验定性那 102MB：4 组 × 1000 次「建→可见→删」对照（新名字 / 同名复用 / 关历史 / 关 watch）。
 2. ~~墓碑回收~~（已完成：stable id + 后台 `recycle_tombstones`）→ ~~回收 496ms 停顿~~（改为锁外 337ms/锁内 3ms）→ ~~删除 114ms 同步对账父目录~~（改为逐路径 O(1)，实测 15ms/次，余量在删除历史的 sqlite 落盘）。
 3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
-4. 跑 `kill9.py`、`conc_rw.py`。
+4. ~~跑 `kill9.py`、`conc_rw.py`~~（已完成：kill9 3 轮 PASS + 已提交行跨 kill -9 验证 PASS；conc_rw 60s 122917 请求 0 错）。
 | `pstress.py` | 同口径压测：按 250ms 采样 `/proc/<pid>` 的 CPU 与 RSS/HWM，分 idle/query/churn 三段出 p50/p95/p99 | 已跑（见下「压测基线」） |
 | `loadgen/main.go` | Go 压测客户端（keep-alive 连接池 + 8 协程 + 自带 churn），**测服务端延迟用这个**；`go build -o loadgen ./rust/loadgen` | 已跑（见下「换客户端重测」） |
 | `loadgen` 用法 | `./loadgen -base <url> -workers 8 -secs 20 [-churn <dir> -rate 1000]`，输出 qps/p50/p90/p95/p99/max 的 JSON | — |

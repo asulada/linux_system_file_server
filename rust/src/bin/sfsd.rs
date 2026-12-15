@@ -18,7 +18,10 @@ fn usage() {
   -r, --root <dir>      索引根目录，可重复，覆盖配置里的 roots
   -t, --threads <n>     工作线程数，默认 8
   --rescan              人工全盘重扫：删掉快照与增量段后冷启动扫一遍（唯一的重扫入口）
-  -h, --help            显示本帮助"
+  -h, --help            显示本帮助
+
+首次启动会在 -c 配置文件同目录生成 root-types.yaml（可用配置项 rootConfigPath 改路径），
+每个监控路径一条记录，可手动改成 mount（必须是挂载盘）或 normal（普通路径），重启生效。"
     );
 }
 
@@ -92,6 +95,17 @@ fn main() {
     if cfg.roots.is_empty() {
         eprintln!("没有配置索引根目录（go.yaml 的 roots 或 -r 参数）");
         exit(1);
+    }
+    if cfg.root_config_path.trim().is_empty() {
+        let dir = std::path::Path::new(&cfg_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        cfg.root_config_path = dir
+            .join(server::rootcfg::DEFAULT_FILE_NAME)
+            .to_string_lossy()
+            .into_owned();
     }
 
     if let Err(e) = server::serve(cfg) {

@@ -7,7 +7,7 @@
 ## 1. 目标与非目标
 
 **目标**
-- 同一个 `go.yaml` 配置可直接驱动 `sfsd`，不需要第二份配置文件。
+- 同一个 `go.yaml` 配置可直接驱动 `sfsd`；根路径的 `mount`/`normal` 模式放在首次启动自动生成的 `root-types.yaml`（`rootConfigPath` 可改），不需要手写第二份业务配置。
 - `/filess/*` 12 条路由 + `/static/*` + `/` 的行为与 Go 版逐字段一致（含怪癖，例如无结果时 `offset=0,total=0`）。
 - 与 Go 版 JWT 互通：两边签发的 token 互认可验。
 - 查询带 5 分钟结果缓存与写时失效，等价于 `main/file_index.go:490 searchCache` + `CacheTTL = 5 * time.Minute`。
@@ -53,6 +53,8 @@
 | POST | `/filess/deleteInvalid` | 是 | 3 |
 | POST | `/filess/exportInvalid` | 是 | 3 |
 | GET | `/filess/openUrl` | 是 | 3 |
+
+> 范围说明：Go 服务层（`main/main.go:530-540`）同样没有注册 `/filess/upload`、`mkdir`、`rename`、`recycle`，两侧都返回 404；这不是切换缺口，不在本表内。
 
 ### 2.4 login
 请求 `{"name":"admin","pwd":"admin"}`；三种结果：

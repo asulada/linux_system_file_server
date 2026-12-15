@@ -4,9 +4,10 @@
 
 - `sfsd` 是 Rust 版完整服务（分支 `feature/rust-index`），用手写 HTTP/1.1 + 固定线程池（`threads`），不引 async 运行时。
 - 路由与 Go 版逐条对齐：`/filess/login`、`search`、`list`、`digest`、`changed`、`history`、`create`、`delete`、`deleteInvalid`、`exportInvalid`、`openUrl`，加 `/`、`/static/*`、其余 404 `{"message":"Page not found"}`。
+- **路由范围已核对**：Go 服务层只注册 `login/search/list/digest/changed/history/create/delete/deleteInvalid/exportInvalid/openUrl` 共 11 条（`main/main.go:530-540`），Rust 逐条一致；`/filess/upload`、`mkdir`、`rename`、`recycle` 两侧都未注册、同回 404，不是切换到 `sfsd` 的功能缺口。
 - **Go 的 `/filess/log`（前端日志上报）未实现**，前端调用会拿到 404；Go 版部署时可切回。
 - 认证：除 `login` 外全部要求头 `token`，HS256 验签；失败回**裸 401**（无 body）。
-- **全盘重扫只能人工触发**：`sfsd --rescan`（启动时删快照 + 增量段 + `.needs-rescan` 标记，走冷启动扫盘）。程序自己不扫盘——inotify 事件丢失只落 `<快照>.needs-rescan` 标记并报一次日志，启动时若看到标记会提示人工执行 `--rescan`。
+- **全盘重扫只能人工触发**：`sfsd --rescan`（启动时删快照 + 增量段 + `.needs-rescan` 标记，走冷启动扫盘）。程序自己不扫盘（改 `root-types.yaml` 中某根类型只清空重扫该根）——inotify 事件丢失只落 `<快照>.needs-rescan` 标记并报一次日志，启动时若看到标记会提示人工执行 `--rescan`。
 
 ## 与 Go 的响应差异（对拍已确认的）
 
@@ -22,6 +23,12 @@
 - `rust/gen_corpus.py` + `rust/cmp_api.py`：读路径集合对拍（list/digest/changed/search 逐字段）。
 - `rust/smoke.py <base> <root>`：端到端冒烟（登录→搜索→列表→历史→删除→导出，30 条断言）。
 - `rust/soak.py`：长稳压测，见「测试与证据」。
+
+## 上线前检查（切换前必须过）
+
+- 跑 `python3 rust/preflight.py <实际部署的 go.yaml>`：按 `root-types.yaml`（默认与 `go.yaml` 同目录，可用 `rootConfigPath` 指定）逐根检查——`normal` 只要求目录存在且不是 `/`，`mount` 必须是独立挂载点；`static_dir` 下必须有 `index-go.html` 或 `index.html`。任一失败返回 2。首次启动前缺失的条目按当前是否挂载模拟（挂载点为 `mount`，否则 `normal`）。
+- 2026-12-15 VM `/opt/sfs-run/go.yaml`：真实前端已同步到 `/opt/sfs-run/main/static/index-go.html`，root1/root2 自动判为 `normal`，预检输出 `PREFLIGHT-PASS`。
+- 切换前同时确认：`kill9.py`、`conc_rw.py` 已跑（2026-12-15 均已 PASS，见 `docs/测试存档文件/2026-12-15-上线前验收/说明.md`）。
 
 ## 切回 Go 的方式
 
