@@ -797,7 +797,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     }
 
     let app = Arc::new(App { cfg, svc });
-    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let (tx, rx) = mpsc::channel::<(TcpStream, std::time::Instant)>();
     let rx = Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..app.cfg.threads.max(1) {
         let app = Arc::clone(&app);
@@ -813,7 +813,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
                     Err(_) => return,
                 }
             };
-            if let Err(e) = handle_conn(&app, stream) {
+            if let Err(e) = handle_conn(&app, stream.0, stream.1) {
                 eprintln!("[sfsd] 连接结束: {e}");
             }
         });
@@ -823,7 +823,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         match stream {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
-                if send(&tx, s).is_err() {
+                if send(&tx, (s, std::time::Instant::now())).is_err() {
                     break;
                 }
             }
@@ -833,7 +833,10 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     Ok(())
 }
 
-fn send(tx: &Sender<TcpStream>, s: TcpStream) -> Result<(), mpsc::SendError<TcpStream>> {
+fn send(
+    tx: &Sender<(TcpStream, std::time::Instant)>,
+    s: (TcpStream, std::time::Instant),
+) -> Result<(), mpsc::SendError<(TcpStream, std::time::Instant)>> {
     tx.send(s)
 }
 
@@ -927,16 +930,22 @@ fn do_checkpoint(s: &Service, roots: &[String], base: &Path, reason: &str) {
     }
 }
 
-fn handle_conn(app: &App, stream: TcpStream) -> std::io::Result<()> {
+fn handle_conn(app: &App, stream: TcpStream, t_accept: std::time::Instant) -> std::io::Result<()> {
     let mut w = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
+    // 这条连接第一次拿到线程之前的等待（accept → 线程池取到）也要记，否则「等线程」
+    // 的排队时间会算到客户端头上，看不出是服务端排队。
+    let mut queued = Some(t_accept);
     loop {
         let req = match http::read_request(&mut reader, app.cfg.http_max_body_bytes)? {
             Some(r) => r,
             None => return Ok(()),
         };
         let keep = req.wants_keep_alive();
+        let t_handle = std::time::Instant::now();
         route(app, &req, &mut w, keep)?;
+        let queue = queued.take().map(|t| t.elapsed()).unwrap_or_default();
+        app.svc.note_http(queue, t_handle.elapsed());
         if !keep {
             return Ok(());
         }

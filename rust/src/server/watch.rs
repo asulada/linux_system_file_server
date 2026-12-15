@@ -178,6 +178,19 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
     // 之间写进去的文件收不到事件（解压、rsync 落整棵树时是常态）。这批目录在事件处理完
     // 之后补对账一次，把窗口期内漏掉的条目补上。
     let mut recheck_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 改法 A：文件类 upsert 先攒在批里，一块事件只取一次写锁（每 200 条放一次让读者过）。
+    // 批里只有「文件新增/刷新」；目录、MOVE、DELETE 必须按顺序当场处理，见各自的 `continue`。
+    const UPSERT_BATCH: usize = 200;
+    fn flush_upserts(svc: &Service, b: &mut Vec<String>) {
+        if b.is_empty() {
+            return;
+        }
+        for chunk in b.chunks(UPSERT_BATCH) {
+            svc.event_upsert_batch(chunk);
+        }
+        b.clear();
+    }
+    let mut upsert_batch: Vec<String> = Vec::new();
 
     loop {
         let n = unsafe {
@@ -343,11 +356,16 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                                     ws.add(&d);
                                 }
                             } else {
-                                svc.event_upsert(&full);
+                                upsert_batch.push(full);
                             }
                         }
                     }
                     continue;
+                }
+                // 删除/改名前先把待插入的批落定：否则「同批先建后删」会颠倒，
+                // 批里的节点在删除之后才插进索引，留下幽灵。
+                if ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO) != 0 {
+                    flush_upserts(&svc, &mut upsert_batch);
                 }
                 if ev.mask & libc::IN_DELETE != 0 {
                     svc.event_remove(&full, "deleted");
@@ -362,14 +380,19 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
                             ws.add(&d);
                         }
                     } else {
-                        // 刚 CREATE 的文件可能还是 0 字节，先建节点，IN_CLOSE_WRITE 再刷大小
-                        svc.event_upsert(&full);
+                        // 刚 CREATE 的文件可能还是 0 字节；攒到本批末尾统一建节点，
+                        // 同一文件的 IN_CLOSE_WRITE 会带来正确 size（批内已按路径归并）
+                        upsert_batch.push(full);
                     }
                     continue;
                 }
                 // 写完 / 属性变 / 目录 mtime 变：刷 size+mtime（与 Go 一致，以磁盘为准）
                 if ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MODIFY | libc::IN_ATTRIB) != 0 {
-                    svc.event_upsert(&full);
+                    if isdir {
+                        svc.event_upsert(&full);
+                    } else {
+                        upsert_batch.push(full);
+                    }
                 }
             }
         }
@@ -378,6 +401,7 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
         // 这批的 WAL 记录一起落盘一次，相当于 Go 那边 bufio 攒满才写；不同处是我们
         // 的批边界是「事件批」而不是 32KB，所以 churn 再高也不会攒到下一轮才丢。
         if n > 0 {
+            flush_upserts(&svc, &mut upsert_batch);
             svc.flush_wal();
         // 新监听的目录补一次对账：把「watch 生效前写进去的文件」补进索引。
         // 逐目录调用（每次自己放锁），所以即便一次解压出几百个目录，也不会攥着一把锁扫全程。
@@ -385,7 +409,9 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
             let dirs: Vec<String> = recheck_dirs.drain().collect();
             let mut added = 0usize;
             for d in &dirs {
+                let t_rc = std::time::Instant::now();
                 let st = svc.reconcile(std::slice::from_ref(d));
+                svc.note_reconcile(t_rc.elapsed());
                 added += st.added;
             }
             if added > 0 {

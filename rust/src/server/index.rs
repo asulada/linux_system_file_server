@@ -135,6 +135,14 @@ pub struct Service {
     pub ttl: std::time::Duration,
     /// 结构变过、排序数组待重排（下次 `search` 前补；`list` 走即时比较器，不受影响）
     pub sort_dirty: std::sync::atomic::AtomicBool,
+    /// 查询侧拆解（churn 档 p50 定位用）：次数 / 等读锁 / 取候选 / 排序 / 候选总数
+    pub q_count: AtomicU64,
+    pub q_wait_ns: AtomicU64,
+    pub q_cand_ns: AtomicU64,
+    pub q_sort_ns: AtomicU64,
+    pub q_cand: AtomicU64,
+    /// `search` 整体耗时（含缓存取/存 + 分页），用来和 `collect` 内部耗时对差
+    pub q_total_ns: AtomicU64,
     /// 不限流会让每个查询都白跑一趟 60–90ms 的全量排序（207k 档实测 p90 172ms）。
     /// 严格对齐 Go 的关键词规则（见 `keyword_is_strict`）
     pub strict: bool,
@@ -159,6 +167,16 @@ pub struct Service {
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
     pub last_compact_ms: AtomicU64,
+    /// 对账次数 / 累计耗时 / 最长一次（churn 档里它周期性长持写锁，是查询被堵的嫌疑之一）
+    pub rc_count: AtomicU64,
+    pub rc_ns: AtomicU64,
+    pub rc_max_ns: AtomicU64,
+    /// HTTP 层自测：请求数 / 等空闲线程累计纳秒 / 处理累计纳秒 / 各自最长
+    pub http_count: AtomicU64,
+    pub http_queue_ns: AtomicU64,
+    pub http_queue_max_ns: AtomicU64,
+    pub http_handle_ns: AtomicU64,
+    pub http_handle_max_ns: AtomicU64,
     /// 索引可能需要人工重扫（事件丢失）：已落标记文件并在日志里报过一次。
     /// **硬规定：程序自己不做全盘重扫**，这里只负责把「重扫」这件事交给人。
     pub rescan_flagged: std::sync::atomic::AtomicBool,
@@ -253,6 +271,24 @@ pub struct Stats {
     pub ev_max_ns: u64,
     /// 事件路径：路径解析累计纳秒
     pub ev_resolve_ns: u64,
+    /// 查询路径：次数 / 等读锁 / 取候选 / 排序累计纳秒 / 候选总数
+    pub q_count: u64,
+    /// 对账次数 / 累计纳秒 / 最长一次纳秒
+    pub rc_count: u64,
+    /// HTTP 层：请求数 / 等线程 / 处理 的累计与最长纳秒
+    pub http_count: u64,
+    pub http_queue_ns: u64,
+    pub http_queue_max_ns: u64,
+    pub http_handle_ns: u64,
+    pub http_handle_max_ns: u64,
+    pub rc_ns: u64,
+    pub rc_max_ns: u64,
+    pub q_wait_ns: u64,
+    pub q_cand_ns: u64,
+    pub q_sort_ns: u64,
+    pub q_cand: u64,
+    /// `search` 整体累计纳秒（含缓存取/存与分页）
+    pub q_total_ns: u64,
     /// 插入路径：`push_node` 累计纳秒
     pub push_ns: u64,
     /// 插入路径：`ngram.add` 累计纳秒
@@ -567,6 +603,12 @@ impl Service {
             exclude: exclude_suffix.to_vec(),
             ttl: cache_ttl,
             sort_dirty: std::sync::atomic::AtomicBool::new(false),
+            q_count: AtomicU64::new(0),
+            q_wait_ns: AtomicU64::new(0),
+            q_cand_ns: AtomicU64::new(0),
+            q_sort_ns: AtomicU64::new(0),
+            q_cand: AtomicU64::new(0),
+            q_total_ns: AtomicU64::new(0),
             strict: true,
             history: Mutex::new(None),
             invalid: Mutex::new(HashSet::new()),
@@ -578,6 +620,14 @@ impl Service {
             compact_force: COMPACT_FORCE_RATIO,
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
+            rc_count: AtomicU64::new(0),
+            rc_ns: AtomicU64::new(0),
+            rc_max_ns: AtomicU64::new(0),
+            http_count: AtomicU64::new(0),
+            http_queue_ns: AtomicU64::new(0),
+            http_queue_max_ns: AtomicU64::new(0),
+            http_handle_ns: AtomicU64::new(0),
+            http_handle_max_ns: AtomicU64::new(0),
             rescan_flagged: std::sync::atomic::AtomicBool::new(false),
             walking: AtomicUsize::new(0),
             persist: Persist::default(),
@@ -692,7 +742,31 @@ impl Service {
     }
 
     /// 搜索 + 分页。`keywords` 必须已小写（与 Go 侧调用方一致）。
+    /// `search` 的总耗时（含缓存取/存与分页），与 `collect` 的内部耗时对比可判断
+    /// 剩余时间是否在缓存或分页上。
+    pub fn search_total_ns(&self) -> u64 {
+        self.q_total_ns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn search(
+        &self,
+        keywords: &[String],
+        sort_by: u8,
+        sort_order: u8,
+        file_type: u8,
+        offset: usize,
+        limit: usize,
+    ) -> SearchPage {
+        let t_total = std::time::Instant::now();
+        let r = self.search_inner(keywords, sort_by, sort_order, file_type, offset, limit);
+        self.q_total_ns.fetch_add(
+            t_total.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        r
+    }
+
+    fn search_inner(
         &self,
         keywords: &[String],
         sort_by: u8,
@@ -949,6 +1023,107 @@ impl Service {
     /// 返回**新发现的目录全路径**（调用方要给它们挂 inotify）。目录只在
     /// 「新建」时才递归扫一遍——和 Go 的 `scanDirectory` 一致，改名/复制过来的
     /// 由各自的 CREATE 事件补。
+    /// 一批「文件新增/刷新」事件共用**一把**写锁（改法 A）。
+    ///
+    /// 为什么单开一个入口而不复用 `event_upsert`：churn 档实测 1378 事件/s、每事件
+    /// 76µs 锁内工作，逐条拿锁让 8 个查询读者排队到 p50 73ms（关掉 watch 后同负载
+    /// p50 0.94ms）。这里只批「文件」类事件——目录要立刻挂监听、MOVE 要配 cookie、
+    /// DELETE 要保历史顺序，仍走单条路径。
+    ///
+    /// 锁外只做 `stat`（失败即丢：CREATE 后立刻 DELETE 的文件当没发生），锁内逐条
+    /// resolve + touch/insert；父目录还没索引的跳过（父那一轮对账会连带扫到）。
+    pub fn event_upsert_batch(&self, paths: &[String]) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        struct Item {
+            path: String,
+            parent: String,
+            name: String,
+            size: u64,
+            mtime: i64,
+        }
+        let mut ev = EvGuard::new(&self.ev);
+        let mut items: Vec<Item> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let p = tree::clean_path(path);
+            let (parent_path, name) = match p.rsplit_once('/') {
+                Some((pp, n)) if !n.is_empty() => {
+                    let pp = if pp.is_empty() { "/".to_string() } else { pp.to_string() };
+                    (pp, n.to_string())
+                }
+                _ => continue,
+            };
+            if self.exclude.iter().any(|s| name.ends_with(s.as_str())) {
+                continue;
+            }
+            let t_stat = std::time::Instant::now();
+            let meta = std::fs::metadata(&p);
+            ev.add_stat(t_stat.elapsed());
+            let meta = match meta {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|x| x.as_secs() as i64)
+                .unwrap_or(0);
+            items.push(Item {
+                path: p,
+                parent: parent_path,
+                name,
+                size: meta.len(),
+                mtime,
+            });
+        }
+        if items.is_empty() {
+            return 0;
+        }
+        self.touch_write();
+        let t_lock = std::time::Instant::now();
+        let mut e = match self.engine.write() {
+            Ok(e) => e,
+            Err(p) => p.into_inner(),
+        };
+        ev.add_wait(t_lock.elapsed());
+        let mut inserted = 0usize;
+        for it in &items {
+            let t_res = std::time::Instant::now();
+            let found = tree::resolve(&e, &it.path);
+            ev.add_resolve(t_res.elapsed());
+            if let Some(id) = found {
+                // 已索引：只刷元数据（与单条路径的 `touch` 分支一致，不动目录大小）
+                if !e.store.is_dir[id as usize] {
+                    let t = std::time::Instant::now();
+                    e.touch(id, it.size, it.mtime);
+                    ev.add_touch(t.elapsed());
+                }
+                continue;
+            }
+            let t_res2 = std::time::Instant::now();
+            let parent = tree::resolve(&e, &it.parent);
+            ev.add_resolve(t_res2.elapsed());
+            let pid = match parent {
+                Some(id) => id,
+                None => continue,
+            };
+            e.insert(&it.name, pid, it.size, it.mtime, false);
+            inserted += 1;
+        }
+        drop(e);
+        let t_tail = std::time::Instant::now();
+        for it in &items {
+            self.touch_cache(&it.name);
+        }
+        ev.add_tail(t_tail.elapsed());
+        inserted
+    }
+
     pub fn event_upsert(&self, path: &str) -> Vec<String> {
         let mut ev = EvGuard::new(&self.ev);
         let p = tree::clean_path(path);
@@ -1455,6 +1630,28 @@ impl Service {
     ///
     /// 缓存那两项是为了回答「内存低」这个结论在大语料上还成不成立——
     /// 缓存不设上限时，最坏情况是「关键词条数 × 命中集大小 × 4 字节」。
+    /// 记一次 HTTP：`queue` = accept 到拿到空闲线程的等待，`handle` = 读到请求到响应写完
+    /// （不含 keep-alive 下等客户端下一条请求的空闲），用来判断端到端延迟是排队还是干活。
+    pub fn note_http(&self, queue: std::time::Duration, handle: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let q = queue.as_nanos() as u64;
+        let h = handle.as_nanos() as u64;
+        self.http_count.fetch_add(1, Relaxed);
+        self.http_queue_ns.fetch_add(q, Relaxed);
+        self.http_queue_max_ns.fetch_max(q, Relaxed);
+        self.http_handle_ns.fetch_add(h, Relaxed);
+        self.http_handle_max_ns.fetch_max(h, Relaxed);
+    }
+
+    /// 记一次对账（`reconcile`）的墙钟耗时，供 `/filess/stats` 判断它是否长持写锁。
+    pub fn note_reconcile(&self, d: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = d.as_nanos() as u64;
+        self.rc_count.fetch_add(1, Relaxed);
+        self.rc_ns.fetch_add(ns, Relaxed);
+        self.rc_max_ns.fetch_max(ns, Relaxed);
+    }
+
     pub fn stats(&self) -> Stats {
         let (cache_entries, cache_bytes) = self.cache.stats();
         let (nodes, grams, push_ns, gram_ns) = match self.engine.read() {
@@ -1497,6 +1694,20 @@ impl Service {
             ev_work_ns: self.ev.work_ns.load(Ordering::Relaxed),
             ev_max_ns: self.ev.max_ns.load(Ordering::Relaxed),
             ev_resolve_ns: self.ev.resolve_ns.load(Ordering::Relaxed),
+            q_count: self.q_count.load(Ordering::Relaxed),
+            q_wait_ns: self.q_wait_ns.load(Ordering::Relaxed),
+            q_cand_ns: self.q_cand_ns.load(Ordering::Relaxed),
+            q_sort_ns: self.q_sort_ns.load(Ordering::Relaxed),
+            q_cand: self.q_cand.load(Ordering::Relaxed),
+            q_total_ns: self.q_total_ns.load(Ordering::Relaxed),
+            rc_count: self.rc_count.load(Ordering::Relaxed),
+            http_count: self.http_count.load(Ordering::Relaxed),
+            http_queue_ns: self.http_queue_ns.load(Ordering::Relaxed),
+            http_queue_max_ns: self.http_queue_max_ns.load(Ordering::Relaxed),
+            http_handle_ns: self.http_handle_ns.load(Ordering::Relaxed),
+            http_handle_max_ns: self.http_handle_max_ns.load(Ordering::Relaxed),
+            rc_ns: self.rc_ns.load(Ordering::Relaxed),
+            rc_max_ns: self.rc_max_ns.load(Ordering::Relaxed),
             push_ns,
             gram_ns,
             touch_ns: self.ev.touch_ns.load(Ordering::Relaxed),
@@ -1783,10 +1994,16 @@ impl Service {
     fn ensure_sorted(&self) {}
 
     fn collect(&self, keywords: &[String], sort_by: u8, sort_order: u8) -> (Vec<u32>, Vec<u32>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // 查询侧拆解：等读锁 / 取候选 / 排序。churn 档 p50 到底花在哪，靠这三项分开。
+        let t_wait = std::time::Instant::now();
         let e = match self.engine.read() {
             Ok(e) => e,
             Err(p) => p.into_inner(),
         };
+        self.q_wait_ns
+            .fetch_add(t_wait.elapsed().as_nanos() as u64, Relaxed);
+        let t_cand = std::time::Instant::now();
         let q = Query {
             keywords: keywords.to_vec(),
             sort_by,
@@ -1797,6 +2014,10 @@ impl Service {
             root: None,
         };
         let cand = e.debug_candidates(&q);
+        self.q_cand.fetch_add(cand.len() as u64, Relaxed);
+        self.q_cand_ns
+            .fetch_add(t_cand.elapsed().as_nanos() as u64, Relaxed);
+        let t_sort = std::time::Instant::now();
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         for &id in &cand {
@@ -1826,6 +2047,9 @@ impl Service {
         };
         dirs.sort_by(cmp);
         files.sort_by(cmp);
+        self.q_sort_ns
+            .fetch_add(t_sort.elapsed().as_nanos() as u64, Relaxed);
+        self.q_count.fetch_add(1, Relaxed);
         (dirs, files)
     }
 }

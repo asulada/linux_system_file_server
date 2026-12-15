@@ -277,6 +277,14 @@ pub fn changed(svc: &Service, body: &Value) -> Result<Value, QueryError> {
 /// `/filess/stats`：运维指标（索引规模 / 缓存规模 / WAL 落盘耗时）。
 ///
 /// 只读、幂等、无副作用；`message` 与 `search` 一样是空串（封套形状跟其他接口一致）。
+fn if_avg(total: u64, n: u64) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        (((total as f64 / n as f64) / 1e6) * 1000.0).round() / 1000.0
+    }
+}
+
 pub fn stats(svc: &Service) -> Value {
     let s = svc.stats();
     let avg_ms = if s.wal_count == 0 {
@@ -300,6 +308,30 @@ pub fn stats(svc: &Service) -> Value {
                 "pending": s.wal_pending,
             },
             "historyPending": s.history_pending,
+            // HTTP 层自测：等空闲线程 vs 真正处理（判断端到端 70ms 是排队还是干活）
+            "http": {
+                "count": s.http_count,
+                "queueAvgMs": if_avg(s.http_queue_ns, s.http_count),
+                "queueMaxMs": ((s.http_queue_max_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "handleAvgMs": if_avg(s.http_handle_ns, s.http_count),
+                "handleMaxMs": ((s.http_handle_max_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+            },
+            // 对账（reconcile）频次与耗时：churn 档查询被堵是否来自它长持写锁
+            "rc": {
+                "count": s.rc_count,
+                "totalMs": ((s.rc_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "maxMs": ((s.rc_max_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+            },
+            // 查询侧拆解：churn 档 p50 到底花在等读锁、取候选还是排序
+            "q": {
+                "count": s.q_count,
+                "avgCand": if_avg(s.q_cand, s.q_count),
+                "waitMs": ((s.q_wait_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "candMs": ((s.q_cand_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "sortMs": ((s.q_sort_ns as f64 / 1e6) * 1000.0).round() / 1000.0,
+                "avgMs": if_avg(s.q_wait_ns + s.q_cand_ns + s.q_sort_ns, s.q_count),
+                "totalAvgMs": if_avg(s.q_total_ns, s.q_count),
+            },
             // 事件路径拆解：等锁 / stat / 锁内干活各占多少（回答 churn 期 p50 花在哪）
             "ev": {
                 "count": s.ev_count,
