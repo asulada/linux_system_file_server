@@ -8,6 +8,7 @@
 //! 阶段 1 还没有写路径，`invalidate_ids` 先给阶段 2 的 watcher 备着。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +25,11 @@ pub struct Cached {
 
 struct Inner {
     map: HashMap<String, Arc<Cached>>,
-    by_id: HashMap<u32, HashSet<String>>,
+    /// id → 收录它的缓存键的**哈希**（不是 String 键名）：`put` 要对整份结果
+    /// （比如 `txt` 的 3 万条）逐个 id 登记一次，存 String 就得每条 clone 一次
+    /// 堆分配（实测持锁 ~5ms），存 u64 只插一个数字（~0.2ms）。
+    /// 碰撞概率 2^-64；`invalidate_ids` 删条目时按 `map` 里真 key 的哈希再核对。
+    by_id: HashMap<u32, HashSet<u64>>,
     last_clean: Instant,
 }
 
@@ -126,7 +131,8 @@ impl SearchCache {
                 .collect();
             for k in stale {
                 if let Some(c) = g.map.remove(&k) {
-                    index_remove(&mut g.by_id, &c, &k);
+                    let kh = hash_key(&k);
+                    index_remove(&mut g.by_id, &c, kh);
                 }
             }
             g.last_clean = Instant::now();
@@ -138,8 +144,9 @@ impl SearchCache {
             ts: Instant::now(),
             gen,
         });
+        let kh = hash_key(&key);
         for &id in cached.dirs.iter().chain(cached.files.iter()) {
-            g.by_id.entry(id).or_default().insert(key.clone());
+            g.by_id.entry(id).or_default().insert(kh);
         }
         g.map.insert(key, Arc::clone(&cached));
         Some(cached)
@@ -153,14 +160,32 @@ impl SearchCache {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let mut keys: HashSet<String> = HashSet::new();
+        let mut hashes: HashSet<u64> = HashSet::new();
         for id in ids {
-            if let Some(ks) = g.by_id.remove(id) {
-                keys.extend(ks);
+            if let Some(hs) = g.by_id.remove(id) {
+                hashes.extend(hs);
             }
         }
-        for k in keys {
-            g.map.remove(&k);
+        if hashes.is_empty() {
+            return;
+        }
+        // 按 map 里真 key 的哈希匹配（哈希碰撞只剩理论上的 2^-64）
+        let mut hit_hashes: HashSet<u64> = HashSet::new();
+        g.map.retain(|k, _| {
+            let kh = hash_key(k);
+            if hashes.contains(&kh) {
+                hit_hashes.insert(kh);
+                false
+            } else {
+                true
+            }
+        });
+        // 其它 id 的 by_id 里还挂着这些已删键的哈希，顺手摘掉防泄漏
+        if !hit_hashes.is_empty() {
+            g.by_id.retain(|_, hs| {
+                hs.retain(|h| !hit_hashes.contains(h));
+                !hs.is_empty()
+            });
         }
     }
 
@@ -186,10 +211,17 @@ impl SearchCache {
     }
 }
 
-fn index_remove(by_id: &mut HashMap<u32, HashSet<String>>, c: &Cached, key: &str) {
+/// 缓存键的 64 位哈希（FxHash，与倒排同一套；键来自本进程拼的字符串，非敌对输入）。
+fn hash_key(s: &str) -> u64 {
+    let mut h = crate::ngram::FxHasher::default();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+fn index_remove(by_id: &mut HashMap<u32, HashSet<u64>>, c: &Cached, kh: u64) {
     for &id in c.dirs.iter().chain(c.files.iter()) {
         if let Some(ks) = by_id.get_mut(&id) {
-            ks.remove(key);
+            ks.remove(&kh);
             if ks.is_empty() {
                 by_id.remove(&id);
             }
