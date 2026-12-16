@@ -1,11 +1,11 @@
 # System File Server
 
-一个基于 Go 语言开发的Linux高性能文件系统索引和搜索服务器，支持实时文件监控、全文搜索和 Web 界面管理（web访问 http://localhost:9102/）。
+一个基于 Rust 开发的 Linux 高性能文件系统索引和搜索服务器，支持实时文件监控、全文搜索和 Web 界面管理（web访问 http://localhost:9102/）。
 
 ## 功能特性
 
-- 🚀 **高性能索引**: 使用内存映射和优化的数据结构实现快速文件索引
-- 🔍 **智能搜索**: 支持关键词分词搜索、高亮显示和模糊匹配
+- 🚀 **高性能索引**: 使用紧凑 SoA 数组和字符串池实现快速文件索引
+- 🔍 **智能搜索**: 支持关键词搜索（严格整词 / 宽松子串两种语义）、排序与过滤
 - 👁️ **实时监控**: 基于 inotify 的文件系统实时监控，自动更新索引
 - 💾 **持久化存储**: 支持索引数据持久化和 WAL（Write-Ahead Logging）日志
 - 🔐 **JWT 认证**: 基于 JWT 的用户认证机制
@@ -13,18 +13,18 @@
 - 📊 **文件管理**: 支持文件删除、无效文件导出等功能
 - 🕒 **变更检测**: 按目录 + 时间范围查询变更、列目录子项、目录指纹对比（可检出删除）
 - 🗑️ **删除历史**: 删除/移出记录落 SQLite（默认关闭，`historyEnabled: true` 开启），可跨重启按时间窗、子树、类型查询
-- ⚡ **并发处理**: 支持并行扫描和多线程索引构建
+- ⚡ **并发处理**: 支持并发扫描和多线程 HTTP 请求处理
 
 ## 技术栈
 
 ### 后端
-- **Go 1.25.7** - 编程语言
-- **Gin** - Web 框架
-- **Viper** - 配置管理
-- **Zap** - 高性能日志库
-- **JWT** - 身份认证
-- **Roaring Bitmap** - 高效的位图索引
-- **inotify** - Linux 文件系统监控
+- **Rust**（edition 2021）- 编程语言
+- **标准库 `TcpListener` + 固定线程池** - HTTP 服务
+- **serde / serde_yaml** - 配置解析
+- **hmac / sha2 / base64** - JWT 身份认证
+- **Roaring Bitmap** - 压缩位图索引
+- **rusqlite（bundled）** - 删除历史 SQLite 存储
+- **inotify（libc）** - Linux 文件系统监控
 
 ### 前端
 - **Vue 2.7.10** - 前端框架
@@ -35,36 +35,32 @@
 
 ```
 system_file_server/
-├── auth/                    # 认证模块
-│   └── jwt_util.go         # JWT 工具类
-├── logger/                  # 日志模块（可独立复用）
-│   ├── log_config.go       # 日志初始化与按天滚动
-│   ├── log_config_test.go  # 单元测试与基准
-│   └── README.md           # 本包的独立文档（随包复用）
-├── main/                    # 主程序
-│   ├── main.go             # 入口文件和路由配置
-│   ├── file_entity.go      # 文件实体定义
-│   ├── file_index.go       # 索引管理
-│   ├── file_search.go      # 搜索逻辑
-│   ├── file_sort.go        # 排序算法
-│   ├── file_save.go        # 数据持久化
-│   ├── file_string_store.go # 字符串存储
-│   ├── file_task.go        # 任务处理
-│   ├── file_watcher.go     # 文件监控
-│   └── api_util.go         # API 工具函数
-├── static/                  # 静态资源
-│   └── index-go.html       # 前端页面
-├── target/                  # 编译输出目录
-├── go.yaml                  # 配置文件
-├── go.mod                   # Go 模块依赖
-└── go.sum                   # 依赖校验文件
+├── rust/                        # 当前服务端（Rust）
+│   ├── src/
+│   │   ├── main.rs              # sfs-index CLI 入口
+│   │   ├── bin/sfsd.rs          # sfsd HTTP 服务入口
+│   │   ├── bin/sfs_migrate.rs   # 旧版索引迁移工具
+│   │   ├── engine.rs            # 索引、查询与增量更新
+│   │   ├── node.rs              # SoA 节点存储
+│   │   ├── ngram.rs             # n-gram 倒排索引
+│   │   ├── pool.rs              # 名称字符串池
+│   │   ├── sortidx.rs           # 排序索引
+│   │   ├── persist/             # 快照、WAL、增量段合并
+│   │   └── server/              # HTTP、认证、索引服务、inotify、根路径配置
+│   ├── preflight.py             # 上线前预检
+│   ├── Cargo.toml               # Rust 依赖与 release 配置
+│   └── README.md                # Rust 服务端详细文档
+├── main/static/index-go.html    # 前端页面（默认 static_dir 为 main/static）
+├── go.yaml                      # 配置文件（沿用原文件名）
+├── docs/                        # 设计、决策与测试证据
+└── README.md
 ```
 
 ## 快速开始
 
 ### 环境要求
 
-- Go 1.25.7 或更高版本
+- Rust 工具链（Cargo，edition 2021）
 - Linux 系统（使用 inotify 进行文件监控）
 - 足够的内存用于索引存储
 
@@ -76,26 +72,16 @@ git clone <repository-url>
 cd system_file_server
 ```
 
-2. **安装依赖**
+2. **编译**
 ```bash
-go mod download
+cargo build --release --manifest-path rust/Cargo.toml
 ```
 
 3. **配置参数**
 
-编辑 `go.yaml` 文件：
+编辑 `go.yaml` 文件（日志输出到 stderr，无需 `log` 配置段）：
 
 ```yaml
-# 日志配置
-log:
-  level: info                    # 日志级别: debug, info, warn, error
-  filename: ./logs/default.log   # 日志文件路径
-  maxsize: 100                   # 单个日志文件最大大小 (MB)
-  maxbackups: 3                  # 日文件保留份数（与 maxage 同时生效，谁更严听谁）
-  maxage: 30                     # 日文件保留天数
-  isstacktrace: true             # 是否记录堆栈信息
-  isstdout: true                 # 是否输出到控制台
-
 # 需要索引的根目录列表
 roots:
   - /root/go/2
@@ -111,8 +97,8 @@ excludeSuffix:
   - "4913"
   - "~"
 
-# 索引数据库路径
-dumpPath: ./index.db
+# 索引快照路径（留空 = 不快照，每次启动全量扫盘）
+snapshotPath: ./index.db
 
 # 管理员账号
 account: admin
@@ -122,8 +108,8 @@ password: admin
 jwtSecret: your-super-secret-key-here-2024
 
 # WAL 日志配置
-walPath: ./index.wal
-wALThreshold: 100  # WAL 文件大小阈值 (MB)
+walPath: ./index.db.wal
+walMaxBytes: 16777216  # WAL 超过该字节数后强制落盘（默认 16MB）
 
 # 内部接口（免 token）监听地址，默认只监听本机；置空则不启动
 # 需要被容器/其他机器调用时改成 0.0.0.0:9103 并限制来源 IP
@@ -136,7 +122,7 @@ watchAttrib: false
 
 # 增量快照合并：delta 总量超过基线的 1/N 就合并（默认 4，即 1/4）——这是主判据
 deltaMergeRatio: 4
-# 增量文件数硬上限，安全阀（默认 64）：只在体积判据一直没触发时兜底
+# 增量文件数硬上限，安全阀（默认 256）：只在体积判据一直没触发时兜底
 maxDeltaFiles: 64
 
 # 挂载状态采样周期（秒），默认 60
@@ -144,14 +130,15 @@ maxDeltaFiles: 64
 # 挂网络盘、要求恢复更快时可调小到 10；本地盘用 60 就够
 mountCheckInterval: 60
 
-# 倒排索引后端：memory（默认，内存位图）| sqlite（落到磁盘，重启免重建）
-ngramBackend: memory
-ngramPath: ./ngram.db
+# 每条根路径的类型（mount/normal）；留空 = 与配置文件同目录的 root-types.yaml
+rootConfigPath: ./root-types.yaml
 ```
+
+完整配置项见 [`rust/README.md`](rust/README.md)。
 
 4. **运行服务**
 ```bash
-go run main/main.go
+./rust/target/release/sfsd -c go.yaml -l 0.0.0.0:9102
 ```
 
 5. **访问应用**
@@ -164,10 +151,25 @@ go run main/main.go
 
 ### 编译部署
 
-**Linux 编译:**
+**Rust 版（当前服务）：**
 ```bash
-GOOS=linux GOARCH=amd64 go build -o target/system_file_server_linux main/main.go
+cd rust
+cargo build --release
 ```
+
+产出：
+- `rust/target/release/sfsd`：HTTP 服务
+- `rust/target/release/sfs-index`：索引自检与压测工具
+
+完整运行参数、配置项与上线前预检见 [`rust/README.md`](rust/README.md)。
+
+### GitHub 打包
+
+推送 `v*` 标签（如 `v1.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
+
+- 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
+- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
+- 标签触发时自动创建 GitHub Release 并上传压缩包与校验和
 
 ## API 接口
 
@@ -684,41 +686,15 @@ curl -X POST http://127.0.0.1:9103/filess/digest \
 >
 > 手工重置索引时，删 `index.db` 就够了——启动时会检测到"基线不存在但残留 delta"，自动丢弃增量并全量重扫（日志：`基线不存在但存在残留增量文件，已丢弃并全量重扫`）。要连增量一起清也可以：`rm -f index.db index.db.*.delta index.wal`。
 
-### 搜索索引的构建时机
+### 搜索索引（n-gram 倒排）
 
-N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启动时同步构建**：
+Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngramBackend` / `ngramPath` 配置项：
 
-1. 启动只加载内存节点，`/changed`、`/list`、`/digest` 立刻可用；
-2. N-gram 索引在后台协程分批构建，期间不长时间持有全局读锁，不阻塞 inotify 事件循环；
-3. 构建完成前的 `/search` 返回 **503**「搜索索引正在构建中，请稍后重试」——比返回假空集更安全；
-4. 构建期间发生的删除会记入待补删队列，构建结束后统一补掉，不会留下幽灵条目。
-
-启动日志里对应两行：`搜索索引构建完成 节点数=N 补删=K 耗时=…`。
-
-### 倒排索引后端（`ngramBackend`）
-
-两种后端，查询语义一致，`/search` 的入参与返回不变：
-
-| | `memory`（默认） | `sqlite` |
-| --- | --- | --- |
-| gram 范围 | 1–10 | 1–10（与内存后端一致） |
-| 存储 | 每分片 `map[gram]*roaring64.Bitmap` | 磁盘 `postings(gram,id)` + `gram_df(gram,df)` |
-| 常驻内存 | 与 gram 数成正比（主要是索引本身） | 只有 SQLite 页缓存 |
-| 重启 | 每次重建 | **复用已有库，秒级**（节点集合没变时） |
-| 关键词切分 | 整词哈希 | 先按分隔符切块，再块内查表 |
-| 建库耗时（10 万节点实测） | 3.2 s | 1 m 24 s |
-| 运行期增量写入 | 立即生效 | 攒批，最多滞后 1 s |
-| 库体积（10 万节点实测） | — | 107 MB（534 万行 postings、82 万 gram） |
-
-`sqlite` 后端的查询路径：关键词按 `[^\p{L}\p{Nd}]+` 切块 → 块内取材（≤10 字整块查表，>10 字切 10 字窗口求交）→ 取 gram 交集（按 `df` 升序，最小集当驱动集 + `EXISTS` 探测）→ 候选 ID 回原名 `strings.Contains` 验证。
-
-比内存后端多做了一步切块，所以 `.docx`、`合同_2026` 这类带分隔符的关键词在 `sqlite` 上能查到；内存后端是整词哈希，查不到（同一份数据：`.docx` 内存 0 条、sqlite 12444 条）。
-
-**复用判定**：`meta` 表里存 `version`、`nodes`（节点数）、`fingerprint`（全量 `mix64(id ^ fnv(name))` 的累加和）。三项全等才复用；否则清空重建。只比节点数是不够的——切到 `memory` 跑过一段之后库里的 gram 已经过期，节点数却一样，会静默复用错的库。
-
-**切换后端时**：`memory` 模式下的增删不写 `ngram.db`，所以切回 `sqlite` 时指纹必然不符，会全量重建一次（日志 `倒排库构建完成`）；之后正常复用（日志 `倒排库复用已有索引`）。
-
-`ngramPath` 与 `index.db` 同目录更省事（一起备份、一起删）。删掉 `ngram.db*` 不影响索引正确性，只是下次启动重建一次倒排。
+- 基线用紧凑 CSR 数组存 64 位 gram 哈希与升序 id 列表；增量用 `FxMap<u64, Vec<u32>>` 追加，删除靠结构层 `alive` 位过滤。
+- 启动时加载快照（或全量扫盘）后构建/恢复倒排，完成后才开始监听 HTTP 服务。
+- 增量达到阈值后自动合并（`ngramCompactMin`，默认 50 万；实际阈值为 `max(上次合并时存活数×2, 该值)`）。
+- 关键词默认严格模式（`strict_keywords=true`）：只接受 1–10 位小写字母/数字的整词哈希，超长、含大写或符号返回 0 条；启动加 `--loose` 改为「小写 + 子串」宽松匹配。
+- 删除、墓碑回收与倒排增量合并的细节见 [`rust/README.md`](rust/README.md)。
 
 ### 文件监控
 
@@ -734,7 +710,7 @@ N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启�
 
 | 情况 | 判定 | 动作 | 成本 |
 | --- | --- | --- | --- |
-| 盘暂时不在 | `isMountReady` 为假，或收到 `IN_UNMOUNT` | 索引**冻结**，节点保留，等恢复 | 0 |
+| 盘暂时不在 | 根路径配置为 `mount` 但当前不是挂载点，或收到 `IN_UNMOUNT` | 索引**冻结**，节点保留，等恢复 | 0 |
 | 同一块盘挂回来 | 挂载点 `st_dev` 不变 | 只重建 watch，不读盘 | O(目录数) |
 | 换了一块盘 | `st_dev` 变了 | 清空该 root 的旧节点 + 全量重扫 | O(文件数) |
 
@@ -743,9 +719,9 @@ N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启�
 - **收到 `IN_UNMOUNT` 就标记不可用**，不判断当前是否已重新挂载。`umount && mount` 若在几十毫秒内跑完，处理事件时盘已经回来了，按当前状态判断会得出「一切正常」，而 watch 其实已经没了。
 - **重建 watch 前必须清掉旧 wd 映射**（`DeleteWd`）。内核已作废的 wd 留在 `PathToWd` 里，`addWatch` 会直接 `return`，watch 永远补不回来。
 
-「盘暂时不在」「同一块盘挂回来」这两类的判定靠轮询，周期由 `mountCheckInterval` 控制（秒，默认 60）：稳态下每轮只是每个 root 一次 `isMountReady` 加一次 `stat`，不读盘、不遍历索引。它只影响上表第二行的恢复延迟——卸载瞬间的冻结由 `IN_UNMOUNT` 事件驱动，与该值无关。挂的是网络盘、要求恢复更快时调到 10 即可。
+「盘暂时不在」「同一块盘挂回来」这两类的判定靠轮询，周期由 `mountCheckInterval` 控制（秒，默认 60）：稳态下每轮只是每个 root 一次挂载点判断加一次 `stat`，不读盘、不遍历索引。它只影响上表第二行的恢复延迟——卸载瞬间的冻结由 `IN_UNMOUNT` 事件驱动，与该值无关。挂的是网络盘、要求恢复更快时调到 10 即可。
 
-**只有一个状态机。** 启动时未挂载的 root 不再单独起一个等待协程，而是由采样器统一接管：启动时它把「未就绪」写进状态表，之后盘挂上来的那一刻走的就是同一个「未就绪 → 就绪」分支。
+**只有一个状态机。** 启动时未挂载的 root 不再单独起一个等待线程，而是由采样器统一接管：启动时它把「未就绪」写进状态表，之后盘挂上来的那一刻走的就是同一个「未就绪 → 就绪」分支。
 
 为此，每个 root 索引所描述的**文件系统身份**会落盘到 `roots.dev`（与 `index.db` 同目录的小 JSON）：
 
@@ -777,77 +753,35 @@ N-gram 倒排索引（约 20 μs/节点，100 万节点约 20 秒）**不在启�
 
 不在恢复路径上清空索引是有意的：卸载不等于删除，清空会让按 `/list` 做删除同步的对端把备份一起删掉。
 
-### 日志子包（`logger/`）
+### 日志
 
-`logger/` 是不依赖本项目任何业务代码的独立包，只依赖 `go.uber.org/zap` 与 `github.com/natefinch/lumberjack`，把整个目录复制到别的项目即可复用。
+`sfsd` 当前把日志输出到标准错误（stderr），用启动方式重定向或交给 systemd 收集：
 
-配置字段、两种用法、文件命名、跨天滚动与写入缓冲的约定，全部写在 [logger/README.md](logger/README.md)，随包一起走。
+```bash
+./rust/target/release/sfsd -c go.yaml -l 0.0.0.0:9102 2> ./sfsd.log
+```
 
-本项目用的是第二种用法（替换 zap 全局），配置文件里对应 `log.level` / `log.filename` / `log.maxsize` / `log.maxage` / `log.maxbackups` / `log.isstdout` / `log.isstacktrace`。
-
-注意 `maxbackups` 与 `maxage` **同时对日文件生效**：超过份数或超过天数就删。当前默认值 `maxbackups: 3` + `maxage: 30` 意味着**实际只保留最近 3 天**（每天一个文件）；想按 30 天留，把 `maxbackups` 调大或设为 0。
+配置里的旧 `log.*` 字段不再生效；完整运行参数见 [`rust/README.md`](rust/README.md)。
 
 ## 性能优化
 
-### GC（垃圾回收）优化策略
+### 内存与索引结构
 
-本项目针对大规模文件索引场景，实施了多项 Go GC 优化措施，显著降低了内存分配压力和 GC 停顿时间：
-
-#### 1. **纯数值 Map 设计** 🎯
-- **PathHashIdMap**: 使用 `map[uint64]uint64` 替代 `map[string]uint64`
-  - Key 和 Value 都是纯数字类型
-  - Go GC 会直接跳过扫描纯数值对象，大幅减少 GC 标记时间
-  - 避免了字符串对象的堆分配和指针追踪开销
-
-```go
-// 优化前: map[string]uint64 - GC 需要扫描字符串指针
-// 优化后: map[uint64]uint64 - GC 直接跳过，零扫描成本
-PathHashIdMap = make(map[uint64]uint64, 200000)
-```
-
-#### 2. **按需生成临时字符串** ⚡
-- 路径查询时采用延迟加载策略
-- 只在真正需要时才从字节数组转换为字符串
-- 临时字符串不会常驻堆区，不增加 GC 常驻压力
-
-```go
-func GetPathUint64(key uint64) string {
-    offset := (key >> 16)
-    length := uint16(key & 0xFFFF)
-    // 按需产生临时 string，不会常驻堆区，不增加 GC 常驻压力
-    return Store.Get(offset, length)
-}
-```
-
-#### 4. **Roaring Bitmap 压缩索引** 🔥
-- 使用 `github.com/RoaringBitmap/roaring` 库
-- 位图压缩技术将文件 ID 集合压缩到极小空间
-- 相比传统 map/set，内存占用降低 10-100 倍
-- 减少 GC 需要管理的对象数量
-
-#### 5. **StringStore 统一存储** 💾
-- 所有文件名和路径集中存储在连续的字节数组中
-- 通过偏移量 + 长度引用，避免重复字符串分配
-- 支持 Compact 压缩机制，定期清理碎片
-- 减少堆内存碎片化，提升 GC 效率
-
-#### 6. **预分配容量** 🚀
-- Map 初始化时指定合理容量：`make(map[uint64]FileNode, 200000)`
-- 避免频繁扩容导致的内存重新分配
-- 减少 GC 需要处理的旧对象
-
-#### 7. **并行排序与索引构建** ⚙️
-- 使用 `sync.WaitGroup` 并行执行多个排序任务
-- 充分利用多核 CPU，缩短 STW（Stop-The-World）时间窗口
-- 减少单次操作持续时间，间接降低 GC 压力
+- **SoA 节点存储**：`NodeStore` 用平行数组存存活位、名字偏移/长度、父子兄弟关系、大小、mtime 与对外 stable id，100 万节点约 30MB，避免每节点独立堆对象与 HashMap 开销。
+- **字符串池**：所有文件名集中存进单个 `String`（`NamePool`），节点只保存 `(offset, len)`，快照按整块字节读写。
+- **Roaring Bitmap**：目录集合与查询候选集使用 RoaringBitmap 压缩位图，减少内存占用。
+- **FxHash**：高频 id 映射与倒排表使用轻量 FxHasher，降低哈希计算开销。
+- **墓碑回收**：删除只翻 `alive` 位，墓碑达到阈值后 `compact()` 重排数组回收空间。
+- **无运行时 GC**：Rust 无垃圾回收停顿，索引内存由所有权和显式容器管理。
 
 ### 其他性能优化
 
-- ✅ 内存映射文件减少 I/O
-- ✅ 并发扫描加速索引构建
+- ✅ WAL 批量写入（默认 32KB 缓冲 + 100ms 定时落盘），减少系统调用
+- ✅ 快照 + 增量段减少重启扫盘
+- ✅ 固定数量工作线程（默认 8）并发处理 HTTP 请求
 - ✅ 搜索缓存减少重复计算
-- ✅ 延迟加载优化内存使用
-- ✅ WAL 日志批量写入减少系统调用
+- ✅ inotify 事件批内按路径归并，降低事件处理量与重复索引
+- ✅ 增量倒排达到阈值后自动合并，避免查询越来越慢
 
 ### 监听事件量（`watchAttrib`）
 
@@ -885,7 +819,7 @@ A: 在 `go.yaml` 的 `roots` 配置中添加新路径，重启服务即可。
 A: 可以通过调整 `excludeSuffix` 排除不必要的文件类型，或者定期清理无效节点。
 
 ### Q: 如何查看日志？
-A: 日志文件位于 `./logs/default.log`，也可以通过控制台实时查看。
+A: 日志输出到标准错误（stderr），启动时用 `2> ./sfsd.log` 重定向，或交给 systemd 收集；配置里的 `log.*` 字段不再生效。
 
 ### Q: 忘记管理员密码怎么办？
 A: 直接修改 `go.yaml` 中的 `account` 和 `password` 字段，然后重启服务。

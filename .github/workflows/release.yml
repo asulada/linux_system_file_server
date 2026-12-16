@@ -1,0 +1,67 @@
+name: Build Release Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build release binaries
+        run: cargo build --release --manifest-path rust/Cargo.toml --bin sfsd --bin sfs-index --bin sfs_migrate
+
+      - name: Create package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          PKG="system-file-server-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${PKG}/main/static"
+          cp rust/target/release/sfsd rust/target/release/sfs-index rust/target/release/sfs_migrate "dist/${PKG}/"
+          cp rust/preflight.py "dist/${PKG}/preflight.py"
+          cp go.yaml "dist/${PKG}/go.yaml"
+          cp README.md "dist/${PKG}/README.md"
+          cp rust/README.md "dist/${PKG}/RUST-README.md"
+          cp main/static/index-go.html "dist/${PKG}/main/static/index-go.html"
+          chmod +x "dist/${PKG}/sfsd" "dist/${PKG}/sfs-index" "dist/${PKG}/sfs_migrate" "dist/${PKG}/preflight.py"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          echo "PKG=${PKG}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: system-file-server-linux-x86_64
+          path: |
+            dist/${{ env.PKG }}.tar.gz
+            dist/${{ env.PKG }}.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/${{ env.PKG }}.tar.gz
+            dist/${{ env.PKG }}.tar.gz.sha256
+          generate_release_notes: true
