@@ -170,6 +170,7 @@ cargo build --release
 - 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
 - 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
 - 标签触发时自动创建 GitHub Release 并上传压缩包与校验和
+- 本地发版：`.\release.ps1 2.0.0`（自动创建并推送 `v2.0.0` 标签，同时推送当前分支）
 
 ## API 接口
 
