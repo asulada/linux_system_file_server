@@ -11,8 +11,8 @@
 | `src/node.rs` `NodeStore` | `main/file_entity.go` `map[uint64]*FileNode` + `TreeMap` | SoA 并行数组，id = u32 下标 |
 | `src/pool.rs` `NamePool` | `NameBytes`（nameIdx 偏移表） | 名字连续存放，节点只存 (off,len) |
 | `src/ngram.rs` `NgramIndex` | `main/ngram_sqlite.go` 的倒排 | 64 位哈希键 + 8B 表项 `{start,count}` + 倒排 id 池；建库走两遍扫描（计数 → 前缀和 → 游标回填），运行期用只追加增量层 + 双指针求交；查询复用线程本地 `Scratch`，不产生中间 `Vec` |
-| `src/sortidx.rs` `SortIndexes` | `TimeIdx` / `NameIdx` / `SizeIdx` | 预排数组，增量插入/删除保留 O(n) 真实成本 |
-| `src/engine.rs` `Engine::search` | `main/file_index.go` `Search` + `sortResults` | 位图算总数 + 预排数组扫出本页 |
+| `src/sortidx.rs` `SortIndexes` | `TimeIdx` / `NameIdx` / `SizeIdx` | 已废弃占位：全库预排数组不再构建，仅保留空结构 |
+| `src/engine.rs` `Engine::search` | `main/file_index.go` `Search` + `sortResults` | 位图算总数 + 候选集选择/排序取页 |
 | `src/gen.rs` | `/opt/sfs-run/gen_tree.go` | 同分布合成树，固定种子可复现 |
 | `src/bench.rs` | `/opt/sfs-run/bench_go.go` | 同口径：32 次冷查询 + 8 并发 |
 
@@ -131,7 +131,7 @@ tokenTtlSecs: 86400           # 登录 token 有效期（秒）
 ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数）；实际阈值 = max(上次合并时存活数×2, 这个值)，0 = 不自动合并
 ```
 
-**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。快照不可用（校验失败/版本不符/根目录不一致）一律回退扫盘，且**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
+**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；校验失败或版本不兼容（含版本 1 旧快照）不自动重扫，需人工 `sfsd --rescan`；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
@@ -232,7 +232,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 
 内存组成：结构层约 67MB + 倒排 315MB（哈希键 42MB + 表项 42MB + 倒排 231MB）+ 每线程 4MB 候选标记数组（8 线程实测查询后 421MB）；gram 5,300,545，倒排条目 57,774,273。
 
-查询路径不建任何中间位图：关键词本身是 gram 时直接取该 gram 倒排（免求交），否则用线程本地缓冲求交；取页把候选灌进 epoch 标记数组，扫预排数组时一次数组读判定成员。
+查询路径不建任何中间位图：关键词本身是 gram 时直接取该 gram 倒排（免求交），否则用线程本地缓冲求交；取页对候选集做选择/排序后截断（`select_nth_unstable_by` + `sort_unstable_by`），不再扫描全库预排数组。
 
 **总量正确性**：`sfs-index check` 用暴力 `to_lowercase().contains()` 扫全部名字与索引 `total` 逐项相等（部 70451、合同 70097、xlsx 141677、2021 299）。
 

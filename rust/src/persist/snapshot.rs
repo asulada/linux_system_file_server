@@ -13,9 +13,11 @@
 //! is_dir u8[n] | stable u64[n]
 //! pool bytes[pool_len]
 //! keys u64[n_keys] | ent (start u32, count u32)[n_keys] | postings u32[n_postings]
-//! by_time u32[n] | by_name u32[n] | by_size u32[n]
 //! checksum u64（FNV-1a over 以上全部字节）
 //! ```
+//!
+//! 版本 2 起不再写已废弃的三份全库排序数组（`by_time/by_name/by_size`）；
+//! 版本 1 快照会按「版本不兼容」拒绝，需 `sfsd --rescan` 重建。
 //!
 //! 写盘走 `.tmp` + `rename`，断电只会留下旧快照，不会读到半个文件。
 
@@ -30,7 +32,7 @@ use crate::pool::NamePool;
 use crate::sortidx::SortIndexes;
 
 const MAGIC: &[u8; 8] = b"SFSIDX01";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// 一次 checkpoint 的数据副本：**在读锁里拷出来，写盘时不再持任何锁**。
 ///
@@ -55,9 +57,6 @@ pub struct Snapshot {
     pub keys: Vec<u64>,
     pub ent: Vec<Ent>,
     pub postings: Vec<u32>,
-    pub by_time: Vec<u32>,
-    pub by_name: Vec<u32>,
-    pub by_size: Vec<u32>,
 }
 
 impl Snapshot {
@@ -86,9 +85,6 @@ impl Snapshot {
             keys: keys.to_vec(),
             ent: ent.to_vec(),
             postings,
-            by_time: engine.sort.by_time.clone(),
-            by_name: engine.sort.by_name.clone(),
-            by_size: engine.sort.by_size.clone(),
         }
     }
 }
@@ -138,10 +134,6 @@ pub fn write(s: &Snapshot, path: &Path) -> io::Result<u64> {
             w.u32(e.count)?;
         }
         w.u32s(&s.postings)?;
-
-        w.u32s(&s.by_time)?;
-        w.u32s(&s.by_name)?;
-        w.u32s(&s.by_size)?;
 
         let sum = w.finish()?;
         w.into_inner().flush()?;
@@ -281,9 +273,6 @@ fn load_inner(path: &Path, expect_roots: &[String]) -> Result<Engine, String> {
     }
     let postings = r.u32s(n_postings)?;
 
-    let by_time = r.u32s(n_nodes)?;
-    let by_name = r.u32s(n_nodes)?;
-    let by_size = r.u32s(n_nodes)?;
     if r.pos != split {
         return Err(format!("快照尾部还有 {} 字节未解析", split - r.pos));
     }
@@ -316,11 +305,8 @@ fn load_inner(path: &Path, expect_roots: &[String]) -> Result<Engine, String> {
         next_stable,
     )?;
     let ngram = NgramIndex::from_parts(min_len, max_len, keys, ent, postings);
-    let sort = SortIndexes {
-        by_time,
-        by_name,
-        by_size,
-    };
+    // 全库预排数组已废弃，查询只排候选集；加载后保持空表。
+    let sort = SortIndexes::default();
     Ok(Engine::from_parts(store, pool, ngram, sort))
 }
 
@@ -485,6 +471,76 @@ impl<'a> Cursor<'a> {
             out.push(i64::from_le_bytes(c.try_into().unwrap()));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_snapshot(tag: &str) -> std::path::PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "sfs_snapshot_{tag}_{}_{}.bin",
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn v2_round_trip_without_sort_arrays() {
+        let path = temp_snapshot("roundtrip");
+        let roots = vec!["/tmp/sfs-snapshot-test".to_string()];
+        let mut engine = Engine::new(16);
+        let dir = engine.push_node("docs", 0, 0, 1_700_000_000, true);
+        let file = engine.push_node("hello.txt", dir, 12, 1_700_000_100, false);
+        engine.finish_build();
+
+        let written = save(&mut engine, &roots, &path).expect("保存快照失败");
+        assert!(written > 0);
+
+        let loaded = load(&path, &roots).expect("加载 v2 快照失败");
+        assert_eq!(loaded.store.len(), 3);
+        assert_eq!(loaded.store.live(), 3);
+        assert_eq!(loaded.name_of(file), "hello.txt");
+        assert!(loaded.ngram.gram_count() > 0);
+        assert!(loaded.sort.by_time.is_empty());
+        assert!(loaded.sort.by_name.is_empty());
+        assert!(loaded.sort.by_size.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v1_snapshot_is_rejected_by_version() {
+        let path = temp_snapshot("v1");
+        let roots = vec!["/tmp/sfs-snapshot-test".to_string()];
+        let mut engine = Engine::new(16);
+        engine.push_node("a.txt", 0, 1, 1, false);
+        engine.finish_build();
+        save(&mut engine, &roots, &path).expect("保存快照失败");
+
+        // 把版本号改成 1 并重算校验和，模拟旧版本快照。
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let split = bytes.len() - 8;
+        let sum = fnv1a(&bytes[..split]);
+        bytes[split..].copy_from_slice(&sum.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        match load(&path, &roots) {
+            Err(LoadError::Corrupt(msg)) => {
+                assert!(msg.contains("版本 1 与当前 2"), "错误信息不符合预期: {msg}");
+            }
+            Err(other) => panic!("期望 Corrupt，实际 {other:?}"),
+            Ok(_) => panic!("v1 快照不应被加载"),
+        }
+
+        let _ = fs::remove_file(&path);
     }
 }
 
