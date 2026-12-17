@@ -1,0 +1,24 @@
+[sfsd] 根路径模式（/opt/sfs-run/rs-soak-trim/root-types.yaml）：/mnt/sfs/c207=mount
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=60000 compactIdleMs=10000 compactCooldownMs=300000 compactForceRatio=0.5 cacheTtlSecs=300 history(flushSilence=3000ms maxDelay=30000ms maxPending=200000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=86400 ngramCompactMin=500000
+[sfsd] 没有快照文件，首次建库：全量扫盘
+[sfsd] 快照已写 /opt/sfs-run/rs-soak-trim/index.db（76.2MB），199ms（WAL 清空）
+[sfsd] 删除历史已启用：/opt/sfs-run/rs-soak-trim/deleted.db
+[sfsd] 索引就绪：207998 节点、1 个根目录、耗时 2.06s、约 16MB
+[sfsd] 监听 127.0.0.1:19122
+[sfsd] 警告：静态目录 /opt/sfs-rust/rust/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 457 个目录
+[sfsd] 新目录补扫：4 个目录、补进 3 项
+[sfsd] 新目录补扫：3 个目录、补进 3 项
+[sfsd] 新目录补扫：3 个目录、补进 4 项
+[sfsd] 回收分段：锁外准备 169ms、锁内应用 3ms
+[sfsd] 回收内存：回收前 266MB、trim 前 280MB（峰值 421MB）、trim 后 193MB；malloc_trim 23.7ms
+[sfsd] 墓碑回收：313221 → 208529 个节点（释放 104692 个槽位）
+[sfsd] 新目录补扫：4 个目录、补进 1 项
+[sfsd] 新目录补扫：3 个目录、补进 1 项
+[sfsd] 连接结束: Broken pipe (os error 32)
+[sfsd] 连接结束: Broken pipe (os error 32)
+[sfsd] 连接结束: Broken pipe (os error 32)
+[sfsd] 回收分段：锁外准备 132ms、锁内应用 2ms
+[sfsd] 回收内存：回收前 258MB、trim 前 338MB（峰值 421MB）、trim 后 207MB；malloc_trim 2.9ms
+[sfsd] 墓碑回收：308709 → 209033 个节点（释放 99676 个槽位）
+[sfsd] 收到退出信号，已落盘，退出

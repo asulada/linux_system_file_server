@@ -121,6 +121,7 @@ compactCheckMs: 60000    # 墓碑回收线程巡检周期（毫秒）
 compactIdleMs: 10000     # 巡检要求「距上次写」至少这么久才回收（毫秒）
 compactCooldownMs: 300000 # 两次回收的最小间隔（毫秒）
 compactForceRatio: 0.5   # 墓碑超存活这个比例就不等空窗强制回收
+trimHeap: false          # 墓碑回收后调用 glibc malloc_trim(0) 归还空闲堆页（默认关；实测单次 2.9–23.7ms）
 cacheTtlSecs: 300        # 查询结果缓存有效期（秒，对齐 Go 的 CacheTTL）；0 = 不缓存
 historyFlushSilenceMs: 3000   # 删除历史攒批：安静这么久就落库
 historyFlushMaxDelayMs: 30000 # 删除历史攒批：最多等这么久

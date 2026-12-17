@@ -170,6 +170,10 @@ pub struct Config {
     /// 持续 churn 的目录永远等不到空窗，不兜底就是内存只涨不落。
     #[serde(default = "default_compact_force", rename = "compactForceRatio")]
     pub compact_force_ratio: f64,
+    /// 墓碑回收完成后是否调用 glibc `malloc_trim(0)` 归还空闲堆页（默认 false）。
+    /// 实测单次 2.9–23.7ms，按部署场景权衡后再开。
+    #[serde(default, rename = "trimHeap")]
+    pub trim_heap: bool,
     /// 查询缓存 TTL（秒，默认 300，对齐 Go 的 `CacheTTL`）。**0 = 不缓存**。
     #[serde(default = "default_cache_ttl", rename = "cacheTtlSecs")]
     pub cache_ttl_secs: u64,
@@ -339,6 +343,7 @@ impl Default for Config {
             compact_idle_ms: default_compact_idle_ms(),
             compact_cooldown_ms: default_compact_cooldown_ms(),
             compact_force_ratio: default_compact_force(),
+            trim_heap: false,
             cache_ttl_secs: default_cache_ttl(),
             history_flush_silence_ms: default_hist_silence_ms(),
             history_flush_max_delay_ms: default_hist_max_delay_ms(),
@@ -568,7 +573,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     // 生效的可调项打一行，免得「写了配置但被静默忽略」（配置项多、默认值都在代码里）。
     eprintln!(
         "[sfsd] 生效参数：walFlushIntervalMs={} walBufBytes={} walSync={} walMaxBytes={} \
-         compactCheckMs={} compactIdleMs={} compactCooldownMs={} compactForceRatio={} \
+         compactCheckMs={} compactIdleMs={} compactCooldownMs={} compactForceRatio={} trimHeap={} \
          cacheTtlSecs={} history(flushSilence={}ms maxDelay={}ms maxPending={} tick={}ms) \
          httpMaxBodyBytes={} tokenTtlSecs={} ngramCompactMin={}",
         cfg.wal_flush_interval_ms,
@@ -579,6 +584,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         cfg.compact_idle_ms,
         cfg.compact_cooldown_ms,
         cfg.compact_force_ratio,
+        cfg.trim_heap,
         cfg.cache_ttl_secs,
         cfg.history_flush_silence_ms,
         cfg.history_flush_max_delay_ms,
@@ -680,6 +686,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     svc.compact_idle_ms = cfg.compact_idle_ms;
     svc.compact_cooldown_ms = cfg.compact_cooldown_ms;
     svc.compact_force = cfg.compact_force_ratio;
+    svc.trim_heap = cfg.trim_heap;
     let svc = Arc::new(svc);
 
     for r in &changed_roots {

@@ -33,6 +33,18 @@ const COMPACT_IDLE_MS: u64 = 10_000;
 /// 两次回收之间的最小间隔（冷却）。churn 场景下墓碑占比会在阈值上下反复越线，
 /// 没有冷却就是周期性卡一次。
 const COMPACT_COOLDOWN_MS: u64 = 300_000;
+
+/// glibc 堆整理：把已释放的空闲堆页还给操作系统（0 = 尽量多还）。
+/// 只在 Linux glibc 存在；musl/非 Linux 退化为 no-op。
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_trim_heap() -> bool {
+    unsafe { libc::malloc_trim(0) != 0 }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn malloc_trim_heap() -> bool {
+    false
+}
 /// 墓碑超过存活数的这个比例时，不等空窗、不等冷却，强制回收一次（兜底）。
 const COMPACT_FORCE_RATIO: f64 = 0.5;
 
@@ -163,6 +175,9 @@ pub struct Service {
     pub compact_cooldown_ms: u64,
     /// 墓碑占存活比例超过它就不等空窗、直接回收
     pub compact_force: f64,
+    /// 回收完成后是否调用 glibc `malloc_trim(0)` 把空闲堆页还给系统（默认关；
+    /// 实测单次耗时 2.9–23.7ms，默认开前需按部署场景评估）。
+    pub trim_heap: bool,
     /// 最近一次写操作（建/删/改、对账）的毫秒时间戳；回收线程据此避开写高峰
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
@@ -618,6 +633,7 @@ impl Service {
             compact_idle_ms: COMPACT_IDLE_MS,
             compact_cooldown_ms: COMPACT_COOLDOWN_MS,
             compact_force: COMPACT_FORCE_RATIO,
+            trim_heap: false,
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
             rc_count: AtomicU64::new(0),
@@ -1783,6 +1799,7 @@ impl Service {
             return None;
         }
         let old = live + dead;
+        let (rss_before_kb, _) = crate::bench::rss_kb();
         // 锁外准备：这 496ms@1M 只持**读**锁，查询照常跑（代价是内存峰值翻倍）
         let t_plan = std::time::Instant::now();
         let plan = {
@@ -1826,6 +1843,24 @@ impl Service {
         self.sort_dirty
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.last_compact_ms.store(now_ms(), Ordering::Relaxed);
+        // 可选：回收完成后把 glibc 留着的空闲堆页还给系统（默认关）。
+        // malloc_trim 会遍历空闲区并锁分配器 arena，所以不能放在写锁里做。
+        if self.trim_heap {
+            let (rss_pre_trim_kb, _) = crate::bench::rss_kb();
+            let t_trim = std::time::Instant::now();
+            let trimmed = malloc_trim_heap();
+            let trim_ms = t_trim.elapsed().as_secs_f64() * 1000.0;
+            let (rss_after_kb, hwm_kb) = crate::bench::rss_kb();
+            eprintln!(
+                "[sfsd] 回收内存：回收前 {}MB、trim 前 {}MB（峰值 {}MB）、trim 后 {}MB；malloc_trim {:.1}ms{}",
+                rss_before_kb / 1024,
+                rss_pre_trim_kb / 1024,
+                hwm_kb / 1024,
+                rss_after_kb / 1024,
+                trim_ms,
+                if trimmed { "" } else { "（未释放页）" }
+            );
+        }
         Some((old, live))
     }
 
