@@ -121,7 +121,7 @@ compactCheckMs: 60000    # 墓碑回收线程巡检周期（毫秒）
 compactIdleMs: 10000     # 巡检要求「距上次写」至少这么久才回收（毫秒）
 compactCooldownMs: 300000 # 两次回收的最小间隔（毫秒）
 compactForceRatio: 0.5   # 墓碑超存活这个比例就不等空窗强制回收
-trimHeap: false          # 墓碑回收后调用 glibc malloc_trim(0) 归还空闲堆页（默认关；实测单次 2.9–23.7ms）
+trimHeap: false          # 墓碑回收后调用 glibc malloc_trim(0) 归还空闲堆页（默认关；实测单次 2.9–23.7ms；进程启动时已禁用 THP）
 cacheTtlSecs: 300        # 查询结果缓存有效期（秒，对齐 Go 的 CacheTTL）；0 = 不缓存
 historyFlushSilenceMs: 3000   # 删除历史攒批：安静这么久就落库
 historyFlushMaxDelayMs: 30000 # 删除历史攒批：最多等这么久
@@ -135,6 +135,8 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 **日志（`server/log.rs`）**：全部写 stderr，不写文件、不轮转（交给 systemd/journald 或 logrotate）。每个 HTTP 请求一行：
 `[2026-12-17T15:56:15.306+0800] WARN  http method=POST path="/filess/login" status=200 ms=0.03 biz=401 error="用户名或者密码错误"`。
 5xx、业务状态 ≥500 或连接失败为 `ERROR`；4xx、业务状态非 200 或连接异常为 `WARN`；其余 `INFO`。`biz` 只在业务状态非 200 时出现，`error` 取自响应 `message`/`msg`（裸响应按状态码给原因）；不记录请求体和 token，路径不含 query。旧的运维日志仍是原有的 `[sfsd] ...` 行。
+
+**透明大页（THP）**：`sfsd` 启动第一行调用 Linux `prctl(PR_SET_THP_DISABLE, 1)` 禁用本进程 THP，不改宿主机 `/sys/kernel/mm/transparent_hugepage` 设置；调用失败只打警告继续启动。宿主机 THP=`[always]` 时实测：208k 节点 + `trimHeap=true` 删 1 个文件触发回收，`malloc_trim 0.6ms` 后 RSS 102MB，随后 4 分钟 VmRSS 105,448→105,464kB、`AnonHugePages=0`，不再回升。
 
 **索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
 

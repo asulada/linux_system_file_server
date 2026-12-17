@@ -25,7 +25,36 @@ fn usage() {
     );
 }
 
+/// 进程级禁用透明大页（THP）：避免 `malloc_trim` 释放/拆开大页后，
+/// khugepaged 再把带空洞的匿名 VMA 折叠回 2MB 大页导致 VmRSS 回升。
+/// 只影响本进程，不改宿主机 `/sys/kernel/mm/transparent_hugepage` 设置。
+#[cfg(target_os = "linux")]
+fn disable_process_thp() {
+    const PR_SET_THP_DISABLE: libc::c_int = 41;
+    let rc = unsafe {
+        libc::prctl(
+            PR_SET_THP_DISABLE,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if rc == 0 {
+        eprintln!("[sfsd] 已禁用本进程透明大页（prctl PR_SET_THP_DISABLE）");
+    } else {
+        eprintln!(
+            "[sfsd] 警告：禁用本进程透明大页失败（{}），继续启动",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disable_process_thp() {}
+
 fn main() {
+    disable_process_thp();
     let mut cfg_path = "go.yaml".to_string();
     let mut listen: Option<String> = None;
     let mut roots: Vec<String> = Vec::new();

@@ -1,0 +1,10 @@
+[sfsd] 已禁用本进程透明大页（prctl PR_SET_THP_DISABLE）
+[sfsd] 根路径模式（/opt/sfs-run/prctl-thp/root-types.yaml）：/mnt/sfs/c207=mount
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=1000 compactIdleMs=0 compactCooldownMs=0 compactForceRatio=0 trimHeap=true cacheTtlSecs=300 history(flushSilence=3000ms maxDelay=30000ms maxPending=200000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=86400 ngramCompactMin=500000
+[sfsd] 索引就绪：207998 节点、1 个根目录、耗时 2.22s、约 16MB
+[sfsd] 监听 127.0.0.1:19125
+[sfsd] 警告：静态目录 main/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 457 个目录
+[sfsd] 回收分段：锁外准备 167ms、锁内应用 7ms
+[sfsd] 回收内存：回收前 110MB、trim 前 109MB（峰值 254MB）、trim 后 102MB；malloc_trim 0.6ms
+[sfsd] 墓碑回收：207999 → 207998 个节点（释放 1 个槽位）
