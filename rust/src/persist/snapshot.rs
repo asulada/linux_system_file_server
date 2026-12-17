@@ -16,8 +16,9 @@
 //! checksum u64（FNV-1a over 以上全部字节）
 //! ```
 //!
-//! 版本 2 起不再写已废弃的三份全库排序数组（`by_time/by_name/by_size`）；
-//! 版本 1 快照会按「版本不兼容」拒绝，需 `sfsd --rescan` 重建。
+//! 版本 2 起不再写已废弃的三份全库排序数组（`by_time/by_name/by_size`）。
+//! 版本 1 仍可读取并忽略排序数组：49f2b49 之前写出的 v1 在尾部带 3×n×4 字节数组，
+//! 之后误写空数组的 v1 尾部没有数组，两者都按节点/倒排数据直接加载。
 //!
 //! 写盘走 `.tmp` + `rename`，断电只会留下旧快照，不会读到半个文件。
 
@@ -227,7 +228,7 @@ fn load_inner(path: &Path, expect_roots: &[String]) -> Result<Engine, String> {
         return Err("不是索引快照（magic 不匹配）".to_string());
     }
     let version = r.u32()?;
-    if version != VERSION {
+    if version != VERSION && version != 1 {
         return Err(format!("快照版本 {version} 与当前 {VERSION} 不兼容"));
     }
     let min_len = r.u32()? as u8;
@@ -273,6 +274,18 @@ fn load_inner(path: &Path, expect_roots: &[String]) -> Result<Engine, String> {
     }
     let postings = r.u32s(n_postings)?;
 
+    if version == 1 {
+        let legacy_bytes = n_nodes
+            .checked_mul(12)
+            .ok_or_else(|| "快照节点数过大".to_string())?;
+        let trailing = split - r.pos;
+        if trailing == legacy_bytes {
+            // 49f2b49 之前写出的三份全库排序数组：已废弃，直接跳过。
+            r.pos = split;
+        } else if trailing != 0 {
+            return Err(format!("v1 快照尾部有 {trailing} 字节未解析"));
+        }
+    }
     if r.pos != split {
         return Err(format!("快照尾部还有 {} 字节未解析", split - r.pos));
     }
@@ -516,15 +529,15 @@ mod tests {
     }
 
     #[test]
-    fn v1_snapshot_is_rejected_by_version() {
-        let path = temp_snapshot("v1");
+    fn v1_snapshot_without_sort_arrays_loads() {
+        let path = temp_snapshot("v1-empty");
         let roots = vec!["/tmp/sfs-snapshot-test".to_string()];
         let mut engine = Engine::new(16);
         engine.push_node("a.txt", 0, 1, 1, false);
         engine.finish_build();
         save(&mut engine, &roots, &path).expect("保存快照失败");
 
-        // 把版本号改成 1 并重算校验和，模拟旧版本快照。
+        // 模拟 49f2b49 之后写出的 v1：尾部没有排序数组，只有版本号是 1。
         let mut bytes = fs::read(&path).unwrap();
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
         let split = bytes.len() - 8;
@@ -532,13 +545,35 @@ mod tests {
         bytes[split..].copy_from_slice(&sum.to_le_bytes());
         fs::write(&path, &bytes).unwrap();
 
-        match load(&path, &roots) {
-            Err(LoadError::Corrupt(msg)) => {
-                assert!(msg.contains("版本 1 与当前 2"), "错误信息不符合预期: {msg}");
-            }
-            Err(other) => panic!("期望 Corrupt，实际 {other:?}"),
-            Ok(_) => panic!("v1 快照不应被加载"),
-        }
+        let loaded = load(&path, &roots).expect("空数组 v1 快照应可直接加载");
+        assert_eq!(loaded.store.len(), 2);
+        assert!(loaded.sort.by_time.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v1_snapshot_with_legacy_sort_arrays_loads() {
+        let path = temp_snapshot("v1-legacy");
+        let roots = vec!["/tmp/sfs-snapshot-test".to_string()];
+        let mut engine = Engine::new(16);
+        engine.push_node("a.txt", 0, 1, 1, false);
+        engine.finish_build();
+        let n = engine.store.len();
+        save(&mut engine, &roots, &path).expect("保存快照失败");
+
+        // 模拟 49f2b49 之前写出的 v1：postings 后带三份 u32[n] 排序数组。
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 8);
+        bytes.extend(std::iter::repeat(0u8).take(n * 12));
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let sum = fnv1a(&bytes);
+        bytes.extend_from_slice(&sum.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let loaded = load(&path, &roots).expect("带旧排序数组的 v1 快照应可直接加载");
+        assert_eq!(loaded.store.len(), n);
+        assert!(loaded.sort.by_time.is_empty());
 
         let _ = fs::remove_file(&path);
     }
