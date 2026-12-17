@@ -1,0 +1,43 @@
+2026-12-17 THP/khugepaged RSS 回升复现（VM /opt/sfs-run/trim-thp-test，测试后已清理）
+配置：roots: /mnt/sfs/c207，207,998 节点；trimHeap: true；compactDeadRatio: 0.000001；compactCheckMs: 1000；compactIdleMs: 0；compactCooldownMs: 0；compactForceRatio: 0.0；historyEnabled: false。
+操作：启动后创建再删除 /mnt/sfs/c207/zz_trim_repro.tmp 触发一次回收，之后空载每 10 秒采样 24 次，无任何请求。
+
+服务日志：
+[sfsd] 监听 127.0.0.1:19125
+[sfsd] inotify 就绪：监听 457 个目录
+[sfsd] 回收分段：锁外准备 147ms、锁内应用 5ms
+[sfsd] 回收内存：回收前 112MB、trim 前 111MB（峰值 258MB）、trim 后 104MB；malloc_trim 1.0ms
+[sfsd] 墓碑回收：207999 → 207998 个节点（释放 1 个槽位）
+
+空载采样（原始输出）：
+14:27:56 iter=1 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:06 iter=2 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:16 iter=3 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:26 iter=4 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:36 iter=5 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:46 iter=6 VmRSS_kB=106868 AnonHugePages_kB=69632 Rss_kB=106868
+14:28:56 iter=7 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:06 iter=8 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:17 iter=9 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:27 iter=10 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:37 iter=11 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:47 iter=12 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:29:57 iter=13 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:30:07 iter=14 VmRSS_kB=106880 AnonHugePages_kB=69632 Rss_kB=106880
+14:30:17 iter=15 VmRSS_kB=106880 AnonHugePages_kB=73728 Rss_kB=106880
+14:30:27 iter=16 VmRSS_kB=106880 AnonHugePages_kB=73728 Rss_kB=106880
+14:30:37 iter=17 VmRSS_kB=107688 AnonHugePages_kB=75776 Rss_kB=107688
+14:30:47 iter=18 VmRSS_kB=108576 AnonHugePages_kB=86016 Rss_kB=108576
+14:30:57 iter=19 VmRSS_kB=110784 AnonHugePages_kB=94208 Rss_kB=110784
+14:31:07 iter=20 VmRSS_kB=110784 AnonHugePages_kB=102400 Rss_kB=110784
+14:31:17 iter=21 VmRSS_kB=111024 AnonHugePages_kB=104448 Rss_kB=111024
+14:31:27 iter=22 VmRSS_kB=111024 AnonHugePages_kB=104448 Rss_kB=111024
+14:31:37 iter=23 VmRSS_kB=111024 AnonHugePages_kB=104448 Rss_kB=111024
+14:31:47 iter=24 VmRSS_kB=111024 AnonHugePages_kB=104448 Rss_kB=111024
+khugepaged pages_collapsed: 1192 -> 1209, full_scans: 726 -> 727
+
+环境：
+/sys/kernel/mm/transparent_hugepage/enabled = [always] madvise never
+glibc：Debian GLIBC 2.41-12+deb13u2。
+khugepaged 参数：scan_sleep_millisecs=10000、alloc_sleep_millisecs=60000、pages_to_scan=4096、max_ptes_none=511、max_ptes_swap=64、defrag=1。
+测试结束后进程已停止，测试目录已删除。
