@@ -1,0 +1,31 @@
+[Unit]
+Description=Rust File Listen Service (sfsd)
+After=network.target
+# 数据盘挂载完成后才启动；sfsd 的 roots 若还有其它挂载盘，继续追加 RequiresMountsFor=...
+RequiresMountsFor=/mnt/nfts1
+StartLimitIntervalSec=300s
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/mnt/nfts1/go/file_listen
+# sfsd 默认端口 19102，这里显式指到 9102 替换 Go 版；如不需要覆盖可删掉 -l 及参数
+ExecStart=/mnt/nfts1/go/file_listen/sfsd -c /mnt/nfts1/go/file_listen/go.yaml -l 0.0.0.0:9102
+
+# 给大内存索引留足落盘和退出时间
+TimeoutStopSec=60s
+
+# 进程退出（含崩溃）后自动拉起
+Restart=always
+RestartSec=60s
+
+# sfsd 收到 SIGINT 会先落盘再退出
+KillSignal=SIGINT
+
+# sfsd 所有日志（含 HTTP 访问日志）写 stderr，交给 journald 收集
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

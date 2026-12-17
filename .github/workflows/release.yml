@@ -40,6 +40,7 @@ jobs:
           mkdir -p "dist/${PKG}/main/static"
           cp rust/target/release/sfsd rust/target/release/sfs-index rust/target/release/sfs_migrate "dist/${PKG}/"
           cp rust/preflight.py "dist/${PKG}/preflight.py"
+          cp rust/sfsd.service "dist/${PKG}/sfsd.service"
           cp go.yaml "dist/${PKG}/go.yaml"
           cp README.md "dist/${PKG}/README.md"
           cp rust/README.md "dist/${PKG}/RUST-README.md"

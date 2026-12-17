@@ -163,12 +163,25 @@ cargo build --release
 
 完整运行参数、配置项与上线前预检见 [`rust/README.md`](rust/README.md)。
 
+### systemd 托管
+
+`rust/sfsd.service` 是按原 Go unit 改的模板（默认部署目录 `/mnt/nfts1/go/file_listen`、端口 9102、`Restart=always`、`KillSignal=SIGINT`、stderr 进 journald）：
+
+```bash
+sudo cp rust/sfsd.service /etc/systemd/system/sfsd.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now sfsd
+journalctl -u sfsd -f
+```
+
+安装前先停掉旧 Go 服务，避免 9102 端口冲突；部署路径或数据盘不同时改 `WorkingDirectory`、`ExecStart`、`RequiresMountsFor`。
+
 ### GitHub 打包
 
 推送 `v*` 标签（如 `v1.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
 
 - 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
-- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
+- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
 - 标签触发时自动创建 GitHub Release 并上传压缩包与校验和
 - 本地发版：`./release.sh 2.0.0`（自动创建并推送 `v2.0.0` 标签，同时推送当前分支）
 
