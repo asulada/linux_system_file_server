@@ -7,6 +7,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 
+use super::log;
+
 /// 请求体上限（Go 侧 Gin 默认 32MB，这里给 8MB 够用，超了直接 413）。
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
@@ -124,6 +126,7 @@ pub fn write_response(
     body: &[u8],
     keep_alive: bool,
 ) -> io::Result<()> {
+    log::note_http(status, body);
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
         status_text(status),

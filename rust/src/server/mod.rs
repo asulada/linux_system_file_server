@@ -14,6 +14,7 @@ pub mod cache;
 pub mod history;
 pub mod http;
 pub mod index;
+pub mod log;
 pub mod mount;
 pub mod rootcfg;
 pub mod tree;
@@ -939,7 +940,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
                 }
             };
             if let Err(e) = handle_conn(&app, stream.0, stream.1) {
-                eprintln!("[sfsd] 连接结束: {e}");
+                log::warn(&format!("连接结束: {e}"));
             }
         });
     }
@@ -952,7 +953,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
                     break;
                 }
             }
-            Err(e) => eprintln!("[sfsd] accept 失败: {e}"),
+            Err(e) => log::warn(&format!("accept 失败: {e}")),
         }
     }
     Ok(())
@@ -1062,15 +1063,32 @@ fn handle_conn(app: &App, stream: TcpStream, t_accept: std::time::Instant) -> st
     // 的排队时间会算到客户端头上，看不出是服务端排队。
     let mut queued = Some(t_accept);
     loop {
-        let req = match http::read_request(&mut reader, app.cfg.http_max_body_bytes)? {
-            Some(r) => r,
-            None => return Ok(()),
+        let req = match http::read_request(&mut reader, app.cfg.http_max_body_bytes) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                log::access("-", "-", 0.0, None, Some(&format!("读请求失败: {e}")));
+                return Ok(());
+            }
         };
         let keep = req.wants_keep_alive();
         let t_handle = std::time::Instant::now();
-        route(app, &req, &mut w, keep)?;
+        log::reset();
+        let res = route(app, &req, &mut w, keep);
+        let elapsed_ms = t_handle.elapsed().as_secs_f64() * 1000.0;
+        let err_text = res.as_ref().err().map(|e| format!("连接异常: {e}"));
+        log::access(
+            &req.method,
+            &req.path,
+            elapsed_ms,
+            log::take_response(),
+            err_text.as_deref(),
+        );
         let queue = queued.take().map(|t| t.elapsed()).unwrap_or_default();
         app.svc.note_http(queue, t_handle.elapsed());
+        if res.is_err() {
+            return Ok(());
+        }
         if !keep {
             return Ok(());
         }
@@ -1188,6 +1206,7 @@ fn route(app: &App, req: &http::Request, w: &mut TcpStream, keep: bool) -> std::
             return http::write_unauthorized(w, keep);
         }
         let (filename, bytes) = api_write::export_invalid(&app.svc);
+        log::note_http(200, b"");
         return api_write::write_attachment(w, &filename, &bytes);
     }
 

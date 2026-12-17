@@ -7,6 +7,7 @@
 - **路由范围已核对**：Go 服务层只注册 `login/search/list/digest/changed/history/create/delete/deleteInvalid/exportInvalid/openUrl` 共 11 条（`main/main.go:530-540`），Rust 逐条一致；`/filess/upload`、`mkdir`、`rename`、`recycle` 两侧都未注册、同回 404，不是切换到 `sfsd` 的功能缺口。
 - **Go 的 `/filess/log`（前端日志上报）未实现**，前端调用会拿到 404；Go 版部署时可切回。
 - 认证：除 `login` 外全部要求头 `token`，HS256 验签；失败回**裸 401**（无 body）。
+- 日志：每个 HTTP 请求向 stderr 输出一行带本地时间、级别、方法、路径、HTTP 状态、耗时和错误原因的访问日志（业务非 200 带 `biz`）；不写文件、不轮转，交给 systemd/journald。格式见 `docs/current/日志.md`。
 - **全盘重扫只能人工触发**：`sfsd --rescan`（启动时删快照 + 增量段 + `.needs-rescan` 标记，走冷启动扫盘）。程序自己不扫盘（改 `root-types.yaml` 中某根类型只清空重扫该根）——inotify 事件丢失只落 `<快照>.needs-rescan` 标记并报一次日志，启动时若看到标记会提示人工执行 `--rescan`。
 
 ## 与 Go 的响应差异（对拍已确认的）

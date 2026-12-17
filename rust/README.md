@@ -132,6 +132,10 @@ tokenTtlSecs: 86400           # 登录 token 有效期（秒）
 ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数）；实际阈值 = max(上次合并时存活数×2, 这个值)，0 = 不自动合并
 ```
 
+**日志（`server/log.rs`）**：全部写 stderr，不写文件、不轮转（交给 systemd/journald 或 logrotate）。每个 HTTP 请求一行：
+`[2026-12-17T15:56:15.306+0800] WARN  http method=POST path="/filess/login" status=200 ms=0.03 biz=401 error="用户名或者密码错误"`。
+5xx、业务状态 ≥500 或连接失败为 `ERROR`；4xx、业务状态非 200 或连接异常为 `WARN`；其余 `INFO`。`biz` 只在业务状态非 200 时出现，`error` 取自响应 `message`/`msg`（裸响应按状态码给原因）；不记录请求体和 token，路径不含 query。旧的运维日志仍是原有的 `[sfsd] ...` 行。
+
 **索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
