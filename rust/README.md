@@ -138,7 +138,7 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 **透明大页（THP）**：`sfsd` 启动第一行调用 Linux `prctl(PR_SET_THP_DISABLE, 1)` 禁用本进程 THP，不改宿主机 `/sys/kernel/mm/transparent_hugepage` 设置；调用失败只打警告继续启动。宿主机 THP=`[always]` 时实测：208k 节点 + `trimHeap=true` 删 1 个文件触发回收，`malloc_trim 0.6ms` 后 RSS 102MB，随后 4 分钟 VmRSS 105,448→105,464kB、`AnonHugePages=0`，不再回升。
 
-**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照。
+**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照（仅冷启动；加载已有快照不受影响）。快照头记录配置里的全部根：启动时未挂载的 `mount` 根若命中快照会保留节点继续服务、但不监听底层目录，挂上后走同盘只重挂/换盘重扫。
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
@@ -166,7 +166,7 @@ sfs_migrate --go ./index.db --root /mnt/data --out /tmp/x.db --dump   # 调试�
 
 新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
 
-**挂载门禁（按 `root-types.yaml` 的根类型判定，`rootcfg.rs`）**：首次启动会在配置文件同目录生成 `root-types.yaml`（可用 `rootConfigPath` 改位置），每个 root 默认按当前是否挂载写 `mount` 或 `normal`；之后可直接改文件。`mount` 根必须挂在真实挂载点上才索引（对齐 Go `isMountReady`），未挂载时日志「根目录配置为挂载盘模式但未挂载」，查询回 404；`normal` 根不要求挂载点，启动直接索引。启动时严格按文件判断，不改已有条目；只有运行中 `normal` 根首次检测到挂载点时，才把该条回写为 `mount`（并清空重扫该根）。`mount` 根挂载点消失只冻结索引、不清节点、不回写成 `normal`。改了某根类型重启后，仅该根清空重扫。
+**挂载门禁（按 `root-types.yaml` 的根类型判定，`rootcfg.rs`）**：首次启动会在配置文件同目录生成 `root-types.yaml`（可用 `rootConfigPath` 改位置），每个 root 默认按当前是否挂载写 `mount` 或 `normal`；之后可直接改文件。`mount` 根必须挂在真实挂载点上才索引（对齐 Go `isMountReady`），未挂载时日志「根目录配置为挂载盘模式但未挂载」，查询回 404；`normal` 根不要求挂载点，启动直接索引。启动时严格按文件判断，不改已有条目；只有运行中 `normal` 根首次检测到挂载点时，才把该条回写为 `mount`（并清空重扫该根）。`mount` 根挂载点消失只冻结索引、不清节点、不回写成 `normal`。启动时未挂载的 `mount` 根若已有快照则保留快照节点继续服务（暂不监听）；挂回后仍是同盘只重挂监听、换盘清空重扫。改了某根类型重启后，仅该根清空重扫。
 
 **挂载巡检（常驻、覆盖全部根，`mount.rs` + `mod.rs`）**：每 `mountCheckInterval` 秒给每个根采两样东西——挂没挂上、盘的**身份**（设备号 / 文件系统类型 / 挂载源 / `statfs` 总块数，身份落在快照旁的 `rootdev.json`）。状态翻转后分三支：
 - 挂回来且**同一块盘**（判序照 Go：挂载源优先 → 设备号 → 类型+源+块数）→ 只按索引重挂 inotify，**不读盘**（卸载时内核把这块盘上的 wd 全摘了，重挂不会自动恢复）；
@@ -277,6 +277,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `churn.sh` | 4000 文件删 2040，看回收触发与 RSS | 全绿 |
 | `overflow3.sh` | 8 万文件涌入逼出 inotify 溢出，确认「只报警不重建」 | 全绿（灌完查询 65ms；索引停在 60372/80100 属预期） |
 | `mounttest.sh` | 两块 loop ext4 镜像，验挂载三分支（同盘重挂/换盘/卸载冻结） | 四段全过 |
+| `mountsnap_test.py` | 启动时未挂载 `mount` 根保留快照节点（不扫底层目录/不监听），同盘挂回只重挂监听、换盘清空重扫，并验证重挂后新文件可搜 | VM 四阶段全过 |
 | `sfs_compactbench 1000000 0.3` | 回收分段计时（锁外/锁内），纯内存不上盘 | 已跑 |
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
 | `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | 3 轮 PASS（行数 0 属未提交窗口预期；已提交行另验：25 行保留、0 重复、重启可读） |

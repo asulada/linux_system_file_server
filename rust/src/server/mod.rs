@@ -564,12 +564,6 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         mode_list.join(", ")
     );
     let (ready_roots, pending_roots) = rootcfg::partition(&cfg.roots, &modes, is_mount_ready);
-    for r in &pending_roots {
-        eprintln!("[sfsd] 根目录配置为挂载盘模式但未挂载，暂不索引（等挂上后自动接上）：{r}");
-    }
-    if ready_roots.is_empty() {
-        eprintln!("[sfsd] 没有可索引的根目录：先起服务、空索引，挂载盘模式的盘挂上后自动接上");
-    }
 
     // 生效的可调项打一行，免得「写了配置但被静默忽略」（配置项多、默认值都在代码里）。
     eprintln!(
@@ -641,26 +635,32 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         .map(|p| p.with_file_name("rootmode.applied.json"));
     // 用户改了 root-types.yaml 的某条类型：快照还是按旧类型扫出来的，重启后
     // 只把这个根清空重扫（先确认本次真的会加载快照；冷启动首次扫盘不需要重扫）。
-    let changed_roots: Vec<String> = {
-        let snapshot_exists = !cfg.rescan && snapshot.as_ref().map(|p| p.exists()).unwrap_or(false);
-        if snapshot_exists {
-            match applied_path.as_deref().and_then(rootcfg::load_applied) {
-                Some(prev) => ready_roots
-                    .iter()
-                    .filter(|r| {
-                        prev.roots
-                            .get(*r)
-                            .map(|old| *old != modes.get(r.as_str()))
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect(),
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        }
+    let applied_modes = if !cfg.rescan
+        && snapshot.as_ref().map(|p| p.exists()).unwrap_or(false)
+    {
+        applied_path.as_deref().and_then(rootcfg::load_applied)
+    } else {
+        None
     };
+    let mode_changed = |r: &String| {
+        applied_modes
+            .as_ref()
+            .and_then(|prev| prev.roots.get(r))
+            .map(|old| *old != modes.get(r.as_str()))
+            .unwrap_or(false)
+    };
+    let changed_roots: Vec<String> = ready_roots
+        .iter()
+        .filter(|r| mode_changed(r))
+        .cloned()
+        .collect();
+    // 待挂载的根如果这次也改了模式（normal -> mount），快照里的旧节点是按普通目录
+    // 扫出来的，不能当作这块盘的快照保留；打开后清空，挂上时走一次重扫。
+    let pending_changed_roots: Vec<String> = pending_roots
+        .iter()
+        .filter(|r| mode_changed(r))
+        .cloned()
+        .collect();
     let persist = index::Persist {
         snapshot: snapshot.clone(),
         wal: wal.clone(),
@@ -675,6 +675,7 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         wal_max_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let mut svc = Service::open(
+        &cfg.roots,
         &ready_roots,
         &cfg.exclude_suffix,
         Duration::from_secs(cfg.cache_ttl_secs), // 对齐 Go 的 CacheTTL（默认 5min，0 = 不缓存）
@@ -689,6 +690,32 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     svc.compact_force = cfg.compact_force_ratio;
     svc.trim_heap = cfg.trim_heap;
     let svc = Arc::new(svc);
+
+    for r in &pending_roots {
+        if pending_changed_roots.iter().any(|x| x == r) {
+            let removed = svc.purge_root(r);
+            eprintln!(
+                "[sfsd] 根路径类型配置已变更且当前未挂载：已清空旧快照节点（{} 个），等挂上后重扫：{r}",
+                removed
+            );
+            continue;
+        }
+        let dirs = svc.dir_paths_of(r).len();
+        if dirs > 0 {
+            eprintln!(
+                "[sfsd] 挂载盘模式暂未挂载：沿用快照节点（{dirs} 个目录，暂不监听；挂上后同盘只重挂、换盘重扫）：{r}"
+            );
+        } else {
+            eprintln!("[sfsd] 根目录配置为挂载盘模式但未挂载，暂不索引（等挂上后自动接上）：{r}");
+        }
+    }
+    if ready_roots.is_empty() {
+        if svc.node_count() > 0 {
+            eprintln!("[sfsd] 没有已挂载的根目录：先按快照提供服务，挂载盘模式的盘挂上后自动接上");
+        } else {
+            eprintln!("[sfsd] 没有可索引的根目录：先起服务、空索引，挂载盘模式的盘挂上后自动接上");
+        }
+    }
 
     for r in &changed_roots {
         let st = svc.adopt_root(r);
@@ -867,9 +894,12 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             let ok = is_mount_ready(r);
             let id = if ok { mount::probe_root(r) } else { None };
             g.observe(r, ok, id.as_ref());
-            if modes.get(r) == rootcfg::RootMode::Normal && !ok {
+            if (modes.get(r) == rootcfg::RootMode::Normal && !ok)
+                || pending_changed_roots.iter().any(|x| x == r)
+            {
                 // 普通路径当前没挂载，索引的是底层目录；清掉旧盘身份，将来第一次
                 // 挂上盘不能按「同一块盘恢复」只重挂监听，必须清空重扫。
+                // 待挂载根这次改了模式：旧快照已清空但根锚点仍在，同样不能算恢复。
                 g.forget_id(r);
             }
         }
@@ -880,7 +910,14 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     if cfg.watch {
         let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
         let mask = watch::watch_mask(cfg.watch_attrib, cfg.watch_modify);
-        if let Err(e) = watch::spawn(Arc::clone(&svc), debounce, mask) {
+        // 启动时只监听已挂载的根：未挂载的 mount 根即使有快照节点，也不能去监听
+        // 挂载点底下的普通目录；挂上后的重挂/重扫由巡检线程经 resync_watches 触发。
+        if let Err(e) = watch::spawn_for(
+            Arc::clone(&svc),
+            debounce,
+            Some(ready_roots.clone()),
+            mask,
+        ) {
             eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
         }
     }

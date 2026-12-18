@@ -1,0 +1,38 @@
+disks: /dev/loop0 /opt/sfs-mountsnap/disk1.img / /dev/loop1 /opt/sfs-mountsnap/disk2.img
+
+=== 阶段 1：盘1已挂载，首次启动生成快照与 rootdev ===
+阶段1 列表: ['alpha.txt', 'docs', 'lost+found', 'needle-same.txt']
+root-types.yaml:
+# 由 sfsd 自动生成/维护：每个监控根目录的路径类型。
+#   mount  = 挂载盘路径：必须是挂载点；未挂载时不索引，挂上后自动接上。
+#   normal = 普通路径：不要求挂载点，启动后直接索引；首次出现挂载点时清空重扫，
+#            挂载点消失后冻结索引等恢复。
+# 运行中检测到挂载会把对应 root 自动改为 mount；挂载点消失不会改回来。
+# 修改后重启 sfsd 生效；不要删除这里的 roots: 段。
+roots:
+  /opt/sfs-mountsnap/root: mount
+快照大小: 2873，rootdev: {
+  "/opt/sfs-mountsnap/root": {
+    "dev": 1792,
+    "fstype": "ext4",
+    "source": "/dev/loop0",
+    "blocks": 14410752
+  }
+}
+
+=== 准备：卸盘、底层目录放标记、盘1离线新增文件 ===
+
+=== 阶段 2：启动时盘1未挂载 → 保留快照节点（不扫底层目录） ===
+阶段2 列表: ['alpha.txt', 'docs', 'lost+found', 'needle-same.txt']
+
+=== 阶段 3：同盘挂回 → 只重挂监听（不读盘） ===
+重挂后（未重扫）列表: ['alpha.txt', 'docs', 'lost+found', 'needle-same.txt']
+重挂后新建文件可见: ['remount-new.txt', 'alpha.txt', 'docs', 'lost+found', 'needle-same.txt']
+
+=== 阶段 4：运行中卸盘再挂盘2 → 身份不符，清空重扫 ===
+换盘重扫后列表: ['beta.txt', 'docs', 'lost+found', 'needle-new.txt']
+换盘后新建文件可见: ['newdisk-new.txt', 'beta.txt', 'docs', 'lost+found', 'needle-new.txt']
+
+RESULT: ALL PASS
+
+cleanup: umount ROOT/D2, detach /dev/loop0 /dev/loop1

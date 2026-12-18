@@ -1,0 +1,26 @@
+[sfsd] 已禁用本进程透明大页（prctl PR_SET_THP_DISABLE）
+[sfsd] 根路径模式（/opt/sfs-mountsnap/root-types.yaml）：/opt/sfs-mountsnap/root=mount
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=60000 compactIdleMs=10000 compactCooldownMs=300000 compactForceRatio=0.5 trimHeap=false cacheTtlSecs=0 history(flushSilence=3000ms maxDelay=30000ms maxPending=200000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=86400 ngramCompactMin=500000
+[sfsd] 快照加载成功: 6 节点 / 117 gram，0ms（跳过扫盘；停机期间磁盘上的变更不会自动补，改过盘请 --rescan）
+[sfsd] 挂载盘模式暂未挂载：沿用快照节点（3 个目录，暂不监听；挂上后同盘只重挂、换盘重扫）：/opt/sfs-mountsnap/root
+[sfsd] 没有已挂载的根目录：先按快照提供服务，挂载盘模式的盘挂上后自动接上
+[sfsd] 索引就绪：6 节点、1 个根目录、耗时 0.00s、约 0MB
+[sfsd] 监听 127.0.0.1:19131
+[sfsd] 警告：静态目录 /opt/sfs-mountsnap/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[sfsd] inotify 就绪：监听 0 个目录
+[2026-12-18T10:14:37.977+0800] INFO  http method=POST path="/filess/login" status=200 ms=0.06
+[2026-12-18T10:14:37.978+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.10
+[sfsd] 挂载点恢复，仅重挂监听（未读盘）：/opt/sfs-mountsnap/root
+[sfsd] 监听已重挂：/opt/sfs-mountsnap/root（3 个目录）
+[2026-12-18T10:14:39.351+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.22
+[2026-12-18T10:14:39.352+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.12
+[2026-12-18T10:14:39.454+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.11
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/sfs-mountsnap/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/sfs-mountsnap/root
+[sfsd] 挂载点被卸载（IN_UNMOUNT），索引冻结等恢复：/opt/sfs-mountsnap/root
+[sfsd] 挂载点恢复但身份不符（换盘），清空重扫：/opt/sfs-mountsnap/root（清理 5 节点、重扫 2 目录、0.00s）
+[sfsd] 监听已重挂：/opt/sfs-mountsnap/root（3 个目录）
+[2026-12-18T10:14:39.978+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.22
+[2026-12-18T10:14:39.978+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.09
+[2026-12-18T10:14:40.079+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.08
+[sfsd] 收到退出信号，已落盘，退出

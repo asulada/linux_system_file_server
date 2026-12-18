@@ -360,8 +360,13 @@ pub struct SearchPage {
 impl Service {
     /// 启动入口：快照命中就直接加载（跳过扫盘），然后重放 WAL；没命中就扫盘、
     /// 写一份新基线并清空 WAL。
+    ///
+    /// `roots` 是配置里的全部根（用于快照文件头与 `Service.roots`，包含当前未挂载、
+    /// 靠快照保留节点的 `mount` 根）；`scan_roots` 是当前真正允许扫盘的根（冷启动
+    /// 只扫这些，全部不可扫时不写基线，避免空索引覆盖快照）。
     pub fn open(
         roots: &[String],
+        scan_roots: &[String],
         exclude_suffix: &[String],
         cache_ttl: std::time::Duration,
         persist: &Persist,
@@ -447,8 +452,14 @@ impl Service {
                 }
             }
         }
-        let mut me = Self::build(roots, exclude_suffix, cache_ttl)?;
+        let mut me = Self::build(scan_roots, exclude_suffix, cache_ttl)?;
         me.persist = persist.clone();
+        // 冷启动扫的是当前可扫根，但服务根列表与快照头仍记全部配置根，
+        // 这样下次启动即使某个 mount 根仍未挂载，也能命中快照并保留其余根节点。
+        match me.roots.lock() {
+            Ok(mut g) => *g = roots.to_vec(),
+            Err(p) => *p.into_inner() = roots.to_vec(),
+        }
         if let Ok(mut e) = me.engine.write() {
             e.ngram_compact_min = persist.ngram_compact_min;
             let live = e.store.live() as u32;
@@ -456,8 +467,8 @@ impl Service {
         }
         // 一个根都没挂上时写快照等于把「空索引」盖到好快照上（下次启动就读到 119 字节的
         // 空文件，白丢一次全量扫盘），所以这种情况直接不写。
-        if roots.is_empty() {
-            eprintln!("[sfsd] 没有已挂载的根目录，跳过快照落盘（不覆盖已有快照）");
+        if scan_roots.is_empty() {
+            eprintln!("[sfsd] 没有已挂载的可扫描根目录，跳过快照落盘（不覆盖已有快照）");
             return Ok(me);
         }
         let mut e = me.engine.write().unwrap_or_else(|x| x.into_inner());
