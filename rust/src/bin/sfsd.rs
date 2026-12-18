@@ -10,19 +10,22 @@ use std::process::exit;
 
 use sfs_index::server::{self, Config};
 
-fn usage() {
-    eprintln!(
-        "用法: sfsd [选项]
-  -c, --config <path>   配置文件，默认 go.yaml（只读 roots/account/password/jwtSecret 等）
+fn usage_text() -> &'static str {
+    "用法: sfsd [选项]
+  -c, --config <path>   配置文件，默认 go.yaml（读取完整配置）
   -l, --listen <addr>   监听地址，覆盖配置，默认 0.0.0.0:19102
   -r, --root <dir>      索引根目录，可重复，覆盖配置里的 roots
   -t, --threads <n>     工作线程数，默认 8
-  --rescan              人工全盘重扫：删掉快照与增量段后冷启动扫一遍（唯一的重扫入口）
+  --loose               关闭严格关键词模式
+  --rescan              人工全盘重扫：删掉快照、增量段与 .needs-rescan 标记后冷启动扫一遍（唯一的重扫入口）
   -h, --help            显示本帮助
 
 首次启动会在 -c 配置文件同目录生成 root-types.yaml（可用配置项 rootConfigPath 改路径），
 每个监控路径一条记录，可手动改成 mount（必须是挂载盘）或 normal（普通路径），重启生效。"
-    );
+}
+
+fn usage() {
+    eprintln!("{}", usage_text());
 }
 
 /// 进程级禁用透明大页（THP）：避免 `malloc_trim` 释放/拆开大页后，
@@ -140,5 +143,32 @@ fn main() {
     if let Err(e) = server::serve(cfg) {
         eprintln!("[sfsd] 退出: {e}");
         exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage_text;
+
+    #[test]
+    fn help_text_matches_supported_options() {
+        let help = usage_text();
+        assert!(help.contains("读取完整配置"), "帮助应说明读取完整配置");
+        assert!(!help.contains("只读 roots"), "帮助不应再写只读部分字段");
+        for option in [
+            "--config",
+            "--listen",
+            "--root",
+            "--threads",
+            "--loose",
+            "--rescan",
+            "--help",
+        ] {
+            assert!(help.contains(option), "帮助缺少参数说明：{option}");
+        }
+        assert!(
+            help.contains(".needs-rescan"),
+            "--rescan 应说明会删除 .needs-rescan 标记"
+        );
     }
 }
