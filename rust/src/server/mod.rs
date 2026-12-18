@@ -826,15 +826,15 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     }
 
     // 没有「溢出后自动重建」的线程了：硬规定是全盘重扫只能由人触发。
-    // 上次运行丢过事件时，这里只提醒一句，扫不扫由人决定。
+    // `.needs-rescan` 只提醒，普通重启仍按快照加载；只有 `--rescan` 才重扫。
     if let Some(p) = snapshot.as_deref() {
         let marker = p.with_extension("needs-rescan");
         if marker.exists() {
             eprintln!(
-                "[sfsd] 注意：上次运行发生过事件丢失（{}），本次仍按快照加载、**没有**重扫。",
+                "[sfsd] 注意：上次运行发生过事件丢失（{}），本次仍按快照加载，**没有**重扫（标记保留）。",
                 marker.display()
             );
-            eprintln!("[sfsd] 要与磁盘完全一致请人工执行一次：sfsd --rescan -c <配置>（会全量扫盘）");
+            eprintln!("[sfsd] 要与磁盘完全一致请人工执行一次：sfsd --rescan -c <配置>（删除快照后全量扫盘）");
         }
     }
 

@@ -371,26 +371,10 @@ impl Service {
         cache_ttl: std::time::Duration,
         persist: &Persist,
     ) -> io::Result<Self> {
-        // 「上次运行内核丢了事件」的标记（`mark_rescan_needed` 落的）：重启就是文档写给
-        // 人的处理动作。有标记就不看快照，直接冷启动全量扫盘，扫完把标记删掉——
-        // 否则带着一份「已知可能不一致」的快照继续跑，等于把人工处理的机会也丢了。
-        let forced_rescan = match persist.snapshot.as_deref() {
-            Some(p) => {
-                let marker = p.with_extension("needs-rescan");
-                if marker.exists() {
-                    eprintln!(
-                        "[sfsd] 发现重扫标记 {}：本次启动不加载快照，全量扫盘",
-                        marker.display()
-                    );
-                    let _ = std::fs::remove_file(&marker);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        if let Some(p) = persist.snapshot.as_deref().filter(|_| !forced_rescan) {
+        // 「上次运行内核丢了事件」的 `<快照>.needs-rescan` 只是留给人的提示标记：
+        // 普通重启仍加载快照、保留标记，不在这里重扫。全盘重扫唯一入口是
+        // `sfsd --rescan`（`mod.rs` 启动阶段删快照、增量段与标记后再冷启动）。
+        if let Some(p) = persist.snapshot.as_deref() {
             let t0 = std::time::Instant::now();
             match crate::persist::snapshot::load(p, roots) {
                 Ok(mut engine) => {
@@ -1881,7 +1865,8 @@ impl Service {
     }
 
     /// 标记「索引可能缺变更，需要人工重扫」。**只落标记 + 报一次日志**，
-    /// 程序绝不自己去扫盘（硬规定：全盘重扫只能由人触发，见 decisions/2026-12.md）。
+    /// 程序绝不自己去扫盘（硬规定：全盘重扫只能由人执行 `sfsd --rescan`，
+    /// 普通重启也不触发）。
     ///
     /// 调用点只有一个：`watch.rs` 收到 `IN_Q_OVERFLOW`——那批事件被内核丢了，
     /// 丢掉的路径我们永远不知道，除了人重新扫一遍没有别的办法。
@@ -1895,7 +1880,7 @@ impl Service {
             let _ = std::fs::write(
                 p,
                 format!(
-                    "{why}\n时间：{}\n处理：重启即全量扫盘（本次启动会跳过快照），或 `sfsd --rescan`\n",
+                    "{why}\n时间：{}\n处理：人工执行 `sfsd --rescan -c <配置>`（普通重启仍按快照加载，不会重扫）\n",
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -1905,13 +1890,16 @@ impl Service {
         }
         eprintln!("[sfsd] 索引可能不完整：{why}");
         eprintln!(
-            "[sfsd] 程序不会自己去重扫（全盘重扫只能人工触发）。人工处理：{}",
+            "[sfsd] 程序不会自己去重扫，普通重启也不会（全盘重扫只能人工触发）"
+        );
+        eprintln!(
+            "[sfsd] 人工处理：{}",
             match marker {
                 Some(p) => format!(
-                    "重启即可（有标记时启动直接跳过 {} 做全量扫盘），或执行 `sfsd --rescan`",
+                    "执行 `sfsd --rescan -c <配置>`（删除 {} 及快照后全量扫盘）",
                     p.display()
                 ),
-                None => "未配置快照文件，重启即全量重扫".to_string(),
+                None => "未配置快照文件，重启会冷启动全量扫盘".to_string(),
             }
         );
     }
@@ -2376,5 +2364,69 @@ fn walk(engine: &mut Engine, dir: &Path, parent: u32, exclude_suffix: &[String])
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "sfs_rescan_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn needs_rescan_marker_does_not_trigger_startup_rescan() {
+        let base = temp_base("marker");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("disk{i}.txt")), b"disk").unwrap();
+        }
+        let roots = vec![root.to_string_lossy().to_string()];
+        let snap = base.join("index.db");
+        let marker = snap.with_extension("needs-rescan");
+
+        let mut engine = Engine::new(16);
+        let dir = engine.push_node("saved-dir", 0, 0, 1_700_000_000, true);
+        engine.push_node("saved.txt", dir, 5, 1_700_000_100, false);
+        engine.push_node("saved2.txt", dir, 7, 1_700_000_200, false);
+        engine.finish_build();
+        crate::persist::snapshot::save(&mut engine, &roots, &snap).unwrap();
+        std::fs::write(&marker, "test marker").unwrap();
+
+        let persist = Persist {
+            snapshot: Some(snap.clone()),
+            wal: None,
+            interval: std::time::Duration::from_secs(60),
+            wal_max: 0,
+            delta_ratio: 4,
+            delta_max: 256,
+            ngram_compact_min: 0,
+            wal_buf: 1,
+            wal_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wal_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wal_max_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let svc = Service::open(
+            &roots,
+            &roots,
+            &[],
+            std::time::Duration::from_secs(0),
+            &persist,
+        )
+        .unwrap();
+        assert_eq!(svc.node_count(), 4, "有标记时普通启动应加载快照，不能扫盘");
+        assert!(marker.exists(), "普通启动必须保留 .needs-rescan 标记");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

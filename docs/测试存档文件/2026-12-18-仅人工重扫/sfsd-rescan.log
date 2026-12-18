@@ -1,0 +1,12 @@
+[sfsd] 已禁用本进程透明大页（prctl PR_SET_THP_DISABLE）
+[sfsd] 根路径模式（/opt/sfs-rescan-policy/root-types.yaml）：/opt/sfs-rescan-policy/root=normal
+[sfsd] 生效参数：walFlushIntervalMs=100 walBufBytes=32768 walSync=true walMaxBytes=16777216 compactCheckMs=60000 compactIdleMs=10000 compactCooldownMs=300000 compactForceRatio=0.5 trimHeap=false cacheTtlSecs=0 history(flushSilence=3000ms maxDelay=30000ms maxPending=200000 tick=200ms) httpMaxBodyBytes=8388608 tokenTtlSecs=86400 ngramCompactMin=500000
+[sfsd] --rescan：已删除快照与增量段（0.0MB），本次全量扫盘
+[sfsd] 没有快照文件，首次建库：全量扫盘
+[sfsd] 快照已写 /opt/sfs-rescan-policy/index.db（0.0MB），0ms（WAL 清空）
+[sfsd] 索引就绪：6 节点、1 个根目录、耗时 0.00s、约 2MB
+[sfsd] 监听 127.0.0.1:19132
+[sfsd] 警告：静态目录 /opt/sfs-rescan-policy/static 里没有 index.html，/ 与 /static/* 会 404；请改 yaml 的 static_dir
+[2026-12-18T15:27:29.975+0800] INFO  http method=POST path="/filess/login" status=200 ms=0.11
+[2026-12-18T15:27:29.977+0800] INFO  http method=POST path="/filess/list" status=200 ms=0.10
+[sfsd] 收到退出信号，已落盘，退出

@@ -1,0 +1,28 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/sfs-index/8e4d2484feb1d734/out/sfs_index-8e4d2484feb1d734)
+
+running 20 tests
+test engine::compact_threshold_tests::adaptive_threshold_merges_and_keeps_postings ... ok
+test persist::snapshot::tests::v2_round_trip_without_sort_arrays ... ok
+test persist::snapshot::tests::v1_snapshot_with_legacy_sort_arrays_loads ... ok
+test persist::snapshot::tests::v1_snapshot_without_sort_arrays_loads ... ok
+test server::cache::tests::invalidate_ids_removes_affected_and_cleans_index ... ok
+test server::cache::tests::put_by_id_holds_hashes_only ... ok
+test server::cache::tests::stale_generation_and_clear_all ... ok
+test server::index::tests::needs_rescan_marker_does_not_trigger_startup_rescan ... ok
+test server::log::tests::business_error_from_envelope ... ok
+test server::log::tests::http_error_from_code_msg ... ok
+test server::log::tests::http_error_without_body_uses_default ... ok
+test server::log::tests::not_found_json_message ... ok
+test server::log::tests::success_message_is_not_error ... ok
+test server::rootcfg::tests::partition_treats_normal_as_ready_and_mount_as_gated ... ok
+test server::rootcfg::tests::applied_modes_roundtrip ... ok
+test server::rootcfg::tests::invalid_mode_is_rejected ... ok
+test server::rootcfg::tests::first_start_generates_each_root_and_keeps_manual_edits ... ok
+test server::rootcfg::tests::runtime_mount_updates_normal_to_mount_once ... ok
+test server::tests::daily_countdown_range ... ok
+test server::tests::parse_checkpoint_at ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `release` profile [optimized] target(s) in 0.03s
