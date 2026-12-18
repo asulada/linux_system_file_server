@@ -89,9 +89,23 @@ pub struct Config {
     /// 是否开 inotify 增量监听（默认开；只读场景或文件系统不支持时可关）
     #[serde(default = "default_true")]
     pub watch: bool,
-    /// 事件合并窗口（毫秒），默认 500
+    /// 保留的防抖配置（毫秒，默认 500）。当前实现按一次 read(2) 的事件批内即时归并，
+    /// 不额外等待；字段保留以兼容旧配置和启动日志展示。
     #[serde(default = "default_debounce")]
     pub watch_debounce_ms: u64,
+    /// inotify 单次 read(2) 缓冲区大小（字节，默认 65536，最小 1024）
+    #[serde(default = "default_watch_read_buf_bytes", rename = "watchReadBufBytes")]
+    pub watch_read_buf_bytes: usize,
+    /// 单次事件批最多合并多少条文件 upsert 后放一次锁（默认 200，最小 1）
+    #[serde(default = "default_watch_upsert_batch", rename = "watchUpsertBatch")]
+    pub watch_upsert_batch: usize,
+    /// MOVED_FROM 等待配对 MOVED_TO 的超时（毫秒，默认 100，最小 1）；
+    /// 超时没配对按「搬出监控区」处理
+    #[serde(default = "default_watch_moved_pair_ms", rename = "watchMovedPairMs")]
+    pub watch_moved_pair_ms: u64,
+    /// inotify 事件循环每轮末尾的休眠间隔（毫秒，默认 20，最小 1）
+    #[serde(default = "default_watch_poll_ms", rename = "watchPollMs")]
+    pub watch_poll_ms: u64,
     /// 是否监听 `IN_MODIFY`（默认关）。普通文件写完必有 `IN_CLOSE_WRITE`，开着就是
     /// 每个文件多一个事件；只有「长开文件边写边读」的部署需要它。
     #[serde(default, rename = "watchModify")]
@@ -123,6 +137,9 @@ pub struct Config {
     /// `CheckAndCheckpoint` —— **WAL 没超 `walMaxBytes` 就一个字节都不写**。
     #[serde(default = "default_checkpoint_at", rename = "checkpointAt")]
     pub checkpoint_at: String,
+    /// checkpoint 线程的巡检周期（毫秒，默认 5000，最小 1）；退出信号也由它轮询
+    #[serde(default = "default_checkpoint_poll_ms", rename = "checkpointPollMs")]
+    pub checkpoint_poll_ms: u64,
     /// 变更日志路径（对齐 Go 的 `walPath`，默认 `index.db.wal`）。**空 = 不记日志**，
     /// 只在配了 `snapshotPath` 时有意义：崩溃最多丢「上次落盘 → 崩溃」这一窗。
     #[serde(default, rename = "walPath")]
@@ -147,6 +164,10 @@ pub struct Config {
     /// 大库按 2 倍基线增长（1M 语料 ≈ 200 万次插入合并一次）。
     #[serde(default = "default_ngram_compact_min", rename = "ngramCompactMin")]
     pub ngram_compact_min: u32,
+    /// 批量删/插子树时每多少节点放一次写锁（默认 2000，最小 1）；
+    /// 调小查询更平滑但锁切换开销更大
+    #[serde(default = "default_walk_batch", rename = "walkBatch")]
+    pub walk_batch: usize,
     /// WAL 定时落盘间隔（毫秒，默认 100，对齐 Go 的 `time.NewTicker(100ms)`）。
     /// **0 = 关闭定时落盘**，只靠「攒满 / 事件批结尾 / checkpoint / 退出」触发。
     #[serde(default = "default_wal_flush_ms", rename = "walFlushIntervalMs")]
@@ -178,6 +199,21 @@ pub struct Config {
     /// 查询缓存 TTL（秒，默认 300，对齐 Go 的 `CacheTTL`）。**0 = 不缓存**。
     #[serde(default = "default_cache_ttl", rename = "cacheTtlSecs")]
     pub cache_ttl_secs: u64,
+    /// `/filess/list`：limit<=0 时的默认条数（默认 200）
+    #[serde(default = "default_list_default_limit", rename = "listDefaultLimit")]
+    pub list_default_limit: usize,
+    /// `/filess/list`：单次请求 limit 上限（默认 2000）
+    #[serde(default = "default_list_max_limit", rename = "listMaxLimit")]
+    pub list_max_limit: usize,
+    /// `/filess/list`：单次请求最多收集多少项再分页（默认 200000，防超大目录 OOM）
+    #[serde(default = "default_list_max_collect", rename = "listMaxCollect")]
+    pub list_max_collect: usize,
+    /// `/filess/changed`：limit<=0 时的默认条数（默认 100）
+    #[serde(default = "default_change_default_limit", rename = "changeDefaultLimit")]
+    pub change_default_limit: usize,
+    /// `/filess/changed`：单次请求 limit 上限（默认 1000）
+    #[serde(default = "default_change_max_limit", rename = "changeMaxLimit")]
+    pub change_max_limit: usize,
     /// 删除历史：静默这么久就落库（毫秒，默认 3000，对齐 Go 的 `histFlushSilence`）。
     #[serde(default = "default_hist_silence_ms", rename = "historyFlushSilenceMs")]
     pub history_flush_silence_ms: u64,
@@ -190,6 +226,15 @@ pub struct Config {
     /// 删除历史：落库线程巡检间隔（毫秒，默认 200）。
     #[serde(default = "default_hist_tick_ms", rename = "historyTickMs")]
     pub history_tick_ms: u64,
+    /// 历史库 SQLite busy_timeout（毫秒，默认 5000，最小 1）
+    #[serde(default = "default_history_busy_timeout_ms", rename = "historySqliteBusyTimeoutMs")]
+    pub history_sqlite_busy_timeout_ms: u64,
+    /// `/filess/history`：limit<=0 时的默认条数（默认 200）
+    #[serde(default = "default_history_default_limit", rename = "historyDefaultLimit")]
+    pub history_default_limit: i64,
+    /// `/filess/history`：单次请求 limit 上限（默认 2000）
+    #[serde(default = "default_history_max_limit", rename = "historyMaxLimit")]
+    pub history_max_limit: i64,
     /// 请求体上限（字节，默认 8MB），超了直接 400。
     #[serde(default = "default_http_max_body", rename = "httpMaxBodyBytes")]
     pub http_max_body_bytes: usize,
@@ -231,6 +276,48 @@ fn default_hist_max_pending() -> usize {
 }
 fn default_hist_tick_ms() -> u64 {
     200
+}
+fn default_history_busy_timeout_ms() -> u64 {
+    5_000
+}
+fn default_history_default_limit() -> i64 {
+    200
+}
+fn default_history_max_limit() -> i64 {
+    2_000
+}
+fn default_checkpoint_poll_ms() -> u64 {
+    5_000
+}
+fn default_watch_read_buf_bytes() -> usize {
+    64 * 1024
+}
+fn default_watch_upsert_batch() -> usize {
+    200
+}
+fn default_watch_moved_pair_ms() -> u64 {
+    100
+}
+fn default_watch_poll_ms() -> u64 {
+    20
+}
+fn default_walk_batch() -> usize {
+    2_000
+}
+fn default_list_default_limit() -> usize {
+    200
+}
+fn default_list_max_limit() -> usize {
+    2_000
+}
+fn default_list_max_collect() -> usize {
+    200_000
+}
+fn default_change_default_limit() -> usize {
+    100
+}
+fn default_change_max_limit() -> usize {
+    1_000
 }
 fn default_http_max_body() -> usize {
     8 * 1024 * 1024
@@ -324,6 +411,10 @@ impl Default for Config {
             strict_keywords: default_strict(),
             watch: default_true(),
             watch_debounce_ms: default_debounce(),
+            watch_read_buf_bytes: default_watch_read_buf_bytes(),
+            watch_upsert_batch: default_watch_upsert_batch(),
+            watch_moved_pair_ms: default_watch_moved_pair_ms(),
+            watch_poll_ms: default_watch_poll_ms(),
             watch_modify: false,
             watch_attrib: false,
             mount_check_interval: default_mount_check(),
@@ -331,12 +422,14 @@ impl Default for Config {
             snapshot_path: String::new(),
             snapshot_interval: default_snapshot_interval(),
             checkpoint_at: default_checkpoint_at(),
+            checkpoint_poll_ms: default_checkpoint_poll_ms(),
             wal_path: String::new(),
             rescan: false,
             wal_max_bytes: default_wal_max(),
             delta_merge_ratio: default_delta_ratio(),
             max_delta_files: default_delta_max(),
             ngram_compact_min: default_ngram_compact_min(),
+            walk_batch: default_walk_batch(),
             wal_flush_interval_ms: default_wal_flush_ms(),
             wal_buf_bytes: default_wal_buf(),
             wal_sync: default_true(),
@@ -346,10 +439,18 @@ impl Default for Config {
             compact_force_ratio: default_compact_force(),
             trim_heap: false,
             cache_ttl_secs: default_cache_ttl(),
+            list_default_limit: default_list_default_limit(),
+            list_max_limit: default_list_max_limit(),
+            list_max_collect: default_list_max_collect(),
+            change_default_limit: default_change_default_limit(),
+            change_max_limit: default_change_max_limit(),
             history_flush_silence_ms: default_hist_silence_ms(),
             history_flush_max_delay_ms: default_hist_max_delay_ms(),
             history_max_pending: default_hist_max_pending(),
             history_tick_ms: default_hist_tick_ms(),
+            history_sqlite_busy_timeout_ms: default_history_busy_timeout_ms(),
+            history_default_limit: default_history_default_limit(),
+            history_max_limit: default_history_max_limit(),
             http_max_body_bytes: default_http_max_body(),
             token_ttl_secs: default_token_ttl(),
         }
@@ -569,8 +670,10 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     eprintln!(
         "[sfsd] 生效参数：walFlushIntervalMs={} walBufBytes={} walSync={} walMaxBytes={} \
          compactCheckMs={} compactIdleMs={} compactCooldownMs={} compactForceRatio={} trimHeap={} \
-         cacheTtlSecs={} history(flushSilence={}ms maxDelay={}ms maxPending={} tick={}ms) \
-         httpMaxBodyBytes={} tokenTtlSecs={} ngramCompactMin={}",
+         cacheTtlSecs={} history(flushSilence={}ms maxDelay={}ms maxPending={} tick={}ms busyTimeout={}ms defaultLimit={} maxLimit={}) \
+         httpMaxBodyBytes={} tokenTtlSecs={} ngramCompactMin={} walkBatch={} checkpointPollMs={} \
+         list(defaultLimit={} maxLimit={} maxCollect={}) change(defaultLimit={} maxLimit={}) \
+         watch(debounceMs={} readBufBytes={} upsertBatch={} movedPairMs={} pollMs={} modify={} attrib={} mountCheckSecs={})",
         cfg.wal_flush_interval_ms,
         cfg.wal_buf_bytes,
         cfg.wal_sync,
@@ -585,9 +688,27 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         cfg.history_flush_max_delay_ms,
         cfg.history_max_pending,
         cfg.history_tick_ms,
+        cfg.history_sqlite_busy_timeout_ms,
+        cfg.history_default_limit,
+        cfg.history_max_limit,
         cfg.http_max_body_bytes,
         cfg.token_ttl_secs,
-        cfg.ngram_compact_min
+        cfg.ngram_compact_min,
+        cfg.walk_batch,
+        cfg.checkpoint_poll_ms,
+        cfg.list_default_limit,
+        cfg.list_max_limit,
+        cfg.list_max_collect,
+        cfg.change_default_limit,
+        cfg.change_max_limit,
+        cfg.watch_debounce_ms,
+        cfg.watch_read_buf_bytes,
+        cfg.watch_upsert_batch,
+        cfg.watch_moved_pair_ms,
+        cfg.watch_poll_ms,
+        cfg.watch_modify,
+        cfg.watch_attrib,
+        cfg.mount_check_interval
     );
 
     let snapshot: Option<PathBuf> = {
@@ -689,6 +810,16 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     svc.compact_cooldown_ms = cfg.compact_cooldown_ms;
     svc.compact_force = cfg.compact_force_ratio;
     svc.trim_heap = cfg.trim_heap;
+    svc.walk_batch = cfg.walk_batch.max(1);
+    svc.list_limits = tree::ListLimits {
+        default_limit: cfg.list_default_limit.max(1),
+        max_limit: cfg.list_max_limit.max(1),
+        max_collect: cfg.list_max_collect.max(1),
+    };
+    svc.change_limits = tree::ChangeLimits {
+        default_limit: cfg.change_default_limit.max(1),
+        max_limit: cfg.change_max_limit.max(1),
+    };
     let svc = Arc::new(svc);
 
     for r in &pending_roots {
@@ -738,8 +869,8 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     //      没超 `walMaxBytes` 就什么都不写（Go 的 `CheckAndCheckpoint`，
     //      `main/file_save.go:17-42`）；
     //   ② 收到 SIGINT/SIGTERM：先落盘再退（Go 的 `CheckpointNow("收到退出信号")`）；
-    //   ③ 保底：WAL 超限 5 秒内就落。Go 只在每日那次查 WAL 大小，这里多一层，
-    //      兜住「一天写到几个 GB」的极端；去掉它也就退回 Go 的原始节奏。
+    //   ③ 保底：每个 `checkpointPollMs`（默认 5 秒）巡检一次，WAL 超限当轮就落。
+    //      Go 只在每日那次查 WAL 大小，这里多一层，兜住「一天写到几个 GB」的极端。
     if let Some(p) = snapshot.clone() {
         install_exit_signals();
         let weak = Arc::downgrade(&svc);
@@ -748,14 +879,16 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
         let has_wal = wal.is_some();
         let at = cfg.checkpoint_at.trim().to_string();
         let retention = cfg.history_retention_days;
+        let poll_ms = cfg.checkpoint_poll_ms.max(1);
         let spawned = std::thread::Builder::new()
             .name("checkpoint".to_string())
             .spawn(move || {
                 let mut last = std::time::Instant::now();
                 let (hh, mm) = parse_hhmm(&at).unwrap_or((3, 0));
-                let mut until_daily = secs_until_daily(hh, mm);
+                let mut next_daily =
+                    std::time::Instant::now() + Duration::from_secs(secs_until_daily(hh, mm));
                 loop {
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(poll_ms));
                     // ② 退出信号
                     if exit_requested() {
                         if let Some(s) = weak.upgrade() {
@@ -770,14 +903,15 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
                         None => return,
                     };
 
-                    // ① 每天到点
-                    if until_daily <= 5 {
+                    // ① 每天到点（用绝对时刻比较，巡检周期改了也不会错点或重复触发）
+                    let now = std::time::Instant::now();
+                    if now >= next_daily {
                         daily_tick(&s, &p, wal_max, has_wal, retention);
-                        until_daily = secs_until_daily(hh, mm);
-                        last = std::time::Instant::now();
+                        let now = std::time::Instant::now();
+                        next_daily = now + Duration::from_secs(secs_until_daily(hh, mm));
+                        last = now;
                         continue;
                     }
-                    until_daily = until_daily.saturating_sub(5);
 
                     // ③ WAL 超限 / 可选定时
                     let wal_full = wal_max > 0 && s.wal_bytes() > wal_max;
@@ -848,6 +982,9 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
             max_delay: Duration::from_millis(cfg.history_flush_max_delay_ms),
             max_pending: cfg.history_max_pending,
             tick: Duration::from_millis(cfg.history_tick_ms.max(1)),
+            busy_timeout: Duration::from_millis(cfg.history_sqlite_busy_timeout_ms.max(1)),
+            default_limit: cfg.history_default_limit.max(1),
+            max_limit: cfg.history_max_limit.max(1),
         };
         match history::History::open_with(&cfg.history_path, ready_roots.clone(), lookup, timing) {
             Ok(Some(h)) => {
@@ -908,16 +1045,16 @@ pub fn serve(cfg: Config) -> std::io::Result<()> {
     let mount_interval = Duration::from_secs(cfg.mount_check_interval.max(1));
 
     if cfg.watch {
-        let debounce = Duration::from_millis(cfg.watch_debounce_ms.max(50));
-        let mask = watch::watch_mask(cfg.watch_attrib, cfg.watch_modify);
+        let opts = watch::WatchOptions {
+            mask: watch::watch_mask(cfg.watch_attrib, cfg.watch_modify),
+            read_buf_bytes: cfg.watch_read_buf_bytes.max(1024),
+            upsert_batch: cfg.watch_upsert_batch.max(1),
+            moved_pair_timeout: Duration::from_millis(cfg.watch_moved_pair_ms.max(1)),
+            poll_interval: Duration::from_millis(cfg.watch_poll_ms.max(1)),
+        };
         // 启动时只监听已挂载的根：未挂载的 mount 根即使有快照节点，也不能去监听
         // 挂载点底下的普通目录；挂上后的重挂/重扫由巡检线程经 resync_watches 触发。
-        if let Err(e) = watch::spawn_for(
-            Arc::clone(&svc),
-            debounce,
-            Some(ready_roots.clone()),
-            mask,
-        ) {
+        if let Err(e) = watch::spawn_for(Arc::clone(&svc), opts, Some(ready_roots.clone())) {
             eprintln!("[sfsd] inotify 启动失败（改为只读索引，不做增量）：{e}");
         }
     }

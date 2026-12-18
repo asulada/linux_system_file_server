@@ -104,12 +104,29 @@ bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
 ### HTTP 服务 `sfsd`（阶段 3：写路径 + 删除历史）
 
 ```yaml
+listen: 0.0.0.0:19102    # HTTP 主监听地址（端口）；可被命令行 -l/--listen 覆盖
+static_dir: main/static  # 前端静态文件目录
 historyEnabled: true
 historyPath: ./deleted.db
 watchModify: false       # 是否订 IN_MODIFY（默认关：写完必有 CLOSE_WRITE）
 watchAttrib: false       # 是否订 IN_ATTRIB（默认关：chmod 常产生大量事件而内容不变）
+watchReadBufBytes: 65536 # inotify read(2) 缓冲字节数（最小 1024；一次 read 可带多事件）
+watchUpsertBatch: 200    # inotify 批量 upsert 缓冲的分块大小（条，最小 1）
+watchMovedPairMs: 100    # MOVED_FROM/MOVED_TO 配对等待上限（毫秒，最小 1）
+watchPollMs: 20          # inotify 读取线程 poll 周期（毫秒，最小 1）
+watchDebounceMs: 500     # 兼容保留：当前按 read(2) 批内即时归并，不再额外等待防抖
 historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
+checkpointPollMs: 5000   # checkpoint 线程检查周期（毫秒，最小 1；checkpointAt 仍每天只触发一次）
+walkBatch: 2000          # 子树扫描/删除分批阈值（节点数，最小 1）
+listDefaultLimit: 200    # /filess/list 未传 limit 时的默认返回数
+listMaxLimit: 2000       # /filess/list 单页最大返回数
+listMaxCollect: 200000   # /filess/list 单次扫描最多收集条目数（超出截断）
+changeDefaultLimit: 100  # /filess/changed 未传 limit 时的默认返回数
+changeMaxLimit: 1000     # /filess/changed 单页最大返回数
+historyDefaultLimit: 200 # /filess/history 未传 limit 时的默认返回数
+historyMaxLimit: 2000    # /filess/history 单页最大返回数
+historySqliteBusyTimeoutMs: 5000 # 删除历史 SQLite busy_timeout（毫秒，最小 1）
 rootConfigPath: ./root-types.yaml # 每条根路径的类型（mount/normal；空=与配置文件同目录）；首次启动自动生成
 snapshotPath: ./index.db # 索引快照（空=关）：启动先加载，跳过全量扫盘
 snapshotInterval: 0      # 额外定时落盘（秒）。0 = 只靠 checkpointAt + walMaxBytes（默认，对齐 Go）
@@ -149,7 +166,7 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 攒批实测（`wal_test.sh` / `churn_wal_test.py`，6 万文件）：一批 5 个文件的事件读完立刻落 747B；`kill -9` 后重放 180888 upsert → 60353 节点（盘上 60350 文件）；churn 20s 的 CPU/文件 0.220→0.210ms（约 5%，syscall 不是瓶颈，收益在缩短写锁临界区）。崩溃最多丢「最后一次 flush 之后」的记录，上限 32KB。
 
-**定时落盘（`wal-tick` 线程）**：光靠事件批还不够——批落完之后再无事件，缓冲就永远等不到下一次触发（`watch: false` 或纯 HTTP 写根本没有批边界）。这里对齐 Go 的 `time.NewTicker(100 * time.Millisecond)`（`main/file_save.go:735-766`）：`server/mod.rs` 起 `wal-tick` 线程，每 `WAL_TICK_MS = 100` 毫秒先无锁读 `Wal.dirty`（`Arc<AtomicBool>`，append 置位、flush/truncate 清零），非空才抢写锁 `flush_wal_sync()`（`flush` + `fdatasync`）。缓冲空时零代价，所以 10Hz 检查不会跟查询抢锁。实测：建 1 个文件后**只等 0.3 秒、不产生任何后续事件**，WAL 从 12 字节变 150 字节，`kill -9` 后重放 3 upsert 恢复出该文件；churn 6 万文件 CPU/文件 0.210→0.218ms（10 次 fsync/s 约 4%）。
+**定时落盘（`wal-tick` 线程）**：光靠事件批还不够——批落完之后再无事件，缓冲就永远等不到下一次触发（`watch: false` 或纯 HTTP 写根本没有批边界）。这里对齐 Go 的 `time.NewTicker(100 * time.Millisecond)`（`main/file_save.go:735-766`）：`server/mod.rs` 起 `wal-tick` 线程，每 `walFlushIntervalMs`（默认 100 毫秒，可配）先无锁读 `Wal.dirty`（`Arc<AtomicBool>`，append 置位、flush/truncate 清零），非空才抢写锁 `flush_wal_sync()`（`flush` + `fdatasync`）。缓冲空时零代价，所以 10Hz 检查不会跟查询抢锁。实测：建 1 个文件后**只等 0.3 秒、不产生任何后续事件**，WAL 从 12 字节变 150 字节，`kill -9` 后重放 3 upsert 恢复出该文件；churn 6 万文件 CPU/文件 0.210→0.218ms（10 次 fsync/s 约 4%）。
 
 **增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(默认 256) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
 

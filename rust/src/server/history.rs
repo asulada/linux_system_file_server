@@ -30,13 +30,19 @@ const TICK: Duration = Duration::from_millis(200);
 pub const DEFAULT_LIMIT: i64 = 200;
 pub const MAX_LIMIT: i64 = 2000;
 
-/// 落库节奏（都来自配置，默认值对齐 Go：静默 3s、最长 30s、挂起上限 20 万、巡检 200ms）。
+/// 落库节奏与查询上限（都来自配置；默认值保持历史常量）。
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     pub silence: Duration,
     pub max_delay: Duration,
     pub max_pending: usize,
     pub tick: Duration,
+    /// SQLite busy_timeout（默认 5s）
+    pub busy_timeout: Duration,
+    /// `limit<=0` 时返回多少条（默认 200）
+    pub default_limit: i64,
+    /// 单次最多返回多少条（默认 2000）
+    pub max_limit: i64,
 }
 
 impl Default for Timing {
@@ -46,6 +52,9 @@ impl Default for Timing {
             max_delay: FLUSH_MAX_DELAY,
             max_pending: MAX_PENDING,
             tick: TICK,
+            busy_timeout: Duration::from_millis(5000),
+            default_limit: DEFAULT_LIMIT,
+            max_limit: MAX_LIMIT,
         }
     }
 }
@@ -111,7 +120,7 @@ impl History {
             }
         }
         let conn = Connection::open(path).map_err(|e| format!("打开历史库失败: {e}"))?;
-        conn.busy_timeout(Duration::from_millis(5000))
+        conn.busy_timeout(timing.busy_timeout.max(Duration::from_millis(1)))
             .map_err(|e| format!("设置 busy_timeout 失败: {e}"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("设置 WAL 失败: {e}"))?;
@@ -348,9 +357,11 @@ impl History {
         let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let (start, start_set) = parse_flex_time(req.get("start"), "start")?;
         let (end, end_set) = parse_flex_time(req.get("end"), "end")?;
+        let max_limit = self.timing.max_limit.max(1);
+        let default_limit = self.timing.default_limit.clamp(1, max_limit);
         let limit = match req.get("limit").and_then(|v| v.as_i64()) {
-            Some(n) if n > 0 => n.min(MAX_LIMIT),
-            _ => DEFAULT_LIMIT,
+            Some(n) if n > 0 => n.min(max_limit),
+            _ => default_limit,
         };
         let before_at = req.get("beforeDeletedAt").and_then(|v| v.as_i64()).unwrap_or(0);
         let before_id = req.get("beforeId").and_then(|v| v.as_i64()).unwrap_or(0);

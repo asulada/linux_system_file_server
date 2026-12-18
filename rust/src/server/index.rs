@@ -178,6 +178,12 @@ pub struct Service {
     /// 回收完成后是否调用 glibc `malloc_trim(0)` 把空闲堆页还给系统（默认关；
     /// 实测单次耗时 2.9–23.7ms，默认开前需按部署场景评估）。
     pub trim_heap: bool,
+    /// 批量删/插子树时每多少节点放一次写锁（默认 2000；`walkBatch`）。
+    pub walk_batch: usize,
+    /// `/filess/list` 的 limit 默认值/上限/单次最大收集数（`list*` 配置）。
+    pub list_limits: tree::ListLimits,
+    /// `/filess/changed` 的 limit 默认值/上限（`change*` 配置）。
+    pub change_limits: tree::ChangeLimits,
     /// 最近一次写操作（建/删/改、对账）的毫秒时间戳；回收线程据此避开写高峰
     pub last_write_ms: AtomicU64,
     /// 最近一次真正回收的毫秒时间戳（冷却用）
@@ -629,6 +635,9 @@ impl Service {
             compact_cooldown_ms: COMPACT_COOLDOWN_MS,
             compact_force: COMPACT_FORCE_RATIO,
             trim_heap: false,
+            walk_batch: DEFAULT_WALK_BATCH,
+            list_limits: tree::ListLimits::default(),
+            change_limits: tree::ChangeLimits::default(),
             last_write_ms: AtomicU64::new(0),
             last_compact_ms: AtomicU64::new(0),
             rc_count: AtomicU64::new(0),
@@ -1437,7 +1446,7 @@ impl Service {
             c = e.store.next_sibling[c as usize];
         }
         drop(e);
-        // 子树按批删（每 `WALK_BATCH` 个节点放一次写锁）：去掉根的子节点不会一次停 1.4 秒
+        // 子树按批删（每 `walkBatch` 个节点放一次写锁）：去掉根的子节点不会一次停 1.4 秒
         let n: usize = kids.into_iter().map(|k| self.remove_subtree_batched(k)).sum();
         if n > 0 {
             self.sort_dirty
@@ -1447,7 +1456,7 @@ impl Service {
         n
     }
 
-    /// 删整棵子树，**每 `WALK_BATCH` 个节点放一次写锁**（`rm -rf` 大目录时查询不再是"停 1.4 秒"）。
+    /// 删整棵子树，**每 `walkBatch` 个节点放一次写锁**（`rm -rf` 大目录时查询不再是"停 1.4 秒"）。
     ///
     /// 与 `Engine::remove_subtree` 的语义完全一致：逐节点打墓碑、跳过已删、
     /// 整棵子树只写一条 delete 记录、字节数从祖先扣一次。差别只是锁的粒度。
@@ -1478,7 +1487,7 @@ impl Service {
             };
             // 块内关日志：整棵子树只要一条 delete，逐节点记会写出十万条
             e.suspend_log();
-            let (n, b) = e.remove_subtree_chunk(&mut stack, WALK_BATCH);
+            let (n, b) = e.remove_subtree_chunk(&mut stack, self.walk_batch.max(1));
             e.resume_log();
             total += n;
             bytes += b;
@@ -2127,11 +2136,11 @@ fn paginate(dirs: &[u32], files: &[u32], file_type: u8, offset: usize, limit: us
     (total, page)
 }
 
-/// 一批插入/删除多少个节点后放一次写锁。
+/// 一批插入/删除多少个节点后放一次写锁（默认值；运行期由 `Service.walk_batch` 决定）。
 ///
 /// 2000 是折中：一批在 1M 语料上约 2–4ms（`stat` 已经在锁外做完），查询最多等这么久
 /// 就能插队；再小的话锁切换本身（重新排队、缓存失效）会变成新的开销。
-pub(crate) const WALK_BATCH: usize = 2000;
+pub(crate) const DEFAULT_WALK_BATCH: usize = 2000;
 
 /// 扁平化后的一个待插入条目（`insert_subtree_batched` 用）。
 struct NewEntry {
@@ -2228,7 +2237,7 @@ impl Service {
         flat
     }
 
-    /// 把磁盘上有、索引里还没有的条目插进索引，**每 `WALK_BATCH` 个节点放一次写锁**。
+    /// 把磁盘上有、索引里还没有的条目插进索引，**每 `walkBatch` 个节点放一次写锁**。
     ///
     /// 与 `walk_insert_out` 的差别只有两点：① 目录读取与 `stat` 全在锁外做完；
     /// ② 每 2000 个节点丢一次锁让查询插队。插入顺序完全一致（DFS 先序、同层按名字），
@@ -2249,7 +2258,7 @@ impl Service {
         };
         let mut since = 0usize;
         for ent in &flat {
-            if since >= WALK_BATCH {
+            if since >= self.walk_batch.max(1) {
                 drop(guard);
                 guard = match self.engine.write() {
                     Ok(g) => g,

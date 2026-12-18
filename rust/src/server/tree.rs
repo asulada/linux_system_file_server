@@ -21,6 +21,51 @@ pub const MAX_LIST_COLLECT: usize = 200_000;
 pub const DEFAULT_CHANGE_LIMIT: usize = 100;
 pub const MAX_CHANGE_LIMIT: usize = 1000;
 
+/// `/filess/list` 的返回与收集上限（可由配置覆盖）。
+#[derive(Clone, Copy, Debug)]
+pub struct ListLimits {
+    pub default_limit: usize,
+    pub max_limit: usize,
+    pub max_collect: usize,
+}
+
+impl Default for ListLimits {
+    fn default() -> Self {
+        Self {
+            default_limit: DEFAULT_LIST_LIMIT,
+            max_limit: MAX_LIST_LIMIT,
+            max_collect: MAX_LIST_COLLECT,
+        }
+    }
+}
+
+/// `/filess/changed` 的返回上限（可由配置覆盖）。
+#[derive(Clone, Copy, Debug)]
+pub struct ChangeLimits {
+    pub default_limit: usize,
+    pub max_limit: usize,
+}
+
+impl Default for ChangeLimits {
+    fn default() -> Self {
+        Self {
+            default_limit: DEFAULT_CHANGE_LIMIT,
+            max_limit: MAX_CHANGE_LIMIT,
+        }
+    }
+}
+
+/// `limit<=0` 用默认值；否则卡在 `max_limit`；`default_limit` 也先钳到 `[1, max_limit]`。
+fn resolve_limit(limit: i64, default_limit: usize, max_limit: usize) -> usize {
+    let max_limit = max_limit.max(1);
+    let default_limit = default_limit.clamp(1, max_limit);
+    if limit <= 0 {
+        default_limit
+    } else {
+        (limit as usize).min(max_limit)
+    }
+}
+
 /// 查询错误：带 HTTP 状态码（对应 Go 的 `changeQueryError`）。
 pub struct QueryError {
     pub status: u16,
@@ -438,6 +483,7 @@ pub fn list_dir(
     sort_order: i64,
     offset: i64,
     limit: i64,
+    limits: &ListLimits,
 ) -> QResult<ListOut> {
     let begin = Instant::now();
     let p = check_path(path)?;
@@ -448,11 +494,8 @@ pub fn list_dir(
         ));
     }
     let recursive = recursive.unwrap_or(false);
-    let limit = if limit <= 0 {
-        DEFAULT_LIST_LIMIT
-    } else {
-        (limit as usize).min(MAX_LIST_LIMIT)
-    };
+    let limit = resolve_limit(limit, limits.default_limit, limits.max_limit);
+    let max_collect = limits.max_collect.max(1);
     let offset = offset.max(0) as usize;
 
     let root_id = resolve(e, &p).ok_or_else(|| not_indexed(&p, "首批扫描"))?;
@@ -469,7 +512,7 @@ pub fn list_dir(
             if only_files && e.store.is_dir[id as usize] {
                 return true;
             }
-            if items.len() >= MAX_LIST_COLLECT {
+            if items.len() >= max_collect {
                 truncated = true;
                 return false;
             }
@@ -675,6 +718,7 @@ pub fn query_change(
     limit: i64,
     before_mod_time: i64,
     before_id: u64,
+    limits: &ChangeLimits,
 ) -> QResult<ChangeOut> {
     let begin = Instant::now();
     let p = check_path(path)?;
@@ -703,11 +747,7 @@ pub fn query_change(
     if before_mod_time < 0 {
         return Err(QueryError::new(400, "beforeModTime 不能为负数"));
     }
-    let limit = if limit <= 0 {
-        DEFAULT_CHANGE_LIMIT
-    } else {
-        (limit as usize).min(MAX_CHANGE_LIMIT)
-    };
+    let limit = resolve_limit(limit, limits.default_limit, limits.max_limit);
     let recursive = recursive.unwrap_or(true);
     let cursor_set = before_mod_time > 0 || before_id > 0;
     let after_cursor = |mt: i64, id: u32| -> bool {
@@ -804,4 +844,21 @@ pub fn query_change(
         elapsed_ms: begin.elapsed().as_secs_f64() * 1000.0,
         files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_limit;
+
+    #[test]
+    fn limits_are_clamped_by_config() {
+        assert_eq!(resolve_limit(0, 5, 10), 5);
+        assert_eq!(resolve_limit(-1, 5, 10), 5);
+        assert_eq!(resolve_limit(3, 5, 10), 3);
+        assert_eq!(resolve_limit(100, 5, 10), 10);
+        // 配置把默认值写得比上限大时，默认值也不能越过上限
+        assert_eq!(resolve_limit(0, 50, 10), 10);
+        // 0 上限兜底为 1，避免返回 0 条导致分页死循环
+        assert_eq!(resolve_limit(0, 0, 0), 1);
+    }
 }

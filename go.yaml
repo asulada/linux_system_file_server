@@ -55,7 +55,7 @@ watchAttrib: false
 # 增量快照：delta 文件数的硬上限（安全阀，不是合并主判据）
 # 合并要重写整份索引，成本与 delta 内容多少无关，所以日常触发靠 deltaMergeRatio；
 # 这个值只防「体积一直很小但份数无限增长」（反复重启、每次只改几个文件）
-maxDeltaFiles: 64
+maxDeltaFiles: 256
 
 # 增量快照：delta 总量超过基线的 1/N 就合并，默认 4（即 1/4）
 # 调大则容忍更长的增量链，启动时要多应用几个文件
@@ -69,6 +69,32 @@ historyPath: ./deleted.db
 
 # 删除历史保留天数，每日 03:00 的任务会清掉更旧的记录
 historyRetentionDays: 30
+
+# ---------- 运行期参数（sfsd 可配置；均有默认值） ----------
+# inotify read(2) 缓冲字节数（最小 1024），一次可读多个事件
+watchReadBufBytes: 65536
+# inotify 批量 upsert 缓冲的分块大小（条，最小 1）
+watchUpsertBatch: 200
+# MOVED_FROM 等待配对 MOVED_TO 的上限（毫秒，最小 1）
+watchMovedPairMs: 100
+# inotify 读取线程 poll 周期（毫秒，最小 1）；watchDebounceMs 已无防抖作用，仅兼容保留
+watchPollMs: 20
+# checkpoint 线程检查周期（毫秒，最小 1；checkpointAt 仍每天只触发一次）
+checkpointPollMs: 5000
+# 子树扫描/删除分批阈值（节点数，最小 1）
+walkBatch: 2000
+# /filess/list 分页：默认条数、单页上限、单次扫描最多收集条目数（超出截断）
+listDefaultLimit: 200
+listMaxLimit: 2000
+listMaxCollect: 200000
+# /filess/changed 分页：默认条数、单页上限
+changeDefaultLimit: 100
+changeMaxLimit: 1000
+# /filess/history 分页：默认条数、单页上限
+historyDefaultLimit: 200
+historyMaxLimit: 2000
+# 删除历史 SQLite busy_timeout（毫秒，最小 1）
+historySqliteBusyTimeoutMs: 5000
 
 # 挂载状态采样周期（秒），默认 60
 # 只影响「盘挂回来后最多多久把监听接上」；卸载瞬间的索引冻结是事件驱动的，不受影响。

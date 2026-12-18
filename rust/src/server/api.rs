@@ -154,6 +154,7 @@ pub fn list(svc: &Service, body: &Value) -> Result<Value, QueryError> {
         gi(body, "sortOrder", 0),
         gi(body, "offset", 0),
         gi(body, "limit", 0),
+        &svc.list_limits,
     )?;
     let mut items = Vec::with_capacity(out.items.len());
     let inv = svc.invalid_snapshot();
@@ -231,6 +232,7 @@ pub fn changed(svc: &Service, body: &Value) -> Result<Value, QueryError> {
         gi(body, "limit", 0),
         gi(body, "beforeModTime", 0),
         body.get("beforeId").and_then(|v| v.as_u64()).unwrap_or(0),
+        &svc.change_limits,
     )?;
     let mut files = Vec::with_capacity(out.files.len());
     for (id, name, p, size, mt, is_dir) in &out.files {

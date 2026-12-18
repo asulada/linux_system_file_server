@@ -5,7 +5,8 @@
 //!   把脏目录的磁盘内容与索引里的子项比一遍，缺的补、多的删、变了的改。代码短得多，
 //!   结果一致，代价是一次对账要 readdir 整个脏目录。
 //! - 事件在 `debounce` 窗口内合并，一次对账处理一批。
-//! - `IN_Q_OVERFLOW`（内核队列溢出）时对全部根目录做全量重建，语义等同 Go 的 rescan。
+//! - `IN_Q_OVERFLOW`（内核队列溢出）时只写 `.needs-rescan` 标记并告警，
+//!   不自动全盘重扫；由人执行 `sfsd --rescan`。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -36,6 +37,21 @@ pub fn watch_mask(attrib: bool, modify: bool) -> u32 {
         m |= libc::IN_ATTRIB;
     }
     m
+}
+
+/// inotify 监听线程的运行时参数（全部来自配置，默认值保持历史常量）。
+#[derive(Clone, Copy, Debug)]
+pub struct WatchOptions {
+    /// 监听掩码（`watch_mask(attrib, modify)` 的结果）
+    pub mask: u32,
+    /// 单次 read(2) 缓冲区字节数（最小 1024）
+    pub read_buf_bytes: usize,
+    /// 单次事件 upsert 批大小（最小 1）
+    pub upsert_batch: usize,
+    /// MOVED_FROM 等 MOVED_TO 的配对超时（最小 1ms）
+    pub moved_pair_timeout: Duration,
+    /// 事件循环每轮末尾的休眠间隔（最小 1ms）
+    pub poll_interval: Duration,
 }
 
 /// 监听表：`wd → 目录路径`（事件只带 wd，inotify 没有反查 API）。
@@ -111,24 +127,23 @@ impl WatchSet {
 }
 
 /// 启动监听线程（监听当前所有根目录）。
-pub fn spawn(svc: Arc<Service>, debounce: Duration, mask: u32) -> std::io::Result<()> {
-    spawn_for(svc, debounce, None, mask)
+pub fn spawn(svc: Arc<Service>, opts: WatchOptions) -> std::io::Result<()> {
+    spawn_for(svc, opts, None)
 }
 
 /// `spawn` 的显式版本：`only = Some(roots)` 时只挂这些根（盘后挂载时补挂用，
 /// 避免把已经挂过的目录再 add 一遍导致事件翻倍）。
 pub fn spawn_for(
     svc: Arc<Service>,
-    debounce: Duration,
+    opts: WatchOptions,
     only: Option<Vec<String>>,
-    mask: u32,
 ) -> std::io::Result<()> {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     let mut ws = WatchSet {
-        mask,
+        mask: opts.mask,
         fd,
         by_wd: HashMap::new(),
         by_path: HashSet::new(),
@@ -162,7 +177,7 @@ pub fn spawn_for(
 
     thread::Builder::new()
         .name("sfsd-watch".into())
-        .spawn(move || event_loop(ws, svc, debounce))
+        .spawn(move || event_loop(ws, svc, opts))
         .map(|_| ())
 }
 
@@ -170,26 +185,25 @@ pub fn spawn_for(
 ///
 /// 只认「哪个路径变了」，不按目录做对账——对账的代价是 O(目录条目数)，
 /// 真有 8 万条一次就要 20s，跑在这条读线程上会让内核队列（16384 条）直接溢出。
-fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
-    let mut buf = vec![0u8; 64 * 1024];
-    // cookie → (旧全路径, 时刻)。MOVED_FROM 后 100ms 内配不到 MOVED_TO 就是「搬出监控区」
+fn event_loop(mut ws: WatchSet, svc: Arc<Service>, opts: WatchOptions) {
+    let mut buf = vec![0u8; opts.read_buf_bytes.max(1024)];
+    // cookie → (旧全路径, 时刻)。MOVED_FROM 后超时配不到 MOVED_TO 就是「搬出监控区」
     let mut pending_moves: HashMap<u32, (String, Instant)> = HashMap::new();
     // 新挂上监听的目录：`event_upsert` 建节点时扫过一遍，但「建目录 → 我们的 watch 生效」
     // 之间写进去的文件收不到事件（解压、rsync 落整棵树时是常态）。这批目录在事件处理完
     // 之后补对账一次，把窗口期内漏掉的条目补上。
     let mut recheck_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // 改法 A：文件类 upsert 先攒在批里，一块事件只取一次写锁（每 200 条放一次让读者过）。
+    // 改法 A：文件类 upsert 先攒在批里，一块事件只取一次写锁（每 `watchUpsertBatch` 条放一次让读者过）。
     // 批里只有「文件新增/刷新」；目录、MOVE、DELETE 必须按顺序当场处理，见各自的 `continue`。
-    const UPSERT_BATCH: usize = 200;
-    fn flush_upserts(svc: &Service, b: &mut Vec<String>) {
+    let flush_upserts = |svc: &Service, b: &mut Vec<String>| {
         if b.is_empty() {
             return;
         }
-        for chunk in b.chunks(UPSERT_BATCH) {
+        for chunk in b.chunks(opts.upsert_batch.max(1)) {
             svc.event_upsert_batch(chunk);
         }
         b.clear();
-    }
+    };
     let mut upsert_batch: Vec<String> = Vec::new();
 
     loop {
@@ -420,12 +434,12 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
         }
         }
 
-        // 100ms 还没配上 MOVED_TO 的 MOVED_FROM：判为「搬出监控区」，按 moved_out 删掉
+        // MOVED_FROM 超过配对超时还没配上 MOVED_TO：判为「搬出监控区」，按 moved_out 删掉
         if !pending_moves.is_empty() {
             let now = Instant::now();
             let stale: Vec<u32> = pending_moves
                 .iter()
-                .filter(|(_, (_, t))| now.duration_since(*t) >= Duration::from_millis(100))
+                .filter(|(_, (_, t))| now.duration_since(*t) >= opts.moved_pair_timeout)
                 .map(|(c, _)| *c)
                 .collect();
             if !stale.is_empty() {
@@ -455,6 +469,6 @@ fn event_loop(mut ws: WatchSet, svc: Arc<Service>, _debounce: Duration) {
             eprintln!("[sfsd] 监听已重挂：{root}（{} 个目录）", dirs.len());
         }
 
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(opts.poll_interval.max(Duration::from_millis(1)));
     }
 }
