@@ -1,8 +1,8 @@
-# sfs-index（Rust 版索引核心）
+# sfsd（Rust 版服务）
 
-`system_file_server` 索引/搜索内核的 Rust 实现。**分支 `feature/rust-index`，范围 = 设计文档里的 M1（只读对拍）**：只取代「建库 + 搜索」这条主线，不含 HTTP / auth / SQLite 持久化 / 文件监听。
+`system_file_server` 的 Rust 实现（分支 `feature/rust-index`，仓库默认分支）：已覆盖 Go 版已注册的全部服务能力——建库与搜索、HTTP 与 JWT 认证、`list`/`digest`/`changed`、写路径与删除历史（SQLite）、inotify 实时监听与挂载处理、快照/增量段/WAL 持久化。
 
-目的不是「上线」，而是拿它与 Go 侧同口径实测对拍，回答一个问题：**重写到 Rust 之后，内存、建库时间、查询延迟、并发吞吐各能到多少？** 结论再决定要不要投 M2（写入与持久化，3–4 周）。
+本目录产出四个二进制：`sfsd`（HTTP 服务）、`sfs-index`（索引 CLI/压测自检）、`sfs_migrate`（Go 索引迁移）与 `sfs_compactbench`（回收分段计时）。下文保留阶段 1–3 的演进记录、与 Go 的对拍数据和压测基线；部署与运行参数看「构建与运行」，上线检查与测试入口看「测试脚本」。
 
 ## 与 Go 侧的对应
 
@@ -22,7 +22,7 @@
 2. **gram 切分已对齐 Go**（2026-12-09 改）：`main/file_index.go:20-21` 是 `MinGram=1`、`MaxGram=10`，先 `ToLower`、按 `[^\p{L}\p{Nd}]+` 分块、块内按 **rune** 取 1..=10 字符窗口。`rust/src/ngram.rs` 的 `gram_ranges()` + 栈上 `fold_ascii` 与之一一对应；`rust/src/gen.rs` 的词表（48 词）、扩展名（7 种）、命名（`%s_%05d%s`）也照搬 `bench_master/main.go:91-108`。剩余差异只有 RNG 抽样（分布相同、个体不同）。
 3. **root `/` 不进 n-gram**（`Engine::new` 里 root 只进 store 与 dirs），Go 侧根目录是否入倒排未验证，搜索「/」无意义，不影响对拍。
 4. **窗口单位是字符，不会撕开 UTF-8 字符**：切分按 `char_indices()` 走 rune 边界，一条 gram 最长 `MaxGram × 3` 字节（中文一字 3 字节）。1-gram（`MinGram=1`）会让 gram 表里出现大量单字条目，`postings` 相应变长——这是 Go 侧同样的行为。
-5. **没有查询缓存**（Go 侧有 `searchCache`，压测前会清）。Rust 侧每次查询都是冷查询，数字只会更保守。
+5. **查询缓存**：Go 侧有 `searchCache`（压测前会清）；`sfsd` 服务层已实现同口径的查询结果缓存（`cacheTtlSecs` 默认 300 秒，0 关闭），写路径/结构变更会使其失效。下面的冷查询压测由 `sfs-index` CLI 采集，不带服务端缓存。
 6. **有 `compact()` 重编号，但对外的 id 不变**（2026-12-10）：结构层按存活节点压紧下标（`rust/src/engine.rs:458`），同时维护一张「stable id ↔ 内部下标」映射（`rust/src/node.rs` 的 `stable`），所以删除、失效、重排之后前端拿到的 id、删除历史、无效集合都不用改。**回收不在删除路径上做**：后台线程每 60 秒看一次，只有「墓碑 > 存活 × `compactDeadRatio`(0.2) + 距上次写 ≥ 10s + 距上次回收 ≥ 5min」三条都满足才动手，墓碑涨到存活 50% 以上时不等空窗强制执行（`rust/src/server/index.rs` 的 `recycle_tombstones`）。**回收本身也分两段**（同日）：`compact_plan()` 只持读锁造新结构数组与倒排副本，`compact_apply()` 在写锁内只换指针（1M 删 30%：337ms / 3ms，原先是 496ms 全在锁内；代价是峰值内存翻倍）。
 7. **`Total` 走位图基数**，`file_type` 用 `hit ∩ dirs` 算，与 Go 现状里「遍历 100 万次 `Nodes[id].IsDir`」不同——这是本实现有意做的优化，也是要对拍验证的收益点之一。
 8. **服务层 `sfsd` 的关键词严格模式**（阶段 1，2026-12-09）：Go 的 CSR 查询把关键词当**一个整 gram** 去 hash 二分，不切块、不做子串校验、也不转小写（`main/file_index_csr.go:481`），所以 `Q2023`、`XLSX`、任何 >10 字的词在 Go 侧恒为 0 结果。`sfsd` 默认（`strict_keywords=true`）复刻这条以获得逐字节一致；`--loose` 关掉它，换成「小写 + 子串」，能多命中但与 Go 不再一致。索引侧 `sfs-index bench/check` 一直是宽松语义，不受影响。
@@ -31,7 +31,7 @@
 
 ```bash
 cd rust
-cargo build --release   # 产出两个二进制：sfs-index（bench/check）、sfsd（HTTP 服务）
+cargo build --release   # 产出四个二进制：sfs-index、sfsd、sfs_migrate、sfs_compactbench
 
 # 建库 + 32 冷查询 + 8 并发（与 Go 压测脚本同口径）
 ./target/release/sfs-index bench --nodes 1000000 --conc 8 --rounds 25
@@ -62,9 +62,10 @@ cargo build --release   # 产出两个二进制：sfs-index（bench/check）、s
 ./target/release/sfsd -c go.yaml --loose
 ```
 
-参数：`-c/--config`（默认 `go.yaml`，只读 `roots/account/password/jwtSecret/excludeSuffix` 等）、
+参数：`-c/--config`（默认 `go.yaml`，读取完整配置）、
 `-l/--listen`（默认 `0.0.0.0:19102`）、`-r/--root`（可重复，覆盖配置里的 roots）、
-`-t/--threads`（默认 8）、`--loose`（关掉严格关键词模式）、`-h/--help`。
+`-t/--threads`（默认 8）、`--loose`（关掉严格关键词模式）、`--rescan`（删快照/增量段/标记后冷启动全量重扫）、`-h/--help`。
+关闭 inotify 监听用配置 `watch: false`，没有 `--no-watch` 参数。
 
 对拍工具（硬编码 `127.0.0.1:9102` / `19102` 与 `/tmp/cmp`，按需改）：
 
@@ -77,8 +78,8 @@ python3 tools/lat.py        # 冷/热查询与深翻页延迟对比
 ### HTTP 服务 `sfsd`（阶段 2：list / digest / changed / 增量监听）
 
 ```bash
-# 默认就带 inotify 增量（500ms 防抖），关掉：--no-watch
-./target/release/sfsd -c go.yaml -l 0.0.0.0:19102 --no-watch
+# 默认就带 inotify 增量（500ms 防抖）；关闭在 yaml 里设 watch: false
+./target/release/sfsd -c go.yaml -l 0.0.0.0:19102
 ```
 
 新增路由 `/filess/list`、`/filess/digest`、`/filess/changed`，请求体与响应字段逐一对齐 Go（`main/file_tree.go` 的 `ListDir`/`DigestDir`、`main/file_change.go` 的 `QueryChange`）。游标字段 Go 侧是 `offset + 末条下标` 的裸整数，这里照样透传，不做游标化改造。
@@ -98,7 +99,7 @@ python3 watch_test.py       # 10 步真实文件操作后比 list 集合
 bash restart_sfsd.sh        # 远端重启 sfsd（避免 ssh 挂住）
 ```
 
-契约细节、契约偏差、阶段划分见 `docs/rust服务层设计.md`。
+契约细节、当前行为与切换说明见 `docs/current/服务层-sfsd.md`；历史设计见 `docs/rust服务层设计.md`。
 
 ### HTTP 服务 `sfsd`（阶段 3：写路径 + 删除历史）
 
@@ -138,11 +139,11 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 **透明大页（THP）**：`sfsd` 启动第一行调用 Linux `prctl(PR_SET_THP_DISABLE, 1)` 禁用本进程 THP，不改宿主机 `/sys/kernel/mm/transparent_hugepage` 设置；调用失败只打警告继续启动。宿主机 THP=`[always]` 时实测：208k 节点 + `trimHeap=true` 删 1 个文件触发回收，`malloc_trim 0.6ms` 后 RSS 102MB，随后 4 分钟 VmRSS 105,448→105,464kB、`AnonHugePages=0`，不再回升。
 
-**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；存在 `<快照>.needs-rescan` 标记时普通重启仍加载快照、保留标记，同样不重扫；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照（仅冷启动；加载已有快照不受影响）。快照头记录配置里的全部根：启动时未挂载的 `mount` 根若命中快照会保留节点继续服务、但不监听底层目录，挂上后走同盘只重挂/换盘重扫。
+**索引快照（`persist/snapshot.rs`）**：列式二进制（magic `SFSIDX01`，当前版本 2；不含已废弃的全库排序数组）+ 尾部 FNV-1a 校验，写 `.tmp` 再 `rename`。启动时若 `snapshotPath` 存在且根目录一致就**加载快照、不扫盘**，否则全量扫盘并在扫完立刻落盘；之后按 Go 的节奏落盘：**每天 `checkpointAt`（默认 03:00）检查一次 + WAL 超 `walMaxBytes` 立刻落**，收到 `SIGINT`/`SIGTERM` 也先落盘再退（对齐 `main/file_task.go:33-72` 的 `StartPersistenceTask`）。根目录变化会自动重扫；版本 1 旧快照仍可读（自动忽略旧排序数组），新写为版本 2；校验失败或不支持的版本不自动重扫，需人工 `sfsd --rescan`；存在 `needs-rescan` 标记（与快照同路径、扩展名替换为 `.needs-rescan`，如 `index.needs-rescan`）时普通重启仍加载快照、保留标记，同样不重扫；**没有已挂载的根时不落盘**，免得用空索引盖掉好快照（仅冷启动；加载已有快照不受影响）。快照头记录配置里的全部根：启动时未挂载的 `mount` 根若命中快照会保留节点继续服务、但不监听底层目录，挂上后走同盘只重挂/换盘重扫。
 
 1M 语料实测：冷启动 14.6s（扫盘 14.55s + 落盘 714ms，快照 351.9MB）→ 热启动 **1.28s**（加载 1.13s），七关键词 total 与首屏 50 条（id/size/path）逐行一致。脚本见 `snap.sh`（202k 冷/热/损坏/根不符）、`snap1m.sh`（1M）、`snap_watch.sh`（watch + 定时落盘）。
 
-**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。记录先追加进 `buf: Vec<u8>`（`walBufBytes`，默认 32KB），攒满、`truncate`、`seal`、`discard_prefix`、`Drop` 五处才 `write_all`；**另有独立 `wal-tick` 线程每 `walFlushIntervalMs`（默认 100ms，对齐 Go）醒一次**，缓冲非空就 `flush` 并按 `walSync`（默认 true）补一次 `fdatasync`——掉电丢失窗口与 Go 相同，都是 100ms。批边界还额外挂了**事件批**——`watch.rs` 每读完一批 inotify 事件调一次 `Service::flush_wal()`，`api_write::delete`/`delete_invalid` 末尾各补一次（watch 关闭时没有事件批）。攒批结构与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 等价，但不另起写协程（省掉通道与「排队中的记录算不算丢」这个问题）。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程「写 `.tmp` → rename → 清空 WAL」；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活。
+**变更日志（`persist/wal.rs`）**：`SFSWAL01` 头 + 只两种记录（upsert / delete），全部按 stable id 记；删子树只记根一条，改名天然是「删旧 + 建新」两条。记录先追加进 `buf: Vec<u8>`（`walBufBytes`，默认 32KB），攒满、`truncate`、`seal`、`discard_prefix`、`Drop` 五处才 `write_all`；**另有独立 `wal-tick` 线程每 `walFlushIntervalMs`（默认 100ms，对齐 Go）醒一次**，缓冲非空就 `flush` 并按 `walSync`（默认 true）补一次 `fdatasync`——掉电丢失窗口与 Go 相同，都是 100ms。批边界还额外挂了**事件批**——`watch.rs` 每读完一批 inotify 事件调一次 `Service::flush_wal()`，`api_write::delete`/`delete_invalid` 末尾各补一次（watch 关闭时没有事件批）。攒批结构与 Go 的 `bufio.NewWriterSize(w, 32*1024)` 等价，但不另起写协程（省掉通道与「排队中的记录算不算丢」这个问题）。`walMaxBytes`（默认 16MB）或每天 `checkpointAt` 到点由 checkpoint 线程把当前 WAL **原地封存**成 `index.db.N.delta`（达到合并条件时才写 `.tmp` → rename 新全量基线并清掉增量段）；重放**幂等**（upsert 命中已存在只更新 size/mtime，delete 命中已删节点空操作），所以「快照新、WAL 旧」不会把已删的东西复活。
 
 实测（202k 语料，`wal.sh`）：WAL 12→158→167→271 字节，`kill -9` 后重启打印 `WAL 重放: 5 upsert / 2 delete，68ms`，改名后的目录和新文件都还在、删掉的文件没回来；`snapshotInterval: 2` 时 9 秒后 WAL 清回 12 字节。**注意 `walPath` 留空就没有崩溃保护**（默认是 `./index.db.wal`）。
 
@@ -150,11 +151,11 @@ ngramCompactMin: 500000  # 倒排增量自动合并的下限（新增文件数�
 
 **定时落盘（`wal-tick` 线程）**：光靠事件批还不够——批落完之后再无事件，缓冲就永远等不到下一次触发（`watch: false` 或纯 HTTP 写根本没有批边界）。这里对齐 Go 的 `time.NewTicker(100 * time.Millisecond)`（`main/file_save.go:735-766`）：`server/mod.rs` 起 `wal-tick` 线程，每 `WAL_TICK_MS = 100` 毫秒先无锁读 `Wal.dirty`（`Arc<AtomicBool>`，append 置位、flush/truncate 清零），非空才抢写锁 `flush_wal_sync()`（`flush` + `fdatasync`）。缓冲空时零代价，所以 10Hz 检查不会跟查询抢锁。实测：建 1 个文件后**只等 0.3 秒、不产生任何后续事件**，WAL 从 12 字节变 150 字节，`kill -9` 后重放 3 upsert 恢复出该文件；churn 6 万文件 CPU/文件 0.210→0.218ms（10 次 fsync/s 约 4%）。
 
-**增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(64) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
+**增量段（`persist/delta.rs`）**：checkpoint 不再每次重写基线，而是把当前 WAL **原地封存**成 `index.db.N.delta`（头部 magic 改成 `SFSDLT01`，内容格式不变），新 WAL 从 12 字节重新开始。启动顺序变成「基线 → 按序号重放所有增量 → 重放 WAL」，一次性应用、派生字段只重建一次。合并判据照抄 Go（`main/file_delta.go:409 shouldMergeDeltas`）：主判据是**体积**「增量总字节 × `deltaMergeRatio`(4) > 基线」，`maxDeltaFiles`(默认 256) 只当安全阀——份数不能当主判据，合并成本是重写整份索引。
 
 实测（`dltest.sh` / `mgtest.sh`）：202k 语料改 3 个文件只写 2312B 增量，日志「checkpoint：增量段 index.db.0.delta 封存 0.2KB」；`maxDeltaFiles: 3` 时第 3 段后「重写基线 3473B（增量链到量，旧增量已清）」；重启「重放 2 份增量 + WAL: 3 upsert / 0 delete」，新文件可搜到。
 
-**迁移工具 `sfs_migrate`（`src/bin/`）**：直接读 Go 的 `IDXGO126` 基线 + `DLTGO001` 增量，按下标 DFS 先序把 Go 的稀疏 id 重映射成紧凑 id，`push_node` 建结构后 `finish_build` 一次直构 CSR + 目录大小 + 排序数组，落一份 Rust 快照——切生产不用重扫盘。
+**迁移工具 `sfs_migrate`（`src/bin/`）**：直接读 Go 的 `IDXGO126` 基线 + `DLTGO001` 增量，按下标 DFS 先序把 Go 的稀疏 id 重映射成紧凑 id，`push_node` 建结构后 `finish_build` 一次直构 CSR + 目录大小，落一份 Rust 快照（当前 v2 格式）——切生产不用重扫盘。
 
 ```bash
 sfs_migrate --go /opt/sfs/index.db --root /mnt/data --out /opt/sfs/index.rust.db
@@ -164,9 +165,9 @@ sfs_migrate --go ./index.db --root /mnt/data --out /tmp/x.db --dump   # 调试�
 两个坑：① Go 快照里节点的名字是**完整路径**，而 Rust 结构层存 basename——照抄全路径会让「部」这类出现在目录名里的关键词命中整棵子树（同一语料 202080 vs 40）；② **不解析 Go 的 `index.wal`**，Go 非正常退出那一窗变更要等上线后对账/watch 补。实测 202k：读 102ms + 重建 229ms + 写 59ms = **530ms**（冷扫盘 1.6s+），五个关键词 total 与 Go 逐项一致；带增量时「应用 1 份增量，当前 202092 条」，两个探针文件迁移后可搜到（`migdelta202k.sh`）。
 
 
-新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默或攒够 2000 条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径。
+新增 `/filess/create`、`/filess/delete`、`/filess/deleteInvalid`、`/filess/exportInvalid`、`/filess/history` 与 `GET /filess/openUrl`。删除历史走 SQLite（`rusqlite` + `bundled`，无需系统 libsqlite3）：删除事件先进内存待提交区，**3 秒静默、最长 30 秒或待提交达到 20 万条**就落盘，对齐 Go 的 `histFlushSilence = 3s` / `histMaxPending = 200000` 口径（另设 `historyFlushMaxDelayMs: 30000`、`historyTickMs: 200`）。
 
-**挂载门禁（按 `root-types.yaml` 的根类型判定，`rootcfg.rs`）**：首次启动会在配置文件同目录生成 `root-types.yaml`（可用 `rootConfigPath` 改位置），每个 root 默认按当前是否挂载写 `mount` 或 `normal`；之后可直接改文件。`mount` 根必须挂在真实挂载点上才索引（对齐 Go `isMountReady`），未挂载时日志「根目录配置为挂载盘模式但未挂载」，查询回 404；`normal` 根不要求挂载点，启动直接索引。启动时严格按文件判断，不改已有条目；只有运行中 `normal` 根首次检测到挂载点时，才把该条回写为 `mount`（并清空重扫该根）。`mount` 根挂载点消失只冻结索引、不清节点、不回写成 `normal`。启动时未挂载的 `mount` 根若已有快照则保留快照节点继续服务（暂不监听）；挂回后仍是同盘只重挂监听、换盘清空重扫。改了某根类型重启后，仅该根清空重扫。
+**挂载门禁（按 `root-types.yaml` 的根类型判定，`rootcfg.rs`）**：首次启动会在配置文件同目录生成 `root-types.yaml`（可用 `rootConfigPath` 改位置），每个 root 默认按当前是否挂载写 `mount` 或 `normal`；之后可直接改文件。`mount` 根必须挂在真实挂载点上才会扫描底层目录（对齐 Go `isMountReady`）：未挂载且没有快照节点时日志「根目录配置为挂载盘模式但未挂载」，该根不索引（查询不到其节点）；若已有快照（此前挂载时索引过）则保留快照节点继续服务、暂不监听，日志「挂载盘模式暂未挂载：沿用快照节点…」。`normal` 根不要求挂载点，启动直接索引。启动时严格按文件判断，不改已有条目；只有运行中 `normal` 根首次检测到挂载点时，才把该条回写为 `mount`（并清空重扫该根）。`mount` 根挂载点消失只冻结索引、不清节点、不回写成 `normal`。改了某根类型重启后，仅该根清空重扫。
 
 **挂载巡检（常驻、覆盖全部根，`mount.rs` + `mod.rs`）**：每 `mountCheckInterval` 秒给每个根采两样东西——挂没挂上、盘的**身份**（设备号 / 文件系统类型 / 挂载源 / `statfs` 总块数，身份落在快照旁的 `rootdev.json`）。状态翻转后分三支：
 - 挂回来且**同一块盘**（判序照 Go：挂载源优先 → 设备号 → 类型+源+块数）→ 只按索引重挂 inotify，**不读盘**（卸载时内核把这块盘上的 wd 全摘了，重挂不会自动恢复）；
@@ -194,10 +195,10 @@ python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
 
 ## 回收与重建的停顿（2026-12-10）
 
-回收（`compact`）和全量重建（`rebuild_all`）原先都在写锁里跑，1M 规模一个 496ms、一个 14.6s，期间所有查询排队。现在拆成两条：
+回收（`compact`）原先在写锁里跑，1M 规模约 496ms，期间所有查询排队。现在回收拆成两段；全量重建（`rebuild_all`）只保留给离线工具/测试，运行时全盘重扫唯一入口是人工 `sfsd --rescan`：
 
 - **回收分两段**：`compact_plan()` 只持读锁造新结构数组和倒排副本（`sfs_compactbench` 可复测），`compact_apply()` 在写锁内只换指针。代价是构造期间新旧两份同时在内存里。
-- **溢出不再重建**：`IN_Q_OVERFLOW` 只打日志并落 `<快照>.needs-rescan` 标记，不自动重建；普通重启仍按快照加载、保留标记，只有人工执行 `sfsd --rescan` 才会删快照/增量/标记并全量重扫。
+- **溢出不重建**：`IN_Q_OVERFLOW` 只打日志并落 `needs-rescan` 标记（与快照同名、扩展名改为 `.needs-rescan`，如 `index.needs-rescan`），不自动重建；普通重启仍按快照加载、保留标记，只有人工执行 `sfsd --rescan` 才会删快照/增量段/标记并全量重扫。
 
 | 场景 | 结果 |
 |---|---|
@@ -208,7 +209,7 @@ python3 smoke.py http://127.0.0.1:19105 /opt/sfs-run/smoke/root
 
 **还卡在哪**：删除 15ms/次里绝大部分是同步写删除历史（`deleted.db` 的 sqlite 落盘），与索引无关；要更快只能改异步落库，但那样「删完立刻查历史」就不再保证了。溢出后的丢事件现在不自愈——这是选定的语义（不兜底），上线后靠人工 `sfsd --rescan` 补。
 
-## 稳定性测试（soak，2026-12-10 00:03–02:03）
+## 稳定性测试（soak，2026-12-10 首轮基线）
 
 ```bash
 python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
@@ -226,6 +227,8 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 
 **墓碑回收实测**（`churn.sh`：4000 个文件，删 2040 个让墓碑占存活 86%）：40 次 HTTP 删除平均 **15ms/次**（改逐路径前是 114ms/次，那段耗时全在同步对账父目录，与回收无关），回收发生在**写空窗后的独立线程**（t≈60s），日志「墓碑回收：4402 → 2362 个节点（释放 2040 个槽位）」，RSS 11944kB → 9960kB（2026-12-10 逐路径版实测 5088 → 5312kB），收完 `txt` 总数 2360 = 4000−2040+400，计数自洽。
 同一轮 soak 暴露的部署约束：`mount` 根必须是挂载点（Go `isMountReady` 与 `src/server/mount.rs` 同语义，`/` 不算挂载），落在系统盘上会静默不索引；`normal` 根不要求挂载点（见上面的 `root-types.yaml`）。`static_dir` 必须指到真实前端目录。
+
+**后续 2 小时 soak（2026-12-17，208k 语料，实验版 `trimHeap=true`，最终默认关闭）**：1,111,309 请求、错误 0、写后未索引即删 0，线程 15→15、fd 14→14；RSS 176MB → 258MB（峰值 266MB），p95 最大 80.6ms，线性斜率 15.0MB/h；回收后 `malloc_trim` 到 193MB，但主机 THP=always 时 khugepaged 约 8 分钟后又把 VmRSS 折叠回 ~253MB，故 `trimHeap` 最终默认 false。证据见 `docs/测试存档文件/2026-12-17-malloc_trim验证/说明.md`。
 
 ## 实测（2026-12-09，1M 节点 = 11111 目录 + 988889 文件，Debian 13 VM 4 核 7.9G）
 
@@ -264,7 +267,7 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 
 | 脚本 | 用途 | 状态 |
 |---|---|---|
-| `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，15/18 语义一致，其余是 id 序号/目录 size 口径差） | 已跑 |
+| `s3.sh` + `s3cmp.py` | 写路径语义对拍（18 用例，17/18 语义一致；唯一差异 `list.scanned`：Go 会计入未清理的幽灵子项，Rust 只数存活项） | 已跑 |
 | `snap.sh` / `snap1m.sh` / `snap_watch.sh` | 快照冷/热/损坏/根不符、1M 热启动、watch+定时落盘 | 已跑 |
 | `wal.sh` | WAL 崩溃恢复：建/删/改名 → `kill -9` → 重启重放 | 全绿 |
 | `wal_test.sh` / `wal_tick_test.sh` + `churn_wal_test.py` | WAL 攒批与 100ms 定时落盘：事件批落盘、无事件时 0.3s 内落盘、churn CPU/文件、`kill -9` 后重放完整性 | 全绿 |
@@ -282,7 +285,12 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `soak.py` | 长跑采样 + 斜率结论 | 2 小时跑完 |
 | `kill9.py` | `kill -9` 打在 3s 刷盘窗口，查 integrity_check/重复行/重启可读（表名 `deleted_items`） | 3 轮 PASS（行数 0 属未提交窗口预期；已提交行另验：25 行保留、0 重复、重启可读） |
 | `conc_rw.py` | 6 读 2 写，断言「删后 200ms 内必须搜不到」（抓缓存脏读） | PASS（60s，122917 请求，0 错，删后可见 0 超时） |
-| `preflight.py` | 上线前配置核对：按 `root-types.yaml` 检查（`mount` 根须挂载点、`normal` 根须目录存在）、`static_dir` 须含 `index-go.html` 或 `index.html` | 已跑（VM 真实前端待同步） |
+| `rescan_policy_test.py` | `.needs-rescan` 标记只保留不自愈：普通重启加载快照并保留标记，人工 `--rescan` 才删快照/增量段/标记并冷扫 | VM PASS |
+| `preflight.py` | 上线前配置核对：按 `root-types.yaml` 检查（`mount` 根须挂载点、`normal` 根须目录存在）、`static_dir` 须含 `index-go.html` 或 `index.html` | 已通过（VM `PREFLIGHT-PASS`，2026-12-15） |
+| `pstress.py` | 同口径压测：按 250ms 采样 `/proc/<pid>` 的 CPU 与 RSS/HWM，分 idle/query/churn 三段出 p50/p95/p99 | 已跑（见下「压测基线」） |
+| `loadgen/main.go` | Go 压测客户端（keep-alive 连接池 + 8 协程 + 自带 churn），**测服务端延迟用这个**；`go build -o loadgen ./rust/loadgen` | 已跑（见下「换客户端重测」） |
+| `loadgen` 用法 | `./loadgen -base <url> -workers 8 -secs 20 [-churn <dir> -rate 1000]`，输出 qps/p50/p90/p95/p99/max 的 JSON | — |
+| `pstress.py` 对应脚本 | `pstress.py <base> <pid> <out_prefix> [idle query churn workers rate]`，`churn` 段在 `root/churnbench` 以 `rate` 文件/s 建空文件、满 500 删最老 | — |
 
 ## 待办（按优先级）
 
@@ -290,10 +298,6 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 2. ~~墓碑回收~~（已完成：stable id + 后台 `recycle_tombstones`）→ ~~回收 496ms 停顿~~（改为锁外 337ms/锁内 3ms）→ ~~删除 114ms 同步对账父目录~~（改为逐路径 O(1)，实测 15ms/次，余量在删除历史的 sqlite 落盘）。
 3. 对拍 Go「删未索引路径」的语义（Rust 现在回 200 且不记历史）。
 4. ~~跑 `kill9.py`、`conc_rw.py`~~（已完成：kill9 3 轮 PASS + 已提交行跨 kill -9 验证 PASS；conc_rw 60s 122917 请求 0 错）。
-| `pstress.py` | 同口径压测：按 250ms 采样 `/proc/<pid>` 的 CPU 与 RSS/HWM，分 idle/query/churn 三段出 p50/p95/p99 | 已跑（见下「压测基线」） |
-| `loadgen/main.go` | Go 压测客户端（keep-alive 连接池 + 8 协程 + 自带 churn），**测服务端延迟用这个**；`go build -o loadgen ./rust/loadgen` | 已跑（见下「换客户端重测」） |
-| `loadgen` 用法 | `./loadgen -base <url> -workers 8 -secs 20 [-churn <dir> -rate 1000]`，输出 qps/p50/p90/p95/p99/max 的 JSON | — |
-| `pstress.py` 对应脚本 | `pstress.py <base> <pid> <out_prefix> [idle query churn workers rate]`，`churn` 段在 `root/churnbench` 以 `rate` 文件/s 建空文件、满 500 删最老 | — |
 
 ## 压测基线（207105 节点，4 核 VM，同语料同负载）
 

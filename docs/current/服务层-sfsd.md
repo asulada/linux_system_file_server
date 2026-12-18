@@ -5,7 +5,7 @@
 - `sfsd` 是 Rust 版完整服务（分支 `feature/rust-index`），用手写 HTTP/1.1 + 固定线程池（`threads`），不引 async 运行时。
 - 路由与 Go 版逐条对齐：`/filess/login`、`search`、`list`、`digest`、`changed`、`history`、`create`、`delete`、`deleteInvalid`、`exportInvalid`、`openUrl`，加 `/`、`/static/*`、其余 404 `{"message":"Page not found"}`。
 - **路由范围已核对**：Go 服务层只注册 `login/search/list/digest/changed/history/create/delete/deleteInvalid/exportInvalid/openUrl` 共 11 条（`main/main.go:530-540`），Rust 逐条一致；`/filess/upload`、`mkdir`、`rename`、`recycle` 两侧都未注册、同回 404，不是切换到 `sfsd` 的功能缺口。
-- **Go 的 `/filess/log`（前端日志上报）未实现**，前端调用会拿到 404；Go 版部署时可切回。
+- **`/filess/log` 不是缺口**：仓库里的 Go 服务与前端静态包都没有这个路由/调用（`main/main.go:528-541`、`main/static/index-go.html` 均已核对），Go 与 Rust 对它同回 404。
 - 认证：除 `login` 外全部要求头 `token`，HS256 验签；失败回**裸 401**（无 body）。
 - 日志：每个 HTTP 请求向 stderr 输出一行带本地时间、级别、方法、路径、HTTP 状态、耗时和错误原因的访问日志（业务非 200 带 `biz`）；不写文件、不轮转，交给 systemd/journald。格式见 `docs/current/日志.md`。
 - 透明大页：Linux 上 `sfsd` 启动第一行调用 `prctl(PR_SET_THP_DISABLE, 1)` 禁用本进程 THP（失败只警告，不改宿主机设置）；避免 `malloc_trim` 后 khugepaged 重折叠导致 RSS 回升。

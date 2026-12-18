@@ -37,14 +37,15 @@
 system_file_server/
 ├── rust/                        # 当前服务端（Rust）
 │   ├── src/
-│   │   ├── main.rs              # sfs-index CLI 入口
+│   │   ├── main.rs              # sfs-index CLI 入口（压测/自检）
 │   │   ├── bin/sfsd.rs          # sfsd HTTP 服务入口
-│   │   ├── bin/sfs_migrate.rs   # 旧版索引迁移工具
+│   │   ├── bin/sfs_migrate.rs   # Go 索引迁移工具
+│   │   ├── bin/sfs_compactbench.rs # 回收分段计时
 │   │   ├── engine.rs            # 索引、查询与增量更新
 │   │   ├── node.rs              # SoA 节点存储
 │   │   ├── ngram.rs             # n-gram 倒排索引
 │   │   ├── pool.rs              # 名称字符串池
-│   │   ├── sortidx.rs           # 排序索引
+│   │   ├── sortidx.rs           # 空占位（旧全库排序数组已废弃）
 │   │   ├── persist/             # 快照、WAL、增量段合并
 │   │   └── server/              # HTTP、认证、索引服务、inotify、根路径配置
 │   ├── preflight.py             # 上线前预检
@@ -120,17 +121,17 @@ innerAddr: 127.0.0.1:9103
 # 代价是 chmod -R / rsync --perms 会成倍放大事件量，详见下文"事件量"说明
 watchAttrib: false
 
-# 增量快照合并：delta 总量超过基线的 1/N 就合并（默认 4，即 1/4）——这是主判据
+# 增量段合并：delta 总量超过基线的 1/N 就合并（默认 4，即 1/4）——这是主判据
 deltaMergeRatio: 4
 # 增量文件数硬上限，安全阀（默认 256）：只在体积判据一直没触发时兜底
-maxDeltaFiles: 64
+maxDeltaFiles: 256
 
 # 挂载状态采样周期（秒），默认 60
 # 只影响"盘挂回来之后最多多久把监听接上"；卸载瞬间的索引冻结是事件驱动的，不受它影响
 # 挂网络盘、要求恢复更快时可调小到 10；本地盘用 60 就够
 mountCheckInterval: 60
 
-# 每条根路径的类型（mount/normal）；留空 = 与配置文件同目录的 root-types.yaml
+# 根路径类型文件（mount/normal）的路径；留空 = 与配置文件同目录的 root-types.yaml
 rootConfigPath: ./root-types.yaml
 ```
 
@@ -160,6 +161,8 @@ cargo build --release
 产出：
 - `rust/target/release/sfsd`：HTTP 服务
 - `rust/target/release/sfs-index`：索引自检与压测工具
+- `rust/target/release/sfs_migrate`：Go 索引迁移工具
+- `rust/target/release/sfs_compactbench`：墓碑回收分段计时工具
 
 完整运行参数、配置项与上线前预检见 [`rust/README.md`](rust/README.md)。
 
@@ -178,7 +181,7 @@ journalctl -u sfsd -f
 
 ### GitHub 打包
 
-推送 `v*` 标签（如 `v1.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
+推送 `v*` 标签（如 `v2.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
 
 - 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
 - 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
@@ -677,28 +680,28 @@ curl -X POST http://127.0.0.1:9103/filess/digest \
 ### 持久化机制
 
 - **全量快照**（`index.db`）：完整索引的二进制基线
-- **增量快照**（`index.db.N.delta`）：WAL 超过阈值时只落盘"脏节点"，不必重写整份索引
+- **增量段**（`index.db.N.delta`）：WAL 达到 checkpoint 条件时把当前 WAL 原地封存成增量段，只含脏节点，不必重写整份索引
 - **WAL 日志**：Write-Ahead Logging，保证崩溃时未落盘的变更不丢
-- **重放即固化**：启动重放完 WAL 立刻写增量并清空 WAL，避免每次重启重放同一批累积记录
+- **增量段重放**：启动按「基线 → 增量段（升序）→ WAL」重放；WAL 封存成增量段后从新 WAL 重新开始，避免反复重放同一批记录
 
 三个文件的配合方式：
 
 | 环节 | 写什么 | 说明 |
 |------|--------|------|
-| 启动 | 全量基线 → 增量链 → WAL | 依次加载，后者覆盖前者 |
+| 启动 | 全量基线 → 增量段（升序）→ WAL | 依次加载，后者覆盖前者 |
 | 运行中 | WAL（每 100ms 批量 fsync） | 崩溃只丢 ≤100ms |
-| WAL 超阈值 / 收到 SIGTERM | 增量快照 + 清空 WAL | 只写脏节点，通常几十 KB |
-| 增量链过长或过大 | 新全量基线，清掉增量链 | 见下面"合并" |
+| WAL 超阈值 / 收到 SIGTERM | WAL 封存成增量段（达到合并条件则写新全量基线） | 只写脏节点，通常几十 KB |
+| 增量段总量或份数达到阈值 | 新全量基线，清掉增量段 | 见下面"合并" |
 
-**增量链什么时候合并成全量**：判据是**体积**——增量总量超过基线的 `1/deltaMergeRatio`（默认 1/4）；另外单次脏节点超过总节点数的一半时直接写全量（增量不比全量小，还多一份合并成本）。`maxDeltaFiles`（默认 64）只是**硬上限**，防止"体积一直很小但份数无限增长"（反复重启、每次只改几个文件）导致启动时要打开上千个小文件。
+**增量链什么时候合并成全量**：判据是**体积**——增量总量超过基线的 `1/deltaMergeRatio`（默认 1/4）；另外单次脏节点超过总节点数的一半时直接写全量（增量不比全量小，还多一份合并成本）。`maxDeltaFiles`（默认 256）只是**硬上限**，防止"体积一直很小但份数无限增长"（反复重启、每次只改几个文件）导致启动时要打开上千个小文件。
 
 > 为什么份数不能当主判据：合并要重写整份索引（百万节点约 130MB、数秒），成本与 delta 里有多少内容无关；而不合并的代价只是启动时多 open/read 几个文件（每份几 KB，微秒级）。所以几份小补丁触发一次全量写是纯亏。节点越多、单次全量重写越贵，就把 `deltaMergeRatio` 调大，让合并更少发生；`maxDeltaFiles` 只在极端场景才需要调。
 
 **冷启动**扫描结束后会主动写一份全量基线并清空 WAL——扫描出来的节点没进过"脏集合"，不落盘的话下次启动就白扫了。
 
-> 升级提示：`index.db` / WAL 格式带 magic 与版本号，格式变更后旧文件会被自动丢弃并全量重扫，不需要手工删除。
+> 升级提示：当前快照为 `SFSIDX01` v2（仍兼容读取 v1）；快照损坏、校验失败或不支持的版本不会自动丢弃或重扫，`sfsd` 会拒绝启动并提示人工执行 `sfsd --rescan`。
 >
-> 手工重置索引时，删 `index.db` 就够了——启动时会检测到"基线不存在但残留 delta"，自动丢弃增量并全量重扫（日志：`基线不存在但存在残留增量文件，已丢弃并全量重扫`）。要连增量一起清也可以：`rm -f index.db index.db.*.delta index.wal`。
+> 需要重置索引时，推荐停服后执行 `sfsd --rescan -c <配置>`：启动时删除快照、所有增量段（`index.db.*.delta`）和 `needs-rescan` 标记（与快照同名、扩展名替换为 `.needs-rescan`，如 `index.needs-rescan`），再冷启动全量扫盘，扫完写新快照并清空 WAL。也可以停服后手动删 `index.db`（只删基线也会触发冷启动扫盘，重建快照时清掉旧增量段和 WAL）；不要指望启动自动修复损坏的 `index.db`。
 
 ### 搜索索引（n-gram 倒排）
 
@@ -724,9 +727,9 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 
 | 情况 | 判定 | 动作 | 成本 |
 | --- | --- | --- | --- |
-| 盘暂时不在 | 根路径配置为 `mount` 但当前不是挂载点，或收到 `IN_UNMOUNT` | 索引**冻结**，节点保留，等恢复 | 0 |
-| 同一块盘挂回来 | 挂载点 `st_dev` 不变 | 只重建 watch，不读盘 | O(目录数) |
-| 换了一块盘 | `st_dev` 变了 | 清空该 root 的旧节点 + 全量重扫 | O(文件数) |
+| 盘暂时不在 | 根路径配置为 `mount` 但当前不是挂载点，或收到 `IN_UNMOUNT` | 索引**冻结**，节点保留，等恢复。启动时未挂载但快照里有该根节点：保留节点继续可查、暂不监听；无快照节点则不索引 | 0 |
+| 同一块盘挂回来 | 两侧 `source` 非空且不同→否；否则 `st_dev` 相同→是；否则 `fstype`+`source` 相同且 `blocks` 相等或任一侧未知→是 | 只重建 watch，不读盘 | O(目录数) |
+| 换了一块盘 | 上述身份判据都不成立 | 清空该 root 的旧节点 + 全量重扫 | O(文件数) |
 
 两个实现要点：
 
@@ -735,9 +738,9 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 
 「盘暂时不在」「同一块盘挂回来」这两类的判定靠轮询，周期由 `mountCheckInterval` 控制（秒，默认 60）：稳态下每轮只是每个 root 一次挂载点判断加一次 `stat`，不读盘、不遍历索引。它只影响上表第二行的恢复延迟——卸载瞬间的冻结由 `IN_UNMOUNT` 事件驱动，与该值无关。挂的是网络盘、要求恢复更快时调到 10 即可。
 
-**只有一个状态机。** 启动时未挂载的 root 不再单独起一个等待线程，而是由采样器统一接管：启动时它把「未就绪」写进状态表，之后盘挂上来的那一刻走的就是同一个「未就绪 → 就绪」分支。
+**只有一个状态机。** 启动时未挂载的 root 不再单独起一个等待线程，而是由采样器统一接管：启动只扫就绪的根，未挂载的 `mount` 根若快照里有它的节点就保留节点继续服务、暂不监听，之后盘挂上来的那一刻走的就是同一个「未就绪 → 就绪」分支（同盘只重挂监听，换盘/无身份记录才清空重扫）。`normal` 根不要求挂载点；运行中 `normal` 根首次检测到挂载点时会把 `root-types.yaml` 对应项回写为 `mount` 并重扫该根。
 
-为此，每个 root 索引所描述的**文件系统身份**会落盘到 `roots.dev`（与 `index.db` 同目录的小 JSON）：
+为此，每个 root 索引所描述的**文件系统身份**会落盘到 `rootdev.json`（与快照同目录的小 JSON）：
 
 ```json
 {"/mnt/sfs/root1":{"dev":1792,"fstype":"ext4","source":"/dev/loop0","blocks":57381888},
@@ -752,7 +755,7 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 
 | 判据 | 说明 |
 | --- | --- |
-| `source` 不同 | 直接判为不同（换盘）。跨重启换了同容量盘、设备号撞上时靠这条挡住 |
+| `source` 两侧都非空且不同 | 直接判为不同（换盘）。跨重启换了同容量盘、设备号撞上时靠这条挡住 |
 | `dev` 相同 | 判为同一块盘（本地盘的常见路径，零成本） |
 | `fstype` + `source` 都相同，且 `blocks` 相同或任一方拿不到 | 判为同一块盘。网络盘重挂只有这条能认出来 |
 | 以上都不成立 | 判为换盘，清空重扫 |
@@ -761,9 +764,9 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 | --- | --- |
 | 判定为同一块盘 | 只重建 watch |
 | 判定为不同的盘 | 清空该 root 的旧节点 + 全量重扫 |
-| 没有记录（首次运行、文件被删、旧格式） | 保守清空重扫 |
+| 没有记录（首次运行、文件被删或损坏） | 保守清空重扫 |
 
-判定偏向「不同」是有意的：误判成换盘只多扫一次，误判成同盘会让索引描述另一块盘上并不存在的文件。`roots.dev` 损坏或读不到按「首次运行」处理，不阻断启动；旧格式（纯设备号）会自动迁移。
+判定偏向「不同」是有意的：误判成换盘只多扫一次，误判成同盘会让索引描述另一块盘上并不存在的文件。`rootdev.json` 损坏或读不到按「首次运行」处理，不阻断启动。
 
 不在恢复路径上清空索引是有意的：卸载不等于删除，清空会让按 `/list` 做删除同步的对端把备份一起删掉。
 
@@ -799,7 +802,7 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 
 ### 监听事件量（`watchAttrib`）
 
-内核给每个 inotify 实例的事件队列上限是 16384（`/proc/sys/fs/inotify/max_queued_events`）。队列满了内核会丢事件，服务侧会打 `inotify 事件队列溢出，部分事件已丢失，开始全量对账` 然后重建索引 —— 代价是一次全树扫描，所以要尽量避免主动制造事件洪峰。
+内核给每个 inotify 实例的事件队列上限是 16384（`/proc/sys/fs/inotify/max_queued_events`）。队列满了内核会丢事件，服务侧会打 `索引可能不完整：inotify 队列溢出，事件已丢弃` 并在快照旁落一个 `needs-rescan` 标记（如 `index.needs-rescan`），**不会自动重建索引**。普通重启仍按快照加载并保留标记，人工执行 `sfsd --rescan` 才会删除快照/增量段/标记并全量重扫；所以要尽量避免主动制造事件洪峰。
 
 `IN_ATTRIB`（chmod / chown / utimensat）默认**不监听**，因为它是纯放大器：每次 `chmod` 都会产生事件，而处理时只能落到「`stat` 一次 + 比对 size/mtime」上，绝大多数结果是"什么都没变"。实测（Debian 13 / kernel 6.12 / ext4，500 个文件）：
 
@@ -811,8 +814,8 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 | `rm 500 个文件` | 0 | —（`unlink` 不产生 `IN_ATTRIB`，只有 `IN_DELETE`） |
 
 - 默认（`watchAttrib: false`）：`chmod -R` / `rsync --perms` 完全不产生事件；只有"仅改时间戳"这类工具会漏（`rsync -t`、`tar` 解包回写时间、`python os.utime`）。文件内容被改写的常规场景不受影响。
-- 打开（`watchAttrib: true`）：能感知上述工具，但对 10 万文件的 `chmod -R` 会产生 10 万事件，必然冲爆队列并触发一次全量对账。
-- 启动日志会打印实际生效的掩码：`inotify 监听掩码 watchAttrib=false mask=1992`（打开时为 `1996`，差值 4 就是 `IN_ATTRIB`）。
+- 打开（`watchAttrib: true`）：能感知上述工具，但对 10 万文件的 `chmod -R` 会产生 10 万事件，必然冲爆队列并丢事件（之后需人工 `sfsd --rescan` 补回）。
+- 实际生效的掩码：默认 `watchAttrib=false` 为 `1992`，打开时为 `1996`（差值 4 就是 `IN_ATTRIB`）；当前只在内部计算，不单独打日志。
 
 ## 注意事项
 
