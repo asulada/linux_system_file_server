@@ -43,6 +43,7 @@ jobs:
           cp rust/sfsd.service "dist/${PKG}/sfsd.service"
           cp go.yaml "dist/${PKG}/go.yaml"
           cp README.md "dist/${PKG}/README.md"
+          cp README.en.md "dist/${PKG}/README.en.md"
           cp main/static/index-go.html "dist/${PKG}/main/static/index-go.html"
           chmod +x "dist/${PKG}/sfsd" "dist/${PKG}/sfs-index" "dist/${PKG}/sfs_migrate" "dist/${PKG}/preflight.py"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"

@@ -1,5 +1,7 @@
 # System File Server
 
+[English](README.en.md) | 中文
+
 一个基于 Rust 开发的 Linux 高性能文件系统索引和搜索服务器，支持实时文件监控、全文搜索和 Web 界面管理（web访问 http://localhost:9102/）。
 
 ## 功能特性
@@ -53,7 +55,8 @@ system_file_server/
 ├── main/static/index-go.html    # 前端页面（默认 static_dir 为 main/static）
 ├── go.yaml                      # 配置文件（沿用原文件名）
 ├── docs/                        # 设计、决策与测试证据
-└── README.md
+├── README.md                    # 中文 README
+└── README.en.md                 # English README
 ```
 
 ## 快速开始
@@ -184,7 +187,7 @@ journalctl -u sfsd -f
 推送 `v*` 标签（如 `v2.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
 
 - 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
-- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`main/static/index-go.html`
+- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`README.en.md`、`main/static/index-go.html`
 - 标签触发时自动创建 GitHub Release 并上传压缩包与校验和
 - 本地发版：`./release.sh 2.0.0`（自动创建并推送 `v2.0.0` 标签，同时推送当前分支）
 
