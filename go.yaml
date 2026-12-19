@@ -8,6 +8,12 @@ log:
   isstacktrace: true
   isstdout: true
 
+# 监听地址（Rust sfsd 使用；Go 版端口固定 :9102，忽略此项）
+listen: 0.0.0.0:19102
+
+# 前端静态目录（Rust sfsd 使用；Go 版 embed 进二进制，忽略此项）
+static_dir: main/static
+
 # 监控的根目录
 roots:
   - /root/go/2
@@ -77,8 +83,10 @@ watchReadBufBytes: 65536
 watchUpsertBatch: 200
 # MOVED_FROM 等待配对 MOVED_TO 的上限（毫秒，最小 1）
 watchMovedPairMs: 100
-# inotify 读取线程 poll 周期（毫秒，最小 1）；watchDebounceMs 已无防抖作用，仅兼容保留
+# inotify 读取线程 poll 周期（毫秒，最小 1）
 watchPollMs: 20
+# 兼容保留（当前按 read(2) 批内即时归并，不再额外等待防抖）
+watchDebounceMs: 500
 # checkpoint 线程检查周期（毫秒，最小 1；checkpointAt 仍每天只触发一次）
 checkpointPollMs: 5000
 # 子树扫描/删除分批阈值（节点数，最小 1）
