@@ -17,7 +17,7 @@ password: admin123
 jwtSecret: k
 listen: 127.0.0.1:19129
 watch: true
-watchDebounceMs: 300
+watch_debounce_ms: 300
 snapshotPath: /opt/sfs-run/churn/index.db
 walPath: /opt/sfs-run/churn/index.db.wal
 snapshotInterval: 0

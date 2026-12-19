@@ -4,8 +4,8 @@
 
 - `sfsd` 是 Rust 版完整服务（分支 `feature/rust-index`），用手写 HTTP/1.1 + 固定线程池（`threads`），不引 async 运行时。
 - 路由与 Go 版逐条对齐：`/filess/login`、`search`、`list`、`digest`、`changed`、`history`、`create`、`delete`、`deleteInvalid`、`exportInvalid`、`openUrl`，加 `/`、`/static/*`、其余 404 `{"message":"Page not found"}`。
-- **路由范围已核对**：Go 服务层只注册 `login/search/list/digest/changed/history/create/delete/deleteInvalid/exportInvalid/openUrl` 共 11 条（`main/main.go:530-540`），Rust 逐条一致；`/filess/upload`、`mkdir`、`rename`、`recycle` 两侧都未注册、同回 404，不是切换到 `sfsd` 的功能缺口。
-- **`/filess/log` 不是缺口**：仓库里的 Go 服务与前端静态包都没有这个路由/调用（`main/main.go:528-541`、`main/static/index-go.html` 均已核对），Go 与 Rust 对它同回 404。
+- **路由范围已核对**：旧 Go 服务层只注册 `login/search/list/digest/changed/history/create/delete/deleteInvalid/exportInvalid/openUrl` 共 11 条（Go 源码已于 2026-12-19 移除，原核对位置 `main/main.go:530-540`），Rust 逐条一致；`/filess/upload`、`mkdir`、`rename`、`recycle` 两侧都未注册、同回 404，不是切换到 `sfsd` 的功能缺口。
+- **`/filess/log` 不是缺口**：旧 Go 服务与前端静态包都没有这个路由/调用（原核对位置 `main/main.go:528-541`，Go 源码已删除），Go 与 Rust 对它同回 404。
 - 认证：除 `login` 外全部要求头 `token`，HS256 验签；失败回**裸 401**（无 body）。
 - 日志：每个 HTTP 请求向 stderr 输出一行带本地时间、级别、方法、路径、HTTP 状态、耗时和错误原因的访问日志（业务非 200 带 `biz`）；不写文件、不轮转，交给 systemd/journald。格式见 `docs/current/日志.md`。
 - 透明大页：Linux 上 `sfsd` 启动第一行调用 `prctl(PR_SET_THP_DISABLE, 1)` 禁用本进程 THP（失败只警告，不改宿主机设置）；避免 `malloc_trim` 后 khugepaged 重折叠导致 RSS 回升。
@@ -32,6 +32,6 @@
 - 2026-12-15 VM `/opt/sfs-run/go.yaml`：真实前端已同步到 `/opt/sfs-run/main/static/index-go.html`，root1/root2 自动判为 `normal`，预检输出 `PREFLIGHT-PASS`。
 - 切换前同时确认：`kill9.py`、`conc_rw.py` 已跑（2026-12-15 均已 PASS，见 `docs/测试存档文件/2026-12-15-上线前验收/说明.md`）。
 
-## 切回 Go 的方式
+## 回退到 Go 版的方式
 
-两版吃同一份 `go.yaml` 语义（键名见各页），把端口 9102 指回去即可；`sfsd` 的 `listen` 默认 `19102`，可并存跑对拍。
+Go 源码、bench 与旧二进制已于 2026-12-19 从仓库/工作区移除，不能再在本仓库重新编译 Go 版；如需回退，只能从历史标签或旧发布包恢复 Go 可执行文件。Rust 版配置沿用 `go.yaml`，`sfsd` 的 `listen` 可用 `-l` 指定端口。

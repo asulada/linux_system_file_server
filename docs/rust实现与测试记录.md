@@ -1,4 +1,6 @@
-# sfsd（Rust 版服务）
+# Rust 实现与测试记录
+
+> 历史说明：Go 源码、基准程序和旧二进制已于 2026-12-19 移除；下文出现的 `main/...`、`bench_master/...`、`rust/loadgen` 等旧 Go 路径仅用于记录对拍与测试依据，仓库中已不存在。唯一 README 见根目录 `README.md`，配置见根目录 `go.yaml`。
 
 `system_file_server` 的 Rust 实现（分支 `feature/rust-index`，仓库默认分支）：已覆盖 Go 版已注册的全部服务能力——建库与搜索、HTTP 与 JWT 认证、`list`/`digest`/`changed`、写路径与删除历史（SQLite）、inotify 实时监听与挂载处理、快照/增量段/WAL 持久化。
 
@@ -114,7 +116,7 @@ watchReadBufBytes: 65536 # inotify read(2) 缓冲字节数（最小 1024；一�
 watchUpsertBatch: 200    # inotify 批量 upsert 缓冲的分块大小（条，最小 1）
 watchMovedPairMs: 100    # MOVED_FROM/MOVED_TO 配对等待上限（毫秒，最小 1）
 watchPollMs: 20          # inotify 读取线程 poll 周期（毫秒，最小 1）
-watchDebounceMs: 500     # 兼容保留：当前按 read(2) 批内即时归并，不再额外等待防抖
+watch_debounce_ms: 500    # 兼容保留：当前按 read(2) 批内即时归并，不再额外等待防抖
 historyRetentionDays: 30
 mountCheckInterval: 60   # 挂载状态采样周期（秒）
 checkpointPollMs: 5000   # checkpoint 线程检查周期（毫秒，最小 1；checkpointAt 仍每天只触发一次）
@@ -305,8 +307,8 @@ python3 soak.py --minutes 120 --reads 4 --churn 1000 --out soak.csv
 | `rescan_policy_test.py` | `.needs-rescan` 标记只保留不自愈：普通重启加载快照并保留标记，人工 `--rescan` 才删快照/增量段/标记并冷扫 | VM PASS |
 | `preflight.py` | 上线前配置核对：按 `root-types.yaml` 检查（`mount` 根须挂载点、`normal` 根须目录存在）、`static_dir` 须含 `index-go.html` 或 `index.html` | 已通过（VM `PREFLIGHT-PASS`，2026-12-15） |
 | `pstress.py` | 同口径压测：按 250ms 采样 `/proc/<pid>` 的 CPU 与 RSS/HWM，分 idle/query/churn 三段出 p50/p95/p99 | 已跑（见下「压测基线」） |
-| `loadgen/main.go` | Go 压测客户端（keep-alive 连接池 + 8 协程 + 自带 churn），**测服务端延迟用这个**；`go build -o loadgen ./rust/loadgen` | 已跑（见下「换客户端重测」） |
-| `loadgen` 用法 | `./loadgen -base <url> -workers 8 -secs 20 [-churn <dir> -rate 1000]`，输出 qps/p50/p90/p95/p99/max 的 JSON | — |
+| ~~`loadgen/main.go`~~ | Go 压测客户端（keep-alive 连接池 + 8 协程 + 自带 churn），**已随 2026-12-19 Go 代码清理删除**；结果保留作历史记录 | 已跑（见下「换客户端重测」） |
+| ~~`loadgen` 用法~~ | 原 `./loadgen -base <url> -workers 8 -secs 20 [-churn <dir> -rate 1000]`，输出 qps/p50/p90/p95/p99/max JSON；工具已删除 | — |
 | `pstress.py` 对应脚本 | `pstress.py <base> <pid> <out_prefix> [idle query churn workers rate]`，`churn` 段在 `root/churnbench` 以 `rate` 文件/s 建空文件、满 500 删最老 | — |
 
 ## 待办（按优先级）

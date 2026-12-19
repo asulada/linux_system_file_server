@@ -19,7 +19,7 @@ password: admin123
 jwtSecret: k
 listen: 127.0.0.1:19135
 watch: true
-watchDebounceMs: 300
+watch_debounce_ms: 300
 snapshotPath: /opt/sfs-run/ovf3/index.db
 walPath: /opt/sfs-run/ovf3/index.db.wal
 snapshotInterval: 0

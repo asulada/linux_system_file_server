@@ -1,122 +1,138 @@
-# 日志配置
-log:
-  level: info
-  filename: ./logs/default.log
-  maxsize: 100
-  maxbackups: 3
-  maxage: 30
-  isstacktrace: true
-  isstdout: true
+# sfsd 配置文件示例（文件名沿用 go.yaml；Rust sfsd 读取此文件，缺失项使用默认值）
+# 改完后启动日志第一行「生效参数」会打印全部实际取值，可用来核对是否写错层级。
 
-# 监听地址（Rust sfsd 使用；Go 版端口固定 :9102，忽略此项）
+# ---------- 基础服务 ----------
+# HTTP 监听地址（命令行 -l/--listen 可覆盖），默认 0.0.0.0:19102
 listen: 0.0.0.0:19102
-
-# 前端静态目录（Rust sfsd 使用；Go 版 embed 进二进制，忽略此项）
+# 前端静态文件目录；需包含 index-go.html 或 index.html
 static_dir: main/static
+# 工作线程数（命令行 -t/--threads 可覆盖），默认 8
+threads: 8
 
-# 监控的根目录
+# 需要索引的根目录列表（命令行 -r/--root 可覆盖）
 roots:
   - /root/go/2
   - /root/go/5
 
-# 忽略文件后缀
+# 排除的文件后缀
 excludeSuffix:
   - .log
   - .torrent
   - .llc
   - .swp
   - .swx
-  - 4913
+  - "4913"
   - "~"
 
-# 跳转配置（支持openlist）
+# /filess/openUrl 返回的跳转模板
 skip:
   replace: /root/go/
   urls:
     internet: http://127.0.0.1:8080/api/v1/file/add
     intranet1: http://192.168.1.100:8080/api/v1/file/add
 
-# 数据文件
-dumpPath: ./index.db
-# wal临时文件
-walPath: ./index.wal
-# wal文件写入阈值
-wALThreshold: 100
-
-# web访问额账号
+# 管理员账号（生产环境请修改密码和 jwtSecret）
 account: admin
 password: admin
 jwtSecret: your-super-secret-key-here-2024
-
-# 内部接口（免 token）监听地址，只暴露 /filess/changed
-# 默认只监听本机回环；需要被容器/其他机器调用时改成 0.0.0.0:9103 并限制来源 IP
+# 内部接口（免 token，只暴露 /filess/changed）监听地址；置空 = 不启动
 innerAddr: 127.0.0.1:9103
+# 登录 token 有效期（秒），默认 86400 = 24h
+tokenTtlSecs: 86400
+# HTTP 请求体上限（字节），默认 8MB
+httpMaxBodyBytes: 8388608
 
-# 是否监听 IN_ATTRIB（chmod / chown / utimensat）
-# 默认 false：这类事件量大且绝大多数不改变 size/mtime，纯 utimensat 改时间的场景很窄，
-#   开着会让 chmod -R / rsync --perms 类操作的事件量翻倍甚至冲爆事件队列。
-# 只有在必须感知「只改时间戳、不改内容」的工具（rsync -t、tar 解包回写时间）时才开。
-watchAttrib: false
+# 根路径类型（mount/normal）配置文件；留空 = 与 go.yaml 同目录的 root-types.yaml
+# 首次启动自动生成；mount 根必须是独立挂载点（/ 不算），normal 根只要求目录存在
+rootConfigPath: ./root-types.yaml
+# 搜索关键词严格模式：true 对齐旧 Go 的整词单 gram 语义；命令行 --loose 可关掉
+strict_keywords: true
 
-# 增量快照：delta 文件数的硬上限（安全阀，不是合并主判据）
-# 合并要重写整份索引，成本与 delta 内容多少无关，所以日常触发靠 deltaMergeRatio；
-# 这个值只防「体积一直很小但份数无限增长」（反复重启、每次只改几个文件）
-maxDeltaFiles: 256
-
-# 增量快照：delta 总量超过基线的 1/N 就合并，默认 4（即 1/4）
-# 调大则容忍更长的增量链，启动时要多应用几个文件
-deltaMergeRatio: 4
-
-# 删除历史库（SQLite），默认关闭。
-# 关闭时完全不打开库、不产生写入，/filess/history 返回 503；开启后按删除事件落盘。
-# 单独一个库文件：index.db 是定长快照格式，加表就得升版本、触发全量重扫
+# ---------- 删除历史（SQLite，默认关闭） ----------
+# 关闭时不建库、不写入，/filess/history 返回 503；开启后按删除事件落盘
 historyEnabled: false
 historyPath: ./deleted.db
-
-# 删除历史保留天数，每日 03:00 的任务会清掉更旧的记录
+# 保留天数，每日 checkpointAt 任务会清掉更旧记录
 historyRetentionDays: 30
+# 删除事件攒批：静默这么久、最长等这么久或内存达到上限就落库
+historyFlushSilenceMs: 3000
+historyFlushMaxDelayMs: 30000
+historyMaxPending: 200000
+historyTickMs: 200
+historySqliteBusyTimeoutMs: 5000
+# /filess/history 分页：未传 limit 的默认值与单页上限
+historyDefaultLimit: 200
+historyMaxLimit: 2000
 
-# ---------- 运行期参数（sfsd 可配置；均有默认值） ----------
-# inotify read(2) 缓冲字节数（最小 1024），一次可读多个事件
+# ---------- 文件监控（inotify）与挂载 ----------
+# 是否开启实时监听，默认 true；只读场景可关
+watch: true
+# 兼容保留（当前按 read(2) 事件批即时归并，不再额外等待防抖）
+watch_debounce_ms: 500
+# 是否订 IN_MODIFY（默认关：普通写完必有 IN_CLOSE_WRITE）
+watchModify: false
+# 是否订 IN_ATTRIB（默认关：chmod/chown 事件多且通常不改内容）
+watchAttrib: false
+# inotify read(2) 缓冲区字节数（最小 1024）
 watchReadBufBytes: 65536
-# inotify 批量 upsert 缓冲的分块大小（条，最小 1）
+# 单批最多合并多少条 upsert 后放一次锁（最小 1）
 watchUpsertBatch: 200
-# MOVED_FROM 等待配对 MOVED_TO 的上限（毫秒，最小 1）
+# MOVED_FROM 等待 MOVED_TO 配对的上限（毫秒，最小 1）
 watchMovedPairMs: 100
-# inotify 读取线程 poll 周期（毫秒，最小 1）
+# inotify 事件循环 poll 间隔（毫秒，最小 1）
 watchPollMs: 20
-# 兼容保留（当前按 read(2) 批内即时归并，不再额外等待防抖）
-watchDebounceMs: 500
-# checkpoint 线程检查周期（毫秒，最小 1；checkpointAt 仍每天只触发一次）
+# 挂载状态采样周期（秒），默认 60；只影响盘挂回后的恢复延迟
+mountCheckInterval: 60
+
+# ---------- 快照、WAL 与增量段 ----------
+# 索引快照路径；留空 = 不写快照，每次启动全量扫盘
+snapshotPath: ./index.db
+# 额外定时落盘周期（秒）；0 = 不定时，只靠 checkpointAt + walMaxBytes
+snapshotInterval: 0
+# 每天本地时间做一次落盘检查（HH:MM）；到点 WAL 未超 walMaxBytes 则整趟不写
+checkpointAt: "03:00"
+# checkpoint 线程巡检周期（毫秒，最小 1）
 checkpointPollMs: 5000
-# 子树扫描/删除分批阈值（节点数，最小 1）
-walkBatch: 2000
-# /filess/list 分页：默认条数、单页上限、单次扫描最多收集条目数（超出截断）
+# 变更日志路径；只在 snapshotPath 非空时有效，留空 = 崩溃保护关闭
+walPath: ./index.db.wal
+# WAL 超过该字节数触发 checkpoint（默认 16MB）
+walMaxBytes: 16777216
+# WAL 定时落盘周期（毫秒）；0 = 关闭定时落盘
+walFlushIntervalMs: 100
+# WAL 攒批缓冲字节（默认 32KB）
+walBufBytes: 32768
+# 定时落盘是否 fdatasync（关掉更快但掉电会丢最后一段）
+walSync: true
+# 增量段总量超过基线 1/N 时合并成新基线
+deltaMergeRatio: 4
+# 增量段份数安全阀（只在体积判据长期不触发时兜底）
+maxDeltaFiles: 256
+# 倒排增量自动合并下限（新增文件数；0 = 不自动合并）
+ngramCompactMin: 500000
+
+# ---------- 墓碑回收与查询缓存 ----------
+# 墓碑/存活比例超过该值才考虑回收（0 = 每次删除后都回收，压测用）
+compactDeadRatio: 0.2
+# 回收线程巡检周期（毫秒）
+compactCheckMs: 60000
+# 距上次写入至少空窗这么久才回收（毫秒）
+compactIdleMs: 10000
+# 两次回收的最小间隔（毫秒）
+compactCooldownMs: 300000
+# 墓碑占存活比例超过该值不等空窗强制回收
+compactForceRatio: 0.5
+# 回收后是否调用 glibc malloc_trim(0)（默认关；单次实测 2.9-23.7ms，按需开启）
+trimHeap: false
+# 查询结果缓存 TTL（秒）；0 = 不缓存
+cacheTtlSecs: 300
+
+# ---------- 列表与变更分页 ----------
+# /filess/list：未传 limit 的默认值、单页上限、单次扫描最多收集条目数
 listDefaultLimit: 200
 listMaxLimit: 2000
 listMaxCollect: 200000
-# /filess/changed 分页：默认条数、单页上限
+# /filess/changed：未传 limit 的默认值、单页上限
 changeDefaultLimit: 100
 changeMaxLimit: 1000
-# /filess/history 分页：默认条数、单页上限
-historyDefaultLimit: 200
-historyMaxLimit: 2000
-# 删除历史 SQLite busy_timeout（毫秒，最小 1）
-historySqliteBusyTimeoutMs: 5000
-
-# 挂载状态采样周期（秒），默认 60
-# 只影响「盘挂回来后最多多久把监听接上」；卸载瞬间的索引冻结是事件驱动的，不受影响。
-# 挂的是网络盘、要求恢复更快时可调小到 10；本地盘用 60 就够。
-mountCheckInterval: 60
-
-# 倒排索引后端：memory（内存 roaring 位图，默认）或 sqlite
-# memory：查询最快（亚毫秒），但 1..10 的 gram 每名字十几 KB，600 万文件要几 GB 堆，
-#        且每次启动都要从零重建（约 8 分钟）。
-# sqlite：倒排落盘（1..3 的 gram），内存几乎为零、重启直接复用，
-#        但单次查询慢一个量级（毫秒级），且 4 字以上关键词要靠切 3 字窗口求交。
-ngramBackend: memory
-
-# sqlite 后端的倒排库路径，默认 ./ngram.db
-# 倒排是派生数据：删掉只会让 /search 下次启动重建，不影响 index.db 里的文件索引。
-ngramPath: ./ngram.db
-
+# 子树扫描/删除分批阈值（节点数，最小 1）
+walkBatch: 2000

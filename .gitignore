@@ -1,10 +1,5 @@
 # 构建产物
-/target/
 *.exe
-
-# 依赖缓存（用 -mod=vendor 构建，但 vendor 不入库）
-/vendor/
-/go.sum
 
 # 运行时数据
 index.db

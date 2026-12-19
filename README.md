@@ -49,8 +49,7 @@ system_file_server/
 │   │   ├── persist/             # 快照、WAL、增量段合并
 │   │   └── server/              # HTTP、认证、索引服务、inotify、根路径配置
 │   ├── preflight.py             # 上线前预检
-│   ├── Cargo.toml               # Rust 依赖与 release 配置
-│   └── README.md                # Rust 服务端详细文档
+│   └── Cargo.toml               # Rust 依赖与 release 配置
 ├── main/static/index-go.html    # 前端页面（默认 static_dir 为 main/static）
 ├── go.yaml                      # 配置文件（沿用原文件名）
 ├── docs/                        # 设计、决策与测试证据
@@ -135,12 +134,13 @@ mountCheckInterval: 60
 rootConfigPath: ./root-types.yaml
 ```
 
-完整配置项见 [`rust/README.md`](rust/README.md)。
+完整配置项、默认值与逐项注释见仓库根目录 [`go.yaml`](go.yaml)；实现与测试记录见 [`docs/rust实现与测试记录.md`](docs/rust实现与测试记录.md)。
 
 4. **运行服务**
 ```bash
 ./rust/target/release/sfsd -c go.yaml -l 0.0.0.0:9102
 ```
+常用参数：`-c/--config`（默认 `go.yaml`）、`-l/--listen`（默认 `0.0.0.0:19102`）、`-r/--root`（可重复，覆盖配置里的 `roots`）、`-t/--threads`（默认 8）、`--loose`（关闭严格关键词模式）、`--rescan`（人工触发全量重扫）、`-h/--help`。
 
 5. **访问应用**
 
@@ -164,7 +164,7 @@ cargo build --release
 - `rust/target/release/sfs_migrate`：Go 索引迁移工具
 - `rust/target/release/sfs_compactbench`：墓碑回收分段计时工具
 
-完整运行参数、配置项与上线前预检见 [`rust/README.md`](rust/README.md)。
+完整运行参数、配置项与上线前预检见 [`docs/rust实现与测试记录.md`](docs/rust实现与测试记录.md) 与 [`go.yaml`](go.yaml)。
 
 ### systemd 托管
 
@@ -184,7 +184,7 @@ journalctl -u sfsd -f
 推送 `v*` 标签（如 `v2.0.0`）或手动运行 Actions 的 `Build Release Package`，会构建 Linux x86_64 压缩包并附带 `.sha256`：
 
 - 压缩包：`system-file-server-<版本>-linux-x86_64.tar.gz`
-- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`RUST-README.md`、`main/static/index-go.html`
+- 内容：`sfsd`、`sfs-index`、`sfs_migrate`、`preflight.py`、`sfsd.service`、`go.yaml`、`README.md`、`main/static/index-go.html`
 - 标签触发时自动创建 GitHub Release 并上传压缩包与校验和
 - 本地发版：`./release.sh 2.0.0`（自动创建并推送 `v2.0.0` 标签，同时推送当前分支）
 
@@ -711,7 +711,7 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 - 启动时加载快照（或全量扫盘）后构建/恢复倒排，完成后才开始监听 HTTP 服务。
 - 增量达到阈值后自动合并（`ngramCompactMin`，默认 50 万；实际阈值为 `max(上次合并时存活数×2, 该值)`）。
 - 关键词默认严格模式（`strict_keywords=true`）：只接受 1–10 位小写字母/数字的整词哈希，超长、含大写或符号返回 0 条；启动加 `--loose` 改为「小写 + 子串」宽松匹配。
-- 删除、墓碑回收与倒排增量合并的细节见 [`rust/README.md`](rust/README.md)。
+- 删除、墓碑回收与倒排增量合并的细节见 [`docs/rust实现与测试记录.md`](docs/rust实现与测试记录.md)。
 
 ### 文件监控
 
@@ -778,7 +778,7 @@ Rust 版倒排索引常驻内存，没有磁盘 SQLite 后端，也没有 `ngram
 ./rust/target/release/sfsd -c go.yaml -l 0.0.0.0:9102 2> ./sfsd.log
 ```
 
-配置里的旧 `log.*` 字段不再生效；完整运行参数见 [`rust/README.md`](rust/README.md)。
+配置里的旧 `log.*` 字段不再生效；完整运行参数见 [`docs/rust实现与测试记录.md`](docs/rust实现与测试记录.md)。
 
 ## 性能优化
 

@@ -14,7 +14,7 @@ jwtSecret: dsh-test-secret
 listen: 0.0.0.0:19123
 static_dir: /opt/sfs-run/static
 watch: true
-watchDebounceMs: 300
+watch_debounce_ms: 300
 snapshotPath: ./index.rust.db
 walPath: ./index.rust.wal
 snapshotInterval: 5
